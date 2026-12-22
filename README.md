@@ -15,7 +15,8 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 - **`.md`-driven execution:** The coordinator writes exact step specs in `workflow/PLAN.md` and tracks progress in `workflow/BOARD.md` (<= 20 lines). Workers start in a clean room, read ONLY their step and listed files, and return a 5–8 line summary.
 - **Cross-provider tiering:** Mix Claude, Gemini, Codex, DeepSeek, etc. under one coordinator using your Paseo profiles — always picking the lowest tier that fits, with cross-family code review.
 - **Smart cache TTL & worker rotation:** Reuses the same worker room across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies file scope and every reply strictly via `orche_helper.py`.
-- **Resumable batches:** One `run-batch` call dispatches 1–3 workers, waits, validates replies, checks files and archives finished workers. Rerun the same command after a timeout; a `lock` command serializes heavy builds.
+- **Resumable batches & autonomous plan runs:** `run-batch` dispatches 1–3 workers, waits, validates replies, checks files and archives finished workers (`DONE` prints 1 line). `run` executes a sequential `plan.json` end-to-end with `--dry-run` approval tables, direct engine verification (`verify_cmd`), test-file change flagging, optional cross-review + 1x auto-fix, `checkpoint` pauses, label-based deduplicated resume, and 1-shot completion notifications — 0 coordinator turns during normal execution.
+- **Coordinator context diet (`ask`, `peek`, 3 KB cap):** `peek` bounds direct reads to 200 lines / 8 KB, `ask` delegates read-only codebase lookups to a fresh worker (requiring `file:line` evidence + `Unverified:` within a 2 KB cap), and helper outputs are hard-capped at 3 KB with overflow saved to temp logs.
 - **Live 5h / weekly usage routing:** Checks `paseo usage ls --json` before each step and automatically steps down or reroutes to another provider when 5h usage crosses 50% / 70% / 90% (or weekly 75% / 90%).
 
 ## Quick Setup (1 Minute)
@@ -79,7 +80,8 @@ First, ask your coordinator (a top-tier session) to write the steps into `workfl
 ## Folder Structure
 
 - `skills/orche/SKILL.md` — The orchestration skill instructions
-- `skills/orche/scripts/orche_helper.py` — Cross-platform Paseo CLI helper (`run-id`, `profiles`, `usage`, `snapshot`, `launch`, `send`, `wait`, `inspect`, `check-files`, `reply`, `run-batch`, `lock`, `archive`, `cleanup`)
+- `skills/orche/scripts/orche_helper.py` — Cross-platform Paseo CLI helper (`run-id`, `profiles`, `usage`, `snapshot`, `launch`, `send`, `wait`, `inspect`, `check-files`, `reply`, `run-batch`, `run`, `ask`, `peek`, `lock`, `archive`, `cleanup`)
+- `tests/test_orche_helper.py` — Standard-library unit test suite (`python3 -m unittest discover -s tests -v`)
 - `skills/orche/agents/openai.yaml` — Manual-only policy metadata for Codex
 - `skills/handoff-orche/SKILL.md` — Session wrap-up & history handoff skill
 - `skills/handoff-orche/agents/openai.yaml` — Manual-only policy metadata for Codex

@@ -46,6 +46,199 @@ def parse_iso_utc(ts):
     return datetime.datetime.fromisoformat(s)
 
 
+OUTPUT_LIMIT = 3072
+PEEK_MAX_LINES = 200
+PEEK_MAX_BYTES = 8192
+ASK_LIMIT = 2048
+
+
+def cap_output(text, limit=OUTPUT_LIMIT, log_path=None):
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    if log_path is None:
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        log_path = Path(tempfile.gettempdir()) / f"orche-output-{digest}.log"
+    else:
+        log_path = Path(log_path)
+    try:
+        if not log_path.exists() or log_path.read_bytes() != data:
+            log_path.write_bytes(data)
+    except OSError:
+        pass
+    notice = f"\n[truncated; full log: {log_path}]\n"
+    budget = limit - len(notice.encode("utf-8"))
+    if budget < 0:
+        return notice.strip().encode("utf-8")[:limit].decode("utf-8", "ignore")
+    return data[:budget].decode("utf-8", "ignore") + notice
+
+
+def cmd_peek(args):
+    path = Path(args.file)
+    if args.start < 1:
+        sys.stderr.write("peek: --start must be >= 1\n")
+        sys.exit(2)
+    if args.lines < 1:
+        sys.stderr.write("peek: --lines must be >= 1\n")
+        sys.exit(2)
+    if not path.is_file():
+        sys.stderr.write(f"peek: not a file: {path}\n")
+        sys.exit(2)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        sys.stderr.write(f"peek: cannot read {path}: {exc}\n")
+        sys.exit(2)
+    if b"\x00" in raw[:8192]:
+        sys.stderr.write(f"peek: binary file: {path}\n")
+        sys.exit(2)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        sys.stderr.write(f"peek: binary or non-UTF-8 file: {path}\n")
+        sys.exit(2)
+    lines = text.splitlines()
+    max_lines = min(args.lines, PEEK_MAX_LINES)
+    note = "[peek truncated]\n"
+    body_limit = PEEK_MAX_BYTES - len(note.encode("utf-8"))
+    out = []
+    size = 0
+    truncated = False
+    last = min(len(lines), args.start - 1 + max_lines)
+    for idx in range(args.start - 1, last):
+        entry = f"{idx + 1}: {lines[idx]}\n"
+        entry_bytes = len(entry.encode("utf-8"))
+        if size + entry_bytes > body_limit:
+            truncated = True
+            break
+        out.append(entry)
+        size += entry_bytes
+    if len(lines) > last:
+        truncated = True
+    if truncated:
+        out.append(note)
+    sys.stdout.write("".join(out))
+
+
+def read_question(value):
+    if value.startswith("@"):
+        return Path(value[1:]).read_text(encoding="utf-8")
+    return value
+
+
+def build_ask_prompt(question):
+    return (
+        "You are a read-only investigator. Do NOT edit, create, or delete any files.\n"
+        f"Question: {question.strip()}\n\n"
+        "Rules:\n"
+        "- Inspect files directly as needed. Never modify the repository.\n"
+        "- Support every factual claim with file:line evidence.\n"
+        "- Keep the answer concise (<= 15 lines).\n"
+        "- End with exactly one line: Unverified: <items you could not verify, or none>\n"
+    )
+
+
+def wait_agent_status(agent_id, timeout):
+    try:
+        data = run_paseo("wait", "--timeout", str(timeout), "--json", agent_id)
+    except SystemExit as exc:
+        return "timeout" if exc.code == 124 else "error"
+    status = data.get("status") if isinstance(data, dict) else None
+    if status in ("idle", "completed"):
+        return status
+    if status == "timeout":
+        return "timeout"
+    return status or "error"
+
+
+def check_worker_status(status, label, timeout):
+    if status == "timeout":
+        raise RunError(f"{label} timeout after {timeout}s", code=124)
+    if status not in ("idle", "completed"):
+        raise RunError(f"{label} worker status: {status}")
+
+
+def cap_ask_output(text, limit=ASK_LIMIT):
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    log_path = Path(tempfile.gettempdir()) / f"orche-output-{digest}.log"
+    try:
+        if not log_path.exists() or log_path.read_bytes() != data:
+            log_path.write_bytes(data)
+    except OSError:
+        pass
+    unverified = ""
+    for line in reversed(text.splitlines()):
+        if re.match(r"(?i)^\s*(?:[-*]\s*)?Unverified\s*:", line):
+            unverified = line.strip()
+            break
+    notice = f"\n[truncated; full log: {log_path}]"
+    tail = notice + ("\n" + unverified if unverified else "") + "\n"
+    budget = limit - len(tail.encode("utf-8"))
+    if budget < 0:
+        if unverified:
+            raw = ("\n" + unverified + "\n").encode("utf-8")
+            if len(raw) <= limit:
+                return raw.decode("utf-8", "ignore").lstrip("\n")
+            return raw[:limit].decode("utf-8", "ignore")
+        return notice.strip().encode("utf-8")[:limit].decode("utf-8", "ignore")
+    return data[:budget].decode("utf-8", "ignore") + tail
+
+
+def archive_quietly(agent_id):
+    try:
+        run_paseo("archive", agent_id, expect_json=False)
+        return True, ""
+    except SystemExit as exc:
+        return False, f"archive failed ({exc.code})"
+
+
+def cmd_ask(args):
+    try:
+        question = read_question(args.question)
+    except OSError as exc:
+        sys.stderr.write(f"ask: cannot read question: {exc}\n")
+        sys.exit(2)
+    if not question.strip():
+        sys.stderr.write("ask: empty question\n")
+        sys.exit(2)
+    brief_path = (
+        Path(tempfile.gettempdir())
+        / f"orche-{safe_key(args.run_id)}-ask-{secrets.token_hex(3)}.txt"
+    )
+    atomic_write(brief_path, build_ask_prompt(question))
+    reply = ""
+    try:
+        agent_id = launch_worker(argparse.Namespace(
+            run_id=args.run_id, title="[Orche] ask", provider=args.provider,
+            mode=getattr(args, "mode", None), thinking=args.thinking,
+            cwd=args.cwd, step_id=None, brief_file=brief_path))
+        if not agent_id:
+            raise ValueError("missing worker ID")
+        status = wait_agent_status(agent_id, args.timeout)
+        if status == "timeout":
+            archive_quietly(agent_id)
+            sys.stderr.write(f"ask: timeout after {args.timeout}s\n")
+            sys.exit(124)
+        if status not in ("idle", "completed"):
+            archive_quietly(agent_id)
+            sys.stderr.write(f"ask: worker status: {status}\n")
+            sys.exit(1)
+        reply = extract_reply(agent_id, 60)
+        archive_quietly(agent_id)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"ask: {exc}\n")
+        sys.exit(2)
+    finally:
+        brief_path.unlink(missing_ok=True)
+    if not reply.strip():
+        sys.stderr.write("ask: empty reply\n")
+        sys.exit(1)
+    print(cap_ask_output(reply, ASK_LIMIT))
+
+
 def cmd_profiles(_args):
     home = os.path.expanduser(os.environ.get("PASEO_HOME", "~/.paseo"))
     cfg_path = os.path.join(home, "config.json")
@@ -670,19 +863,27 @@ class Batch:
 
     def summary(self, rc):
         self.save()
+        lines = []
         for sid, row in self.steps.items():
             status = "RUNNING" if row["status"] == "checking" else row["status"]
-            print(sid, status, row["agent_id"], row["error"][:160])
-            if row["reply_summary"]:
-                print(row["reply_summary"])
-            if row["reply_file"]:
-                print("REPLY:", row["reply_file"])
+            if status == "DONE":
+                lines.append(f"{sid} {status} {row['agent_id']} {self.config[sid]['kind']}")
+            else:
+                lines.append(f"{sid} {status} {row['agent_id']} {row['error'][:160]}")
+                if row["reply_summary"]:
+                    lines.append(row["reply_summary"])
+                if row["reply_file"]:
+                    lines.append(f"REPLY: {row['reply_file']}")
         for cwd, members in self.groups.items():
             row = next((self.steps[s] for s in members if self.steps[s]["check_rc"] is not None), None)
             if row is not None:
-                print("CHANGED:", cwd, ", ".join(row["changed"]) or "none", "rc:", row["check_rc"])
+                lines.append(
+                    f"CHANGED: {cwd} {', '.join(row['changed']) or 'none'} rc: {row['check_rc']}"
+                )
         if self.state["batch_index"] >= 3 and all(r["status"] in ("DONE", "FAILED") for r in self.steps.values()):
-            print("HANDOFF_RECOMMENDED: completed 3+ batches; handoff at this boundary.")
+            lines.append("HANDOFF_RECOMMENDED: 3+ batches (or ~80k context); handoff at this boundary.")
+        print(cap_output("\n".join(lines), OUTPUT_LIMIT,
+                         self.path.with_name(self.path.name + ".log")))
         return rc
 
     def wait(self, timeout):
@@ -738,6 +939,562 @@ def cmd_run_batch(args):
             rc = batch.wait(args.timeout)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         sys.stderr.write(f"run-batch: {exc}\n")
+        sys.exit(2)
+    sys.exit(rc)
+
+
+class RunError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def run_verify(cmd, cwd, timeout=540):
+    if isinstance(cmd, list):
+        cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+    try:
+        res = subprocess.run(
+            cmd, cwd=str(cwd), shell=isinstance(cmd, str), timeout=timeout,
+            capture_output=True, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return 124, f"verify_cmd timeout after {timeout}s"
+    except OSError as exc:
+        return 127, str(exc)
+    out = ((res.stdout or "") + (res.stderr or "")).strip()
+    return res.returncode, out
+
+
+def is_test_path(path):
+    low = path.lower()
+    return "test" in low or "spec" in low
+
+
+class Run:
+    def __init__(self, plan_path, state_path, run_id=None):
+        self.plan_path = Path(plan_path).resolve()
+        self.state_path = Path(state_path).resolve()
+        try:
+            raw = self.plan_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"cannot read plan: {exc}")
+        self.plan_digest = hashlib.sha256(raw).hexdigest()
+        try:
+            plan = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid plan JSON: {exc}")
+        if not isinstance(plan, dict):
+            raise ValueError("plan must be a JSON object")
+        cwd = plan.get("cwd")
+        if not isinstance(cwd, str) or not cwd.strip():
+            raise ValueError("plan requires cwd")
+        self.cwd = Path(cwd).resolve()
+        steps = plan.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("plan requires non-empty steps[]")
+        self.steps = []
+        seen = set()
+        for index, raw_step in enumerate(steps):
+            if not isinstance(raw_step, dict):
+                raise ValueError(f"step {index} must be an object")
+            sid = raw_step.get("step_id")
+            if not isinstance(sid, str) or not sid.strip() or sid in seen:
+                raise ValueError(f"invalid or duplicate step_id at index {index}")
+            seen.add(sid)
+            step = dict(raw_step)
+            if not isinstance(step.get("title"), str) or not step["title"].strip():
+                raise ValueError(f"step {sid}: invalid title")
+            if not isinstance(step.get("provider"), str) or not step["provider"].strip():
+                raise ValueError(f"step {sid}: invalid provider")
+            if not isinstance(step.get("brief"), str) or not step["brief"].strip():
+                raise ValueError(f"step {sid}: invalid brief")
+            allow = step.get("allow")
+            if not isinstance(allow, list) or not all(isinstance(p, str) and p for p in allow):
+                raise ValueError(f"step {sid}: allow must be a list of paths")
+            if "require_change" in step:
+                if not isinstance(step["require_change"], bool):
+                    raise ValueError(f"step {sid}: require_change must be boolean")
+            else:
+                step["require_change"] = bool(allow)
+            step["review"] = bool(step.get("review", False))
+            if step["review"] and (
+                not isinstance(step.get("review_provider"), str)
+                or not step["review_provider"].strip()
+            ):
+                raise ValueError(f"step {sid}: review_provider required when review is true")
+            step["checkpoint"] = bool(step.get("checkpoint", False))
+            if "no_commit" in step:
+                if not isinstance(step["no_commit"], bool):
+                    raise ValueError(f"step {sid}: no_commit must be boolean")
+            else:
+                step["no_commit"] = True
+            for key in ("thinking", "mode"):
+                if step.get(key) is not None and not isinstance(step[key], str):
+                    raise ValueError(f"step {sid}: {key} must be a string")
+            timeout = step.get("timeout", 540)
+            if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+                raise ValueError(f"step {sid}: timeout must be a positive integer")
+            step["timeout"] = timeout
+            verify = step.get("verify_cmd")
+            if verify is not None:
+                if isinstance(verify, str):
+                    if not verify.strip():
+                        raise ValueError(f"step {sid}: verify_cmd must not be empty")
+                elif isinstance(verify, list) and verify and all(
+                    isinstance(x, str) and x for x in verify
+                ):
+                    pass
+                else:
+                    raise ValueError(f"step {sid}: verify_cmd must be a string or list")
+            step["verify_cmd"] = verify
+            self.steps.append(step)
+
+        if self.state_path.exists():
+            try:
+                self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid state: {exc}")
+            if self.state.get("plan_sha256") != self.plan_digest:
+                raise ValueError("state belongs to a different plan")
+            if run_id and self.state.get("run_id") != run_id:
+                raise ValueError("state belongs to a different run")
+            if not isinstance(self.state.get("steps"), dict):
+                raise ValueError("invalid state steps")
+            self.run_id = self.state.get("run_id") or run_id
+            if not self.run_id:
+                raise ValueError("state has no run_id")
+            self.state["run_id"] = self.run_id
+            for step in self.steps:
+                self.state["steps"].setdefault(step["step_id"], self._new_row())
+            for row in self.state["steps"].values():
+                for key, value in self._new_row().items():
+                    row.setdefault(key, value)
+            self.state.setdefault("verify_baseline", {})
+            self.state.setdefault("snapshots", {})
+            self.state.setdefault("fix_snapshots", {})
+            self.state.setdefault("notified", False)
+            self.state.setdefault("notify_error", "")
+        else:
+            self.run_id = run_id or f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}"
+            self.state = {
+                "run_id": self.run_id,
+                "plan_sha256": self.plan_digest,
+                "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "verify_baseline": {},
+                "snapshots": {},
+                "fix_snapshots": {},
+                "steps": {step["step_id"]: self._new_row() for step in self.steps},
+                "notified": False,
+                "notify_error": "",
+                "finished": False,
+                "stop_reason": "",
+            }
+
+    @staticmethod
+    def _new_row():
+        return {
+            "status": "pending", "phase": "impl", "agent_id": "", "labels": {},
+            "changed": [], "tests_changed": [], "check_rc": None, "verify_rc": None,
+            "review_status": "", "review_agent_id": "", "review_done": False,
+            "review_reply": "", "fix_agent_id": "", "fix_done": False,
+            "archived": False, "error": "",
+        }
+
+    def save(self):
+        atomic_write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=2))
+
+    def dry_run(self):
+        lines = ["STEP | PROFILE | VERIFY | REVIEW | CHECKPOINT"]
+        for step in self.steps:
+            verify = step.get("verify_cmd")
+            if isinstance(verify, list):
+                verify = " ".join(verify)
+            profile = step["provider"]
+            if step.get("thinking"):
+                profile += f" ({step['thinking']})"
+            lines.append(" | ".join([
+                step["step_id"],
+                profile,
+                verify or "-",
+                f"yes ({step['review_provider']})" if step["review"] else "no",
+                "yes" if step["checkpoint"] else "no",
+            ]))
+        print(cap_output("\n".join(lines), OUTPUT_LIMIT))
+
+    def write_brief(self, tag, brief, kind="impl"):
+        text = brief.strip()
+        if "[STEP_ID:" not in text:
+            text = f"[STEP_ID: {tag}]\n{text}"
+        if kind == "impl" and "Verification:" not in text:
+            text += (
+                f"\n\nReply in <= 8 lines using exactly one ID and one status line:\n"
+                f"ID: {tag}\nStatus: done | blocked\nChanged: <files>\n"
+                "Verification: pass | fail | skipped\nChecks: <one line>\nNotes: <blocker or none>"
+            )
+        elif kind == "review" and "Findings:" not in text:
+            text += (
+                f"\n\nReply in <= 8 lines:\nID: {tag}\nStatus: pass | needs-fix\n"
+                "Findings: <critical bugs/regressions only, max 5, 1 line each>"
+            )
+        path = (
+            Path(tempfile.gettempdir())
+            / f"orche-{safe_key(self.run_id)}-{safe_key(tag)}.brief.txt"
+        )
+        atomic_write(path, text + "\n")
+        return path
+
+    def run_baseline(self):
+        for step in self.steps:
+            sid = step["step_id"]
+            if step["verify_cmd"] is not None and sid not in self.state["verify_baseline"]:
+                rc, _ = run_verify(step["verify_cmd"], self.cwd, step["timeout"])
+                self.state["verify_baseline"][sid] = "pass" if rc == 0 else "fail"
+        self.save()
+
+    def launch(self, step_id, title, provider, brief_file, mode=None, thinking=None):
+        agent_id = launch_worker(argparse.Namespace(
+            run_id=self.run_id, step_id=step_id, title=title, provider=provider,
+            mode=mode, thinking=thinking, cwd=str(self.cwd), brief_file=brief_file))
+        if not agent_id:
+            raise RunError(f"missing worker ID for {step_id}")
+        return agent_id
+
+    def find_worker(self, tag):
+        agents = agents_by_id()
+        matches = [
+            aid for aid, agent in agents.items()
+            if step_matches(agent, self.run_id, tag)
+        ]
+        if len(matches) > 1:
+            raise RunError(f"ambiguous workers for {tag}")
+        if not matches:
+            raise RunError(
+                f"interrupted worker {tag}: labeled worker not found; refusing to relaunch")
+        return matches[0]
+
+    def start_worker_phase(self, step, row, phase, tag, title, provider, brief, kind,
+                           mode=None, thinking=None):
+        row["phase"] = phase
+        row["labels"] = {"orche_run": self.run_id, "orche_step": tag}
+        if phase == "review":
+            row.update(review_done=False, review_agent_id="", review_reply="")
+        else:
+            row.update(fix_done=False, fix_agent_id="")
+        self.save()
+        brief_file = self.write_brief(tag, brief, kind=kind)
+        agent_id = self.launch(tag, title, provider, brief_file, mode=mode, thinking=thinking)
+        if phase == "review":
+            row["review_agent_id"] = agent_id
+        else:
+            row["fix_agent_id"] = agent_id
+        self.save()
+        return agent_id
+
+    def review_brief(self, step, row):
+        sid = step["step_id"]
+        return (
+            "Read-only review. Do NOT edit, create, or delete any files.\n"
+            f"Review the implementation of step {sid}.\n\n"
+            f"Original brief:\n{step['brief'].strip()}\n\n"
+            f"Changed files: {', '.join(row['changed']) or 'none'}\n"
+            "Inspect only scoped diffs and the changed files."
+        )
+
+    def run_review(self, step, row):
+        sid = step["step_id"]
+        rev_id = f"{sid}-rev1"
+        if row.get("review_done"):
+            return row.get("review_reply", ""), row.get("review_status") == "needs-fix"
+        if not row.get("review_agent_id"):
+            row["review_agent_id"] = self.find_worker(rev_id)
+            self.save()
+        agent_id = row["review_agent_id"]
+        status = wait_agent_status(agent_id, step["timeout"])
+        check_worker_status(status, f"{sid} review", step["timeout"])
+        reply = extract_reply(agent_id, 60)
+        ok, reason = matches_expected(reply, rev_id, "review")
+        if not ok:
+            raise RunError(f"{sid} invalid review reply: {reason}")
+        status_line = next(
+            (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
+        token = status_line.lower().rstrip(".").strip()
+        if token in ("pass", "통과"):
+            row.update(review_status="pass", review_reply=reply, review_done=True)
+        elif token in ("needs-fix", "수정필요"):
+            row.update(review_status="needs-fix", review_reply=reply, review_done=True)
+        else:
+            raise RunError(f"{sid} review status: {status_line.strip()}")
+        self.save()
+        archive_quietly(agent_id)
+        return reply, row["review_status"] == "needs-fix"
+
+    def fix_brief(self, step, review_reply):
+        return (
+            step["brief"].strip()
+            + "\n\nReview findings (needs-fix):\n"
+            + review_reply.strip()
+            + "\n\nAddress the review findings above. Edit only allowed paths: "
+            + ", ".join(step["allow"])
+        )
+
+    def run_fix(self, step, row):
+        sid = step["step_id"]
+        fix_id = f"{sid}-fix1"
+        if row.get("fix_done"):
+            return
+        if not row.get("fix_agent_id"):
+            row["fix_agent_id"] = self.find_worker(fix_id)
+            self.save()
+        agent_id = row["fix_agent_id"]
+        status = wait_agent_status(agent_id, step["timeout"])
+        check_worker_status(status, f"{sid} fix", step["timeout"])
+        reply = extract_reply(agent_id, 60)
+        ok, reason = matches_expected(reply, fix_id, "impl")
+        if not ok:
+            raise RunError(f"{sid} invalid fix reply: {reason}")
+        status_line = next(
+            (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
+        if status_line.lower().rstrip(".").strip() not in ("완료", "done"):
+            raise RunError(f"{sid} fix status: {status_line.strip()}")
+        self.check_fix_files(step, row)
+        self.verify_step(step, row)
+        self.check_fix_files(step, row)
+        row["fix_done"] = True
+        self.save()
+        archive_quietly(agent_id)
+
+    def check_step_files(self, step, row):
+        sid = step["step_id"]
+        with working_dir(str(self.cwd)):
+            changed, check_rc, error = check_files(
+                self.state["snapshots"][sid], step["allow"], step["no_commit"],
+                step["require_change"])
+        tests_changed = sorted(
+            set(row.get("tests_changed", []))
+            | {p for p in changed if is_test_path(p)})
+        row.update(changed=changed, tests_changed=tests_changed, check_rc=check_rc)
+        self.save()
+        if check_rc != 0:
+            raise RunError(f"{sid} file check failed (rc {check_rc}): {error}")
+
+    def check_fix_files(self, step, row):
+        sid = step["step_id"]
+        fix_snap = self.state.get("fix_snapshots", {}).get(sid)
+        if fix_snap is None:
+            raise RunError(f"{sid} missing fix snapshot")
+        with working_dir(str(self.cwd)):
+            fix_changed, fix_rc, fix_error = check_files(
+                fix_snap, step["allow"], step["no_commit"], step["require_change"])
+            all_changed, all_rc, all_error = check_files(
+                self.state["snapshots"][sid], step["allow"], step["no_commit"], False)
+        tests_changed = sorted(
+            set(row.get("tests_changed", []))
+            | {p for p in list(all_changed) + list(fix_changed) if is_test_path(p)})
+        check_rc = fix_rc or all_rc
+        error = fix_error or all_error
+        row.update(changed=all_changed, tests_changed=tests_changed, check_rc=check_rc)
+        self.save()
+        if check_rc != 0:
+            raise RunError(f"{sid} file check failed (rc {check_rc}): {error}")
+
+    def verify_step(self, step, row):
+        sid = step["step_id"]
+        if step["verify_cmd"] is None:
+            return
+        rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"])
+        row["verify_rc"] = rc
+        self.save()
+        if rc != 0:
+            raise RunError(
+                f"{sid} verify_cmd failed (rc {rc}): {output[:200]}",
+                code=124 if rc == 124 else 1)
+
+    def finish_step(self, step, row):
+        row["phase"] = "done"
+        row["status"] = "DONE"
+        self.save()
+        if row["agent_id"]:
+            ok, error = archive_quietly(row["agent_id"])
+            row["archived"] = ok
+            if not ok:
+                row["archive_error"] = error
+            self.save()
+
+    def run_step(self, step, row):
+        sid = step["step_id"]
+        if row["status"] == "DONE":
+            return
+        if row["status"] == "FAILED":
+            raise RunError(f"step previously failed; refusing to relaunch {sid}")
+        if row["status"] not in ("pending", "launching", "RUNNING"):
+            raise RunError(f"unexpected step state for {sid}: {row['status']}")
+        if sid not in self.state["snapshots"]:
+            with working_dir(str(self.cwd)):
+                self.state["snapshots"][sid] = snapshot()
+            self.save()
+        if row.get("phase", "impl") == "impl":
+            if row["status"] == "pending":
+                row.update(status="launching", phase="impl",
+                           labels={"orche_run": self.run_id, "orche_step": sid},
+                           error="")
+                self.save()
+                brief_file = self.write_brief(sid, step["brief"], kind="impl")
+                agent_id = self.launch(
+                    sid, step["title"], step["provider"], brief_file,
+                    mode=step.get("mode"), thinking=step.get("thinking"))
+                row.update(agent_id=agent_id, status="RUNNING")
+                self.save()
+            elif not row["agent_id"]:
+                row.update(agent_id=self.find_worker(sid), status="RUNNING")
+                self.save()
+            status = wait_agent_status(row["agent_id"], step["timeout"])
+            check_worker_status(status, sid, step["timeout"])
+            reply = extract_reply(row["agent_id"], 60)
+            ok, reason = matches_expected(reply, sid, "impl")
+            if not ok:
+                raise RunError(f"{sid} invalid worker reply: {reason}")
+            status_line = next(
+                (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
+            if status_line.lower().rstrip(".").strip() not in ("완료", "done"):
+                raise RunError(f"{sid} worker status: {status_line.strip()}")
+            self.check_step_files(step, row)
+            self.verify_step(step, row)
+            self.check_step_files(step, row)
+            if step["review"]:
+                rev_id = f"{sid}-rev1"
+                self.start_worker_phase(
+                    step, row, "review", rev_id, f"[Orche] review {sid}",
+                    step["review_provider"], self.review_brief(step, row), "review")
+            else:
+                self.finish_step(step, row)
+                return
+        if row.get("phase") == "review":
+            review_reply, needs_fix = self.run_review(step, row)
+            self.check_step_files(step, row)
+            if not needs_fix:
+                self.finish_step(step, row)
+                return
+            if sid not in self.state["fix_snapshots"]:
+                with working_dir(str(self.cwd)):
+                    self.state["fix_snapshots"][sid] = snapshot()
+                self.save()
+            fix_id = f"{sid}-fix1"
+            self.start_worker_phase(
+                step, row, "fix", fix_id, f"[Orche] fix {sid}",
+                step["provider"], self.fix_brief(step, review_reply), "impl",
+                mode=step.get("mode"), thinking=step.get("thinking"))
+        if row.get("phase") == "fix":
+            self.run_fix(step, row)
+            self.finish_step(step, row)
+
+    def step_report(self, sid, row):
+        out = [f"{sid} DONE"]
+        out.append("CHANGED: " + (", ".join(row["changed"]) or "none"))
+        if row["tests_changed"]:
+            out.append("TESTS_CHANGED: " + ", ".join(row["tests_changed"]))
+        if row["verify_rc"] is not None:
+            out.append("VERIFY: " + ("pass" if row["verify_rc"] == 0 else "fail"))
+        if row.get("review_status"):
+            out.append("REVIEW: " + row["review_status"])
+        return out
+
+    def notify(self, agent_id, summary, reason):
+        if self.state.get("notified"):
+            return
+        self.state["notified"] = True
+        self.state["notify_error"] = ""
+        self.save()
+        text = f"[Orche run {self.run_id}] {reason}\n{summary}"
+        try:
+            run_paseo("send", "--no-wait", agent_id, "--", text, expect_json=False)
+        except SystemExit as exc:
+            self.state["notify_error"] = f"notify failed ({exc.code})"
+            self.save()
+
+    def execute(self, notify_agent=None):
+        if self.state.get("stop_reason") in ("checkpoint", "timeout"):
+            self.state["notified"] = False
+        self.run_baseline()
+        lines = []
+        rc = 0
+        stop_reason = "completed"
+        checkpoint_hit = ""
+        for step in self.steps:
+            sid = step["step_id"]
+            row = self.state["steps"][sid]
+            if row["status"] == "DONE":
+                lines.append(f"{sid} DONE (already)")
+                continue
+            try:
+                self.run_step(step, row)
+            except RunError as exc:
+                if exc.code != 124:
+                    row["status"] = "FAILED"
+                row["error"] = str(exc)[:300]
+                self.save()
+                lines.append(f"{sid} FAILED: {exc}")
+                rc = exc.code
+                stop_reason = "timeout" if exc.code == 124 else "failed"
+                break
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                row["status"] = "FAILED"
+                row["error"] = str(exc)[:300]
+                self.save()
+                lines.append(f"{sid} FAILED: {exc}")
+                rc = 1
+                stop_reason = "failed"
+                break
+            except SystemExit as exc:
+                row["status"] = "FAILED"
+                row["error"] = f"paseo call failed (exit {exc.code})"[:300]
+                self.save()
+                lines.append(f"{sid} FAILED: {row['error']}")
+                rc = exc.code if isinstance(exc.code, int) and exc.code else 1
+                stop_reason = "failed"
+                break
+            lines.extend(self.step_report(sid, row))
+            if step["checkpoint"]:
+                checkpoint_hit = sid
+                stop_reason = "checkpoint"
+                break
+        all_done = all(
+            self.state["steps"][step["step_id"]]["status"] == "DONE"
+            for step in self.steps
+        )
+        done_count = sum(
+            1 for step in self.steps
+            if self.state["steps"][step["step_id"]]["status"] == "DONE"
+        )
+        self.state["finished"] = bool(all_done and rc == 0)
+        self.state["stop_reason"] = stop_reason
+        self.save()
+        lines.append(
+            f"RUN: {self.run_id} | {stop_reason} | steps: {done_count}/{len(self.steps)}"
+        )
+        if checkpoint_hit:
+            lines.append(f"CHECKPOINT: {checkpoint_hit}")
+        if all_done and rc == 0:
+            lines.append("ALL_DONE")
+        output = cap_output(
+            "\n".join(lines), OUTPUT_LIMIT,
+            self.state_path.with_name(self.state_path.name + ".log"))
+        if notify_agent:
+            self.notify(notify_agent, output, stop_reason)
+        print(output)
+        return rc
+
+
+def cmd_run(args):
+    try:
+        if args.dry_run:
+            Run(args.plan, args.state, args.run_id).dry_run()
+            return
+        lock_key = "run-" + hashlib.sha256(str(args.state.resolve()).encode()).hexdigest()
+        with file_lock(lock_key):
+            run = Run(args.plan, args.state, args.run_id)
+            rc = run.execute(args.notify_agent)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        sys.stderr.write(f"run: {exc}\n")
         sys.exit(2)
     sys.exit(rc)
 
@@ -811,6 +1568,29 @@ def main():
     batch.add_argument("--state", type=Path, required=True)
     batch.add_argument("--timeout", type=int, default=540)
     batch.set_defaults(func=cmd_run_batch)
+
+    p_peek = sub.add_parser("peek")
+    p_peek.add_argument("file")
+    p_peek.add_argument("--start", type=int, default=1)
+    p_peek.add_argument("--lines", type=int, default=200)
+    p_peek.set_defaults(func=cmd_peek)
+
+    p_ask = sub.add_parser("ask")
+    p_ask.add_argument("--run-id", required=True)
+    p_ask.add_argument("--provider", required=True)
+    p_ask.add_argument("--thinking")
+    p_ask.add_argument("--cwd")
+    p_ask.add_argument("--timeout", type=int, default=180)
+    p_ask.add_argument("--question", required=True)
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--plan", type=Path, required=True)
+    p_run.add_argument("--state", type=Path, required=True)
+    p_run.add_argument("--run-id")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--notify-agent")
+    p_run.set_defaults(func=cmd_run)
 
     args = parser.parse_args()
     args.func(args)

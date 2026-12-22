@@ -87,6 +87,31 @@ python3 "$H" run-batch --run-id "<RUN_ID>" --spec "<spec.json>" --state "<state.
 - **Exit codes:** `0` all passed; `1` a step failed or needs input; `2` bad spec/state; `124` timeout. File-check results appear as `rc:` — `3` out of scope, `4` no allowed change, `5` unexpected commit. **Any non-zero `rc` stops the run: report it.**
 - **Heavy builds:** when parallel workers compete for one build, tell each to wrap only that command: `python3 "$H" lock <key> -- <cmd> <args...>` (same key; serialized per machine and user).
 
+## Autonomous Plan Run (`run`), `ask`, and `peek`
+
+For multi-step sequential work, describe the whole plan once in a `plan.json` and let the engine drive it without coordinator turns until completion, failure, or a checkpoint:
+
+```json
+{
+  "cwd": "/absolute/working/tree",
+  "steps": [{
+    "step_id": "S1", "title": "[Orche] <step>", "provider": "<provider>/<model>",
+    "brief": "<literal worker brief>", "allow": ["src/example.py"],
+    "verify_cmd": "python3 -m unittest", "review": true,
+    "review_provider": "<other-provider>/<model>", "checkpoint": false,
+    "thinking": "medium", "mode": "", "no_commit": true, "timeout": 540
+  }]
+}
+```
+
+- Required: `cwd`, `steps[]` (`step_id`, `title`, `provider`, `brief`, `allow[]`). Optional: `verify_cmd` (string or argv list; runs with the step `timeout`), `require_change` (default `true` when `allow` is non-empty), `review` (bool), `review_provider` (required with `review`), `checkpoint` (bool), `thinking`, `mode`, `no_commit` (default `true`), `timeout` (default `540`).
+- `python3 "$H" run --plan "<plan.json>" --state "<state.json>" --dry-run` prints a compact approval table (step, profile, verify command, review, checkpoint) without executing anything. After approval run the same command without `--dry-run` (optional `--run-id`, `--notify-agent <id>`).
+- Each step runs sequentially: baseline `verify_cmd` result is recorded first; labels (`orche_run`, `orche_step`) for the current phase (`impl`/`review`/`fix`) are persisted to the state before launch; the engine checks changed files against `allow` (flagging paths containing `test`/`spec` and failing when no allowed file changed by default), runs `verify_cmd` itself, re-checks files after verify and after review, runs one read-only review when enabled, and on `needs-fix` runs one fix worker (original brief + review findings) followed by `verify_cmd` re-verification (stop immediately on failure). Worker states other than `idle`/`completed` fail immediately. On pass the worker is archived; `checkpoint: true` stops and reports.
+- Resume with the identical plan/state: a pending step launches once, an interrupted `launching`/`RUNNING` step recovers its labeled worker; if no labeled worker is found the engine stops and reports instead of relaunching.
+- On completion, failure, or checkpoint, `--notify-agent` sends one summary via `paseo send --no-wait` (failure is recorded in the state and the command still exits normally). Final output is capped at 3 KB with a full-log path.
+- `python3 "$H" peek <file> --start <line> --lines <N>` prints line-numbered text (default/max 200 lines, 8 KB cap); binary or missing files exit with an error.
+- `python3 "$H" ask --run-id "<RUN_ID>" --provider "<provider>/<model>" [--thinking <t>] [--cwd <dir>] [--timeout 180] --question "<text|@file>"` runs one read-only investigator and archives it immediately; the prompt requires `file:line` evidence and one `Unverified:` line, and output is capped at 2 KB.
+
 ## Worker Briefing & Lightweight Handoff
 
 Every worker starts with zero parent context. Assign a unique `STEP_ID` (`S1-1`; retry `S1-2`; fix `S1-fix1`; re-review `S1-rev2`). Paste **ONLY** (a) top-level `Constraints` (1–3 lines) from `$WF/PLAN.md` and (b) that step's `### Step N` block into the briefing file, plus up to 3–5 target file paths (and, separately, any read-only references). **Coordinator exclusively owns `$WF/BOARD.md` and `$WF/NOTES.md`** — workers never touch workflow files.
@@ -125,8 +150,11 @@ Reply in 5–8 lines max (in the user's language) starting with your STEP_ID:
 - **Invalid reply format, clean file check:** one read-only re-report, or stop and report.
 - **One review per implementation batch:** pass the combined changed paths (including untracked files), their directories and base commits to one read-only reviewer (`"kind": "review"`) via `run-batch`.
 - **Review `needs-fix`** (shown as `FAILED needs-fix`, exit `1`): allow one fix (`S1-fix1`, interactive: confirm first), reusing the original implementer if eligible, then one re-review (`S1-rev2`, same base commit). If still `needs-fix`, log and stop.
-- **Coordinator owns `$WF/BOARD.md` & `$WF/NOTES.md`:** read only the compact batch summary, never raw logs (open a `REPLY:` file only when the summary is not enough). Mark `[x]` once verification, file check and review pass; log blockers in `$WF/NOTES.md`.
+- **Coordinator owns `$WF/BOARD.md` & `$WF/NOTES.md`:** read only the compact batch summary, never raw logs (`DONE` prints 1 line; open a `REPLY:` file only when a failure summary is not enough). Mark `[x]` once verification, file check and review pass; log blockers in `$WF/NOTES.md`.
+- **Coordinator context diet (hard limits, cumulative per task excluding `$WF/BOARD.md` & `$WF/PLAN.md`):**
+  - **Direct reads:** source code <= 50 lines total (no chunked re-reads), `grep` <= 20 lines, logs/diffs <= 30 relevant lines (`cat` on task logs and unfiltered `git diff` are forbidden).
+  - **Investigation triage (default = straight to implementer):** when the fix target is clear, skip separate investigation and dispatch directly to the implementation worker. Only launch a read-only investigator when a concrete brief cannot be written yet — lightweight worker for locating/fact lookup/log extraction, mid/high-tier worker for complex root-cause analysis (pass symptoms, constraints, and already-ruled-out causes; require <= 10-line summary). **Never chain investigators** (light → mid → impl).
+  - **Keep coordinator lean:** use lower coordinator thinking effort on routine dispatch/status turns. Report mid-run progress in one line (batch, progress, blocker). Count only new implementation batches toward `batch_index` (exclude up to 2 review/fix retries for the same batch). Hand off at the boundary on **`HANDOFF_RECOMMENDED` (3 implementation batches) OR ~80k context**, whichever comes first.
 - **Archive as you go:** workers with `keep: false` are archived automatically once passed. After review, release each kept implementer with `python3 "$H" archive "<RUN_ID>" "<ID>"` unless reused immediately.
-- **Keep the coordinator lean:** report mid-run progress in one line (batch, progress, blocker). On `HANDOFF_RECOMMENDED`, hand off at that batch boundary before starting more work.
 - **Wrap-up:** only after the run is resolved and recorded, run `python3 "$H" cleanup "<RUN_ID>"` (never touch workers from other runs/projects). Because `/handoff-orche` has `disable-model-invocation: true`, do NOT self-invoke it — prompt the user to run it.
 - **Final report to user (<= 10 lines):** completed steps, any blocked/stopped step with reason, usage-routing notes if any, and a 1-line prompt to run `/handoff-orche`.
