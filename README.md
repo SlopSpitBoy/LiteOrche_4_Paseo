@@ -1,4 +1,4 @@
-# Paseo Orchestration Kit (`orche`)
+# Lite Orchestration for Paseo (`orche`)
 
 A lightweight, token-frugal, multi-provider orchestration skill for [Paseo](https://paseo.sh) — zero MCP overhead, zero parent-chat context bleed, and `.md`-driven worker handoffs.
 
