@@ -25,6 +25,8 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
      ```bash
      npx skills add SlopSpitBoy/slopskill
      ```
+   - **Download ZIP:**
+     Download `paseo-orche-kit.zip` from the [latest release](https://github.com/SlopSpitBoy/slopskill/releases/latest), unzip it, and follow the manual install step below.
    - **Manual install:**
      Copy `skills/orche/` and `skills/handoff-orche/` into your shared skills folder:
      ```bash
