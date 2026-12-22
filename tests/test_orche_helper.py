@@ -956,6 +956,100 @@ class RunFlowTest(HelperTestBase):
         self.assertIn("S1 NEEDS_INPUT: pending permissions", saved["steps"]["S1"]["error"])
         self.assertFalse(any(c[0] == "wait" for c in fake.calls))
 
+    def test_pending_permissions_impl_resumes_same_worker(self):
+        fake = FakePaseo()
+        fake.pending_steps = {"S1"}
+        run, state = self.make_run(
+            [self.step("S1")], fake,
+            check_changes=[(["src/a.py"], 0, "")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc1 = run.execute(notify_agent="coord")
+        self.assertEqual(rc1, 1)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "NEEDS_INPUT")
+        self.assertEqual(saved["stop_reason"], "needs_input")
+        self.assertEqual(saved["steps"]["S1"]["error"],
+                         "S1 NEEDS_INPUT: pending permissions")
+        self.assertTrue(saved["notified"])
+        agent_id = saved["steps"]["S1"]["agent_id"]
+        self.assertTrue(agent_id)
+        runs_before = len([c for c in fake.calls if c[0] == "run"])
+
+        fake.pending_steps.clear()
+        run2 = oh.Run(run.plan_path, state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc2 = run2.execute(notify_agent="coord")
+        self.assertEqual(rc2, 0)
+        saved2 = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved2["steps"]["S1"]["agent_id"], agent_id)
+        self.assertEqual(saved2["stop_reason"], "completed")
+        self.assertTrue(saved2["notified"])
+        self.assertEqual(len([c for c in fake.calls if c[0] == "run"]), runs_before)
+        coord_sends = [
+            c for c in fake.calls
+            if c[0] == "send" and len(c) > 2 and c[2] == "coord"
+        ]
+        self.assertEqual(len(coord_sends), 2)
+
+    def test_pending_permissions_review_resumes_same_worker(self):
+        fake = FakePaseo()
+        fake.pending_steps = {"S1-rev1"}
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/model")],
+            fake,
+            check_changes=[(["src/a.py"], 0, "")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc1 = run.execute()
+        self.assertEqual(rc1, 1)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "NEEDS_INPUT")
+        self.assertEqual(saved["stop_reason"], "needs_input")
+        self.assertEqual(saved["steps"]["S1"]["phase"], "review")
+        review_agent = saved["steps"]["S1"]["review_agent_id"]
+        self.assertTrue(review_agent)
+        runs_before = len([c for c in fake.calls if c[0] == "run"])
+
+        fake.pending_steps.clear()
+        run2 = oh.Run(run.plan_path, state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc2 = run2.execute()
+        self.assertEqual(rc2, 0)
+        saved2 = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved2["steps"]["S1"]["review_agent_id"], review_agent)
+        self.assertEqual(len([c for c in fake.calls if c[0] == "run"]), runs_before)
+
+    def test_pending_permissions_fix_resumes_same_worker(self):
+        fake = FakePaseo(replies={
+            "S1-rev1": "ID: S1-rev1\nStatus: needs-fix\nFindings: bug at src/a.py:1",
+        })
+        fake.pending_steps = {"S1-fix1"}
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/model")],
+            fake,
+            check_changes=[(["src/a.py"], 0, "")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc1 = run.execute()
+        self.assertEqual(rc1, 1)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "NEEDS_INPUT")
+        self.assertEqual(saved["stop_reason"], "needs_input")
+        self.assertEqual(saved["steps"]["S1"]["phase"], "fix")
+        fix_agent = saved["steps"]["S1"]["fix_agent_id"]
+        self.assertTrue(fix_agent)
+        runs_before = len([c for c in fake.calls if c[0] == "run"])
+
+        fake.pending_steps.clear()
+        run2 = oh.Run(run.plan_path, state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc2 = run2.execute()
+        self.assertEqual(rc2, 0)
+        saved2 = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved2["steps"]["S1"]["fix_agent_id"], fix_agent)
+        self.assertEqual(len([c for c in fake.calls if c[0] == "run"]), runs_before)
+
     def test_network_error_retries_and_recovers(self):
         fake = FakePaseo()
         fake.wait_status = "error"

@@ -958,9 +958,10 @@ def cmd_run_batch(args):
 
 
 class RunError(Exception):
-    def __init__(self, message, code=1):
+    def __init__(self, message, code=1, status=None):
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 def run_verify(cmd, cwd, timeout=540):
@@ -1237,7 +1238,8 @@ class Run:
                 info = run_paseo("inspect", "--json", agent_id)
                 pending = info.get("PendingPermissions") or info.get("pendingPermissions")
                 if pending:
-                    raise RunError(f"{tag} NEEDS_INPUT: pending permissions")
+                    raise RunError(f"{tag} NEEDS_INPUT: pending permissions",
+                                   code=1, status="NEEDS_INPUT")
             status = (agent or {}).get("status")
             if status in ("idle", "completed"):
                 return status
@@ -1454,8 +1456,11 @@ class Run:
             return
         if row["status"] == "FAILED":
             raise RunError(f"step previously failed; refusing to relaunch {sid}")
-        if row["status"] not in ("pending", "launching", "RUNNING"):
+        if row["status"] not in ("pending", "launching", "RUNNING", "NEEDS_INPUT"):
             raise RunError(f"unexpected step state for {sid}: {row['status']}")
+        if row["status"] == "NEEDS_INPUT":
+            row.update(status="RUNNING", error="")
+            self.save()
         if sid not in self.state["snapshots"]:
             with working_dir(str(self.cwd)):
                 self.state["snapshots"][sid] = snapshot()
@@ -1547,7 +1552,7 @@ class Run:
             self.save()
 
     def execute(self, notify_agent=None):
-        if self.state.get("stop_reason") in ("checkpoint", "timeout"):
+        if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input"):
             self.state["notified"] = False
         lines = []
         rc = 0
@@ -1562,13 +1567,20 @@ class Run:
             try:
                 self.run_step(step, row)
             except RunError as exc:
-                if exc.code != 124:
+                if exc.status == "NEEDS_INPUT":
+                    row["status"] = "NEEDS_INPUT"
+                    stop_reason = "needs_input"
+                    lines.append(f"{sid} NEEDS_INPUT: {exc}")
+                elif exc.code == 124:
+                    stop_reason = "timeout"
+                    lines.append(f"{sid} FAILED: {exc}")
+                else:
                     row["status"] = "FAILED"
+                    stop_reason = "failed"
+                    lines.append(f"{sid} FAILED: {exc}")
                 row["error"] = str(exc)[:300]
                 self.save()
-                lines.append(f"{sid} FAILED: {exc}")
                 rc = exc.code
-                stop_reason = "timeout" if exc.code == 124 else "failed"
                 break
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 row["status"] = "FAILED"
