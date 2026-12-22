@@ -1,0 +1,5 @@
+interface:
+  display_name: "Handoff-Orche"
+  short_description: "Wrap up an orche session and reset BOARD.md for minimal-token restart"
+policy:
+  allow_implicit_invocation: false

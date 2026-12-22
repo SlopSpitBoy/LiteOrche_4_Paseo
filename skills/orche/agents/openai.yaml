@@ -1,0 +1,5 @@
+interface:
+  display_name: "Orche"
+  short_description: "Dispatch PLAN.md steps to Paseo workers with usage-aware routing"
+policy:
+  allow_implicit_invocation: false
