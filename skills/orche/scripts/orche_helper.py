@@ -85,36 +85,49 @@ def cmd_peek(args):
         sys.stderr.write(f"peek: not a file: {path}\n")
         sys.exit(2)
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as f:
+            head = f.read(PEEK_MAX_BYTES)
     except OSError as exc:
         sys.stderr.write(f"peek: cannot read {path}: {exc}\n")
         sys.exit(2)
-    if b"\x00" in raw[:8192]:
+    if b"\x00" in head:
         sys.stderr.write(f"peek: binary file: {path}\n")
         sys.exit(2)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        sys.stderr.write(f"peek: binary or non-UTF-8 file: {path}\n")
-        sys.exit(2)
-    lines = text.splitlines()
     max_lines = min(args.lines, PEEK_MAX_LINES)
     note = "[peek truncated]\n"
     body_limit = PEEK_MAX_BYTES - len(note.encode("utf-8"))
     out = []
     size = 0
     truncated = False
-    last = min(len(lines), args.start - 1 + max_lines)
-    for idx in range(args.start - 1, last):
-        entry = f"{idx + 1}: {lines[idx]}\n"
-        entry_bytes = len(entry.encode("utf-8"))
-        if size + entry_bytes > body_limit:
-            truncated = True
-            break
-        out.append(entry)
-        size += entry_bytes
-    if len(lines) > last:
-        truncated = True
+    lineno = 0
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            for _ in range(args.start - 1):
+                if not f.readline():
+                    break
+                lineno += 1
+            remaining = max_lines
+            while remaining > 0:
+                line = f.readline()
+                if not line:
+                    break
+                lineno += 1
+                entry = f"{lineno}: {line.rstrip(chr(10))}\n"
+                entry_bytes = len(entry.encode("utf-8"))
+                if size + entry_bytes > body_limit:
+                    truncated = True
+                    break
+                out.append(entry)
+                size += entry_bytes
+                remaining -= 1
+            if not truncated and f.readline():
+                truncated = True
+    except OSError as exc:
+        sys.stderr.write(f"peek: cannot read {path}: {exc}\n")
+        sys.exit(2)
+    except UnicodeDecodeError:
+        sys.stderr.write(f"peek: binary or non-UTF-8 file: {path}\n")
+        sys.exit(2)
     if truncated:
         out.append(note)
     sys.stdout.write("".join(out))
@@ -594,7 +607,7 @@ def cmd_cleanup(args):
         with os.scandir(tempfile.gettempdir()) as entries:
             for entry in entries:
                 if (entry.name.startswith(f"orche-{args.run_id}-")
-                        and entry.name.endswith((".json", ".txt"))
+                        and entry.name.endswith((".json", ".txt", ".log"))
                         and entry.is_file(follow_symlinks=False)):
                     os.remove(entry.path)
     print("ARCHIVED:", len(archived), "SKIPPED_NON_IDLE:", ", ".join(skipped) or "none")
@@ -685,6 +698,7 @@ NETWORK_ERROR = re.compile(
     r"timed out|ETIMEDOUT|ECONN|ENOTFOUND|network|socket|fetch failed|connection closed|502|503|504",
     re.I,
 )
+ACTIVE_STATUSES = {"running", "starting", "pending", "queued", "working", "in_progress"}
 
 
 def failure_details(agent_id):
@@ -966,8 +980,15 @@ def run_verify(cmd, cwd, timeout=540):
 
 
 def is_test_path(path):
-    low = path.lower()
-    return "test" in low or "spec" in low
+    parts = [p for p in re.split(r"[\\/]+", path.lower()) if p]
+    if not parts:
+        return False
+    if any(p in {"test", "tests", "__tests__", "spec", "specs"} for p in parts):
+        return True
+    name = parts[-1]
+    if name.startswith(("test_", "test.", "spec.")):
+        return True
+    return bool(re.search(r"[_.](?:test|spec)\.", name))
 
 
 class Run:
@@ -1069,9 +1090,9 @@ class Run:
             for row in self.state["steps"].values():
                 for key, value in self._new_row().items():
                     row.setdefault(key, value)
-            self.state.setdefault("verify_baseline", {})
             self.state.setdefault("snapshots", {})
             self.state.setdefault("fix_snapshots", {})
+            self.state.setdefault("review_snapshots", {})
             self.state.setdefault("notified", False)
             self.state.setdefault("notify_error", "")
         else:
@@ -1080,15 +1101,16 @@ class Run:
                 "run_id": self.run_id,
                 "plan_sha256": self.plan_digest,
                 "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "verify_baseline": {},
                 "snapshots": {},
                 "fix_snapshots": {},
+                "review_snapshots": {},
                 "steps": {step["step_id"]: self._new_row() for step in self.steps},
                 "notified": False,
                 "notify_error": "",
                 "finished": False,
                 "stop_reason": "",
             }
+        self._saved_state_hash = None
 
     @staticmethod
     def _new_row():
@@ -1101,7 +1123,9 @@ class Run:
         }
 
     def save(self):
-        atomic_write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=2))
+        data = json.dumps(self.state, ensure_ascii=False, indent=2)
+        atomic_write(self.state_path, data)
+        self._saved_state_hash = hashlib.sha256(data.encode("utf-8")).hexdigest()
 
     def dry_run(self):
         lines = ["STEP | PROFILE | VERIFY | REVIEW | CHECKPOINT"]
@@ -1125,13 +1149,15 @@ class Run:
         text = brief.strip()
         if "[STEP_ID:" not in text:
             text = f"[STEP_ID: {tag}]\n{text}"
-        if kind == "impl" and "Verification:" not in text:
+        if kind == "impl" and not (
+                "Verification: pass | fail | skipped" in text or "검증: 통과" in text):
             text += (
                 f"\n\nReply in <= 8 lines using exactly one ID and one status line:\n"
                 f"ID: {tag}\nStatus: done | blocked\nChanged: <files>\n"
                 "Verification: pass | fail | skipped\nChecks: <one line>\nNotes: <blocker or none>"
             )
-        elif kind == "review" and "Findings:" not in text:
+        elif kind == "review" and not (
+                "Status: pass | needs-fix" in text or "상태: 통과 | 수정필요" in text):
             text += (
                 f"\n\nReply in <= 8 lines:\nID: {tag}\nStatus: pass | needs-fix\n"
                 "Findings: <critical bugs/regressions only, max 5, 1 line each>"
@@ -1142,14 +1168,6 @@ class Run:
         )
         atomic_write(path, text + "\n")
         return path
-
-    def run_baseline(self):
-        for step in self.steps:
-            sid = step["step_id"]
-            if step["verify_cmd"] is not None and sid not in self.state["verify_baseline"]:
-                rc, _ = run_verify(step["verify_cmd"], self.cwd, step["timeout"])
-                self.state["verify_baseline"][sid] = "pass" if rc == 0 else "fail"
-        self.save()
 
     def launch(self, step_id, title, provider, brief_file, mode=None, thinking=None):
         agent_id = launch_worker(argparse.Namespace(
@@ -1192,13 +1210,60 @@ class Run:
 
     def review_brief(self, step, row):
         sid = step["step_id"]
-        return (
-            "Read-only review. Do NOT edit, create, or delete any files.\n"
-            f"Review the implementation of step {sid}.\n\n"
-            f"Original brief:\n{step['brief'].strip()}\n\n"
-            f"Changed files: {', '.join(row['changed']) or 'none'}\n"
-            "Inspect only scoped diffs and the changed files."
+        head = self.state["snapshots"].get(sid, {}).get("head") or ""
+        lines = [
+            "Read-only review. Do NOT edit, create, or delete any files.",
+            f"Review the implementation of step {sid}.",
+            "",
+            f"Original brief:\n{step['brief'].strip()}",
+            "",
+            f"Changed files: {', '.join(row['changed']) or 'none'}",
+        ]
+        if head:
+            lines.append(f"Base commit (HEAD): {head}")
+        lines.append(
+            f"For tracked files run scoped `git diff {head or '<base>'} -- <files>`; "
+            "read untracked files directly."
         )
+        return "\n".join(lines)
+
+    def wait_worker(self, agent_id, tag, timeout):
+        deadline = time.monotonic() + timeout
+        retries = 0
+        while True:
+            agents = agents_by_id()
+            agent = agents.get(agent_id)
+            if agent is not None:
+                info = run_paseo("inspect", "--json", agent_id)
+                pending = info.get("PendingPermissions") or info.get("pendingPermissions")
+                if pending:
+                    raise RunError(f"{tag} NEEDS_INPUT: pending permissions")
+            status = (agent or {}).get("status")
+            if status in ("idle", "completed"):
+                return status
+            if status in ("error", "closed"):
+                _, error = failure_details(agent_id)
+                if retries < 2 and NETWORK_ERROR.search(error):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RunError(f"{tag} timeout after {timeout}s", code=124)
+                    retries += 1
+                    time.sleep(min(5 * retries, remaining))
+                    if time.monotonic() >= deadline:
+                        raise RunError(f"{tag} timeout after {timeout}s", code=124)
+                    brief = (
+                        f"[STEP_ID: {tag}] Connection dropped. Check git status/diff, "
+                        "finish remaining work, and reply in the required format."
+                    )
+                    run_paseo("send", "--no-wait", agent_id, "--", brief, expect_json=False)
+                    continue
+                raise RunError(f"{tag} worker status: {error or status}")
+            if status not in ACTIVE_STATUSES:
+                raise RunError(f"{tag} worker status: {status or 'worker unavailable'}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RunError(f"{tag} timeout after {timeout}s", code=124)
+            time.sleep(min(3, remaining))
 
     def run_review(self, step, row):
         sid = step["step_id"]
@@ -1209,8 +1274,7 @@ class Run:
             row["review_agent_id"] = self.find_worker(rev_id)
             self.save()
         agent_id = row["review_agent_id"]
-        status = wait_agent_status(agent_id, step["timeout"])
-        check_worker_status(status, f"{sid} review", step["timeout"])
+        self.wait_worker(agent_id, rev_id, step["timeout"])
         reply = extract_reply(agent_id, 60)
         ok, reason = matches_expected(reply, rev_id, "review")
         if not ok:
@@ -1246,8 +1310,7 @@ class Run:
             row["fix_agent_id"] = self.find_worker(fix_id)
             self.save()
         agent_id = row["fix_agent_id"]
-        status = wait_agent_status(agent_id, step["timeout"])
-        check_worker_status(status, f"{sid} fix", step["timeout"])
+        self.wait_worker(agent_id, fix_id, step["timeout"])
         reply = extract_reply(agent_id, 60)
         ok, reason = matches_expected(reply, fix_id, "impl")
         if not ok:
@@ -1263,12 +1326,73 @@ class Run:
         self.save()
         archive_quietly(agent_id)
 
+    def _cwd_git_root(self):
+        res = git("-C", str(self.cwd), "rev-parse", "--show-toplevel", check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        return os.path.realpath(res.stdout.strip())
+
+    def _state_rel_path(self, root=None):
+        root = root or self._cwd_git_root()
+        if not root:
+            return None
+        rel = os.path.normpath(os.path.relpath(
+            os.path.realpath(self.state_path), root))
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+            return None
+        return rel
+
+    def _state_matches_saved(self):
+        if self._saved_state_hash is None:
+            return False
+        try:
+            data = self.state_path.read_bytes()
+        except OSError:
+            return False
+        return hashlib.sha256(data).hexdigest() == self._saved_state_hash
+
+    def _filter_saved_state(self, changed, check_rc, error, allow, require_change):
+        if not check_rc or check_rc == 5 or not changed:
+            return changed, check_rc, error
+        if not any(os.path.basename(p) == self.state_path.name for p in changed):
+            return changed, check_rc, error
+        if not self._state_matches_saved():
+            return changed, check_rc, error
+        root = self._cwd_git_root()
+        rel_state = self._state_rel_path(root)
+        if not rel_state or rel_state not in changed:
+            return changed, check_rc, error
+        changed = [p for p in changed if p != rel_state]
+        cwd = os.path.realpath(self.cwd)
+        allowed = {os.path.normpath(os.path.relpath(os.path.join(cwd, p), root))
+                   for p in allow}
+        unexpected = [p for p in changed if p not in allowed]
+        if unexpected:
+            return changed, 3, "UNEXPECTED: " + ", ".join(unexpected)
+        if require_change and not allowed & set(changed):
+            return changed, 4, "NO_ALLOWED_CHANGE"
+        return changed, 0, ""
+
+    def check_review_files(self, step, row):
+        sid = step["step_id"]
+        review_snap = self.state["review_snapshots"][sid]
+        with working_dir(str(self.cwd)):
+            changed, check_rc, error = check_files(
+                review_snap, [], step["no_commit"], False)
+            changed, check_rc, error = self._filter_saved_state(
+                changed, check_rc, error, [], False)
+        if check_rc != 0:
+            raise RunError(f"{sid} review file check failed (rc {check_rc}): {error}")
+        return changed, check_rc, error
+
     def check_step_files(self, step, row):
         sid = step["step_id"]
         with working_dir(str(self.cwd)):
             changed, check_rc, error = check_files(
                 self.state["snapshots"][sid], step["allow"], step["no_commit"],
                 step["require_change"])
+            changed, check_rc, error = self._filter_saved_state(
+                changed, check_rc, error, step["allow"], step["require_change"])
         tests_changed = sorted(
             set(row.get("tests_changed", []))
             | {p for p in changed if is_test_path(p)})
@@ -1285,8 +1409,12 @@ class Run:
         with working_dir(str(self.cwd)):
             fix_changed, fix_rc, fix_error = check_files(
                 fix_snap, step["allow"], step["no_commit"], step["require_change"])
+            fix_changed, fix_rc, fix_error = self._filter_saved_state(
+                fix_changed, fix_rc, fix_error, step["allow"], step["require_change"])
             all_changed, all_rc, all_error = check_files(
                 self.state["snapshots"][sid], step["allow"], step["no_commit"], False)
+            all_changed, all_rc, all_error = self._filter_saved_state(
+                all_changed, all_rc, all_error, step["allow"], False)
         tests_changed = sorted(
             set(row.get("tests_changed", []))
             | {p for p in list(all_changed) + list(fix_changed) if is_test_path(p)})
@@ -1347,8 +1475,7 @@ class Run:
             elif not row["agent_id"]:
                 row.update(agent_id=self.find_worker(sid), status="RUNNING")
                 self.save()
-            status = wait_agent_status(row["agent_id"], step["timeout"])
-            check_worker_status(status, sid, step["timeout"])
+            status = self.wait_worker(row["agent_id"], sid, step["timeout"])
             reply = extract_reply(row["agent_id"], 60)
             ok, reason = matches_expected(reply, sid, "impl")
             if not ok:
@@ -1362,6 +1489,9 @@ class Run:
             self.check_step_files(step, row)
             if step["review"]:
                 rev_id = f"{sid}-rev1"
+                with working_dir(str(self.cwd)):
+                    self.state["review_snapshots"][sid] = snapshot()
+                self.save()
                 self.start_worker_phase(
                     step, row, "review", rev_id, f"[Orche] review {sid}",
                     step["review_provider"], self.review_brief(step, row), "review")
@@ -1369,7 +1499,12 @@ class Run:
                 self.finish_step(step, row)
                 return
         if row.get("phase") == "review":
+            if sid not in self.state["review_snapshots"]:
+                with working_dir(str(self.cwd)):
+                    self.state["review_snapshots"][sid] = snapshot()
+                self.save()
             review_reply, needs_fix = self.run_review(step, row)
+            self.check_review_files(step, row)
             self.check_step_files(step, row)
             if not needs_fix:
                 self.finish_step(step, row)
@@ -1414,7 +1549,6 @@ class Run:
     def execute(self, notify_agent=None):
         if self.state.get("stop_reason") in ("checkpoint", "timeout"):
             self.state["notified"] = False
-        self.run_baseline()
         lines = []
         rc = 0
         stop_reason = "completed"

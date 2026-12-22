@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,11 @@ class FakePaseo:
         self.send_fail = send_fail
         self.counter = 0
         self.wait_status = "idle"
+        self.pending_steps = set()
+        self.error_message = ""
+        self.status_after_send = None
+        self.status_by_step = {}
+        self.after_send_status_by_step = {}
 
     @staticmethod
     def _labels(args):
@@ -29,6 +35,15 @@ class FakePaseo:
             args[i + 1] for i, item in enumerate(args)
             if item == "--label" and i + 1 < len(args)
         ]
+
+    def agent_status(self, aid):
+        step = self.agents.get(aid)
+        if step in self.status_by_step:
+            return self.status_by_step[step]
+        for item in self.ls_items:
+            if item.get("id") == aid and item.get("status"):
+                return item["status"]
+        return self.wait_status
 
     def __call__(self, *args, expect_json=True):
         self.calls.append(args)
@@ -44,6 +59,10 @@ class FakePaseo:
             return aid
         if cmd == "wait":
             return {"status": self.wait_status}
+        if cmd == "inspect":
+            aid = args[-1]
+            pending = ["permission"] if self.agents.get(aid) in self.pending_steps else []
+            return {"Status": self.agent_status(aid), "PendingPermissions": pending}
         if cmd == "logs":
             aid = args[-1]
             step = self.agents.get(aid, "unknown")
@@ -56,18 +75,35 @@ class FakePaseo:
                         f"ID: {step}\nStatus: done\nChanged: x\n"
                         "Verification: pass\nChecks: ok\nNotes: none"
                     )
-            return {"items": [
-                {"type": "user_message", "text": "q"},
-                {"type": "assistant_message", "text": reply},
-            ]}
+            items = [{"type": "user_message", "text": "q"}]
+            if self.error_message and self.agent_status(aid) in ("error", "closed"):
+                items.append({"type": "error", "message": self.error_message})
+            items.append({"type": "assistant_message", "text": reply})
+            return {"items": items}
         if cmd == "archive":
             return ""
         if cmd == "send":
             if self.send_fail:
                 raise SystemExit(1)
+            aid = args[2] if len(args) > 2 else ""
+            step = self.agents.get(aid)
+            if step in self.after_send_status_by_step:
+                self.status_by_step[step] = self.after_send_status_by_step[step]
+            elif self.status_after_send is not None:
+                self.wait_status = self.status_after_send
             return ""
         if cmd == "ls":
-            return self.ls_items
+            items = [dict(item) for item in self.ls_items]
+            ids = {item.get("id") for item in items}
+            for aid, step in self.agents.items():
+                if aid in ids:
+                    continue
+                items.append({
+                    "id": aid,
+                    "labels": {"orche_run": "r1", "orche_step": step},
+                    "status": self.agent_status(aid),
+                })
+            return items
         raise AssertionError(f"unexpected paseo call: {args}")
 
 
@@ -167,6 +203,21 @@ class PeekTest(HelperTestBase):
         with self.assertRaises(SystemExit) as ctx:
             self.run_peek(oh.argparse.Namespace(file=str(self.dir / "nope.txt"), start=1, lines=10))
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_non_utf8_after_guard_exits_2(self):
+        path = self.dir / "bad.txt"
+        path.write_bytes(b"a" * 9000 + b"\xff")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            oh.cmd_peek(oh.argparse.Namespace(file=str(path), start=1, lines=200))
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("binary or non-UTF-8 file", err.getvalue())
+
+    def test_start_beyond_eof_is_empty(self):
+        path = self.dir / "short.txt"
+        path.write_text("a\nb\n", encoding="utf-8")
+        out, _ = self.run_peek(oh.argparse.Namespace(file=str(path), start=10, lines=5))
+        self.assertEqual(out, "")
 
 
 class AskTest(HelperTestBase):
@@ -370,7 +421,7 @@ class RunFlowTest(HelperTestBase):
             [self.step("S1", verify_cmd="echo ok"),
              self.step("S2", verify_cmd="echo ok")],
             fake,
-            verify_codes=[0, 0, 0, 0],
+            verify_codes=[0, 0],
             check_changes=[
                 (["src/a.py", "tests/test_a.py"], 0, ""),
                 (["src/a.py"], 0, ""),
@@ -385,7 +436,7 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(saved["steps"]["S2"]["status"], "DONE")
         self.assertEqual(saved["steps"]["S1"]["tests_changed"], ["tests/test_a.py"])
         self.assertEqual(saved["steps"]["S1"]["verify_rc"], 0)
-        self.assertEqual(saved["verify_baseline"], {"S1": "pass", "S2": "pass"})
+        self.assertNotIn("verify_baseline", saved)
         self.assertIn("TESTS_CHANGED: tests/test_a.py", out.getvalue())
         self.assertIn("ALL_DONE", out.getvalue())
         verify_calls = [c for c in fake.calls if c[0] == "run"]
@@ -432,7 +483,7 @@ class RunFlowTest(HelperTestBase):
             [self.step("S1", verify_cmd="echo ok", review=True,
                        review_provider="r/model")],
             fake,
-            verify_codes=[0, 0, 1],
+            verify_codes=[0, 1],
             check_changes=[(["src/a.py"], 0, ""), (["src/a.py"], 0, "")],
         )
         out = io.StringIO()
@@ -619,7 +670,11 @@ class RunFlowTest(HelperTestBase):
         run, state = self.make_run(
             [self.step("S1", verify_cmd="echo ok", review=True,
                        review_provider="r/m")], fake,
-            verify_codes=[0, 0],
+            verify_codes=[0],
+            snapshot_values=[
+                {"git": True, "head": "h0", "files": {}},
+                {"git": True, "head": "h0", "files": {"src/a.py": "rev"}},
+            ],
             check_changes=[
                 (["src/a.py"], 0, ""),
                 (["src/a.py", "tests/test_x.py"], 0, ""),
@@ -631,8 +686,14 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(rc, 1)
         saved = json.loads(state.read_text(encoding="utf-8"))
         self.assertEqual(saved["steps"]["S1"]["tests_changed"], ["tests/test_x.py"])
+        self.assertEqual(saved["steps"]["S1"]["changed"], ["src/a.py", "tests/test_x.py"])
+        self.assertIn("review file check failed", saved["steps"]["S1"]["error"])
         self.assertIn("secret.py", saved["steps"]["S1"]["error"])
         self.assertEqual(len(run._test_check_calls), 3)
+        review_call = run._test_check_calls[2]
+        self.assertEqual(review_call[0]["files"], {"src/a.py": "rev"})
+        self.assertEqual(review_call[1], [])
+        self.assertFalse(review_call[3])
 
     def test_worker_error_statuses_fail_immediately(self):
         for index, wait_status in enumerate(["error", "failed", "closed"]):
@@ -747,11 +808,21 @@ class RunFlowTest(HelperTestBase):
 
     def test_timeout_resume_completion_notifies(self):
         fake = FakePaseo()
-        fake.wait_status = "timeout"
+        fake.wait_status = "running"
         run, state = self.make_run(
-            [self.step("S1")], fake,
+            [self.step("S1", timeout=5)], fake,
             check_changes=[(["src/a.py"], 0, ""), (["src/a.py"], 0, "")])
-        with contextlib.redirect_stdout(io.StringIO()):
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            return clock["t"]
+
+        def fake_sleep(sec):
+            clock["t"] += sec
+
+        with mock.patch.object(oh.time, "monotonic", side_effect=fake_monotonic), \
+                mock.patch.object(oh.time, "sleep", side_effect=fake_sleep), \
+                contextlib.redirect_stdout(io.StringIO()):
             rc1 = run.execute(notify_agent="coord")
         self.assertEqual(rc1, 124)
         self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
@@ -759,7 +830,8 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(saved["stop_reason"], "timeout")
         self.assertTrue(saved["notified"])
         fake.wait_status = "idle"
-        run2 = oh.Run(self.write_plan([self.step("S1")], name="plan.json"), state)
+        run2 = oh.Run(self.write_plan(
+            [self.step("S1", timeout=5)], name="plan.json"), state)
         with contextlib.redirect_stdout(io.StringIO()):
             rc2 = run2.execute(notify_agent="coord")
         self.assertEqual(rc2, 0)
@@ -777,7 +849,7 @@ class RunFlowTest(HelperTestBase):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = run.execute()
         self.assertEqual(rc, 0)
-        self.assertEqual(len(run._test_subprocess_calls), 2)
+        self.assertEqual(len(run._test_subprocess_calls), 1)
         self.assertTrue(all(
             call[1]["timeout"] == 9 for call in run._test_subprocess_calls))
 
@@ -795,6 +867,7 @@ class RunFlowTest(HelperTestBase):
             [self.step("S1", review=True, review_provider="r/m")], fake,
             snapshot_values=[
                 {"git": True, "head": "impl", "files": {}},
+                {"git": True, "head": "review", "files": {}},
                 {"git": True, "head": "fix", "files": {}},
             ],
             check_handler=check_handler,
@@ -811,7 +884,7 @@ class RunFlowTest(HelperTestBase):
         fake = FakePaseo()
         run, state = self.make_run(
             [self.step("S1", verify_cmd="echo ok")], fake,
-            verify_codes=[0, 124],
+            verify_codes=[124],
             check_changes=[
                 (["src/a.py"], 0, ""), (["src/a.py"], 0, ""),
                 (["src/a.py"], 0, ""),
@@ -851,6 +924,356 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(saved["stop_reason"], "failed")
         sends = [c for c in fake.calls if c[0] == "send"]
         self.assertEqual(len(sends), 1)
+
+    def test_review_snapshot_saved_and_readonly_check(self):
+        fake = FakePaseo()
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/m")], fake,
+            snapshot_values=[
+                {"git": True, "head": "impl0", "files": {}},
+                {"git": True, "head": "rev0", "files": {"src/a.py": "x"}},
+            ],
+            check_changes=[(["src/a.py"], 0, ""), (["src/a.py"], 0, "")],
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["review_snapshots"]["S1"]["head"], "rev0")
+        review_calls = [c for c in run._test_check_calls if c[1] == []]
+        self.assertEqual(len(review_calls), 1)
+        self.assertEqual(review_calls[0][0]["head"], "rev0")
+        self.assertFalse(review_calls[0][3])
+
+    def test_pending_permissions_fails_immediately(self):
+        fake = FakePaseo()
+        fake.pending_steps = {"S1"}
+        run, state = self.make_run([self.step("S1")], fake)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 1)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertIn("S1 NEEDS_INPUT: pending permissions", saved["steps"]["S1"]["error"])
+        self.assertFalse(any(c[0] == "wait" for c in fake.calls))
+
+    def test_network_error_retries_and_recovers(self):
+        fake = FakePaseo()
+        fake.wait_status = "error"
+        fake.error_message = "network timeout"
+        fake.status_after_send = "idle"
+        run, state = self.make_run(
+            [self.step("S1")], fake,
+            check_changes=[(["src/a.py"], 0, ""), (["src/a.py"], 0, "")])
+        sleeps = []
+        with mock.patch.object(oh.time, "sleep", side_effect=sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        sends = [c for c in fake.calls if c[0] == "send"]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("[STEP_ID: S1] Connection dropped.", sends[0][-1])
+        self.assertEqual(sleeps, [5])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
+
+    def test_network_error_retry_cap_is_two(self):
+        fake = FakePaseo()
+        fake.wait_status = "error"
+        fake.error_message = "connection closed"
+        run, state = self.make_run([self.step("S1")], fake)
+        sleeps = []
+        with mock.patch.object(oh.time, "sleep", side_effect=sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 1)
+        sends = [c for c in fake.calls if c[0] == "send"]
+        self.assertEqual(len(sends), 2)
+        self.assertEqual(sleeps, [5, 10])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertIn("worker status: connection closed", saved["steps"]["S1"]["error"])
+
+    def test_wait_worker_missing_failed_and_timeout(self):
+        fake = FakePaseo()
+        run, state = self.make_run([self.step("S1")], fake)
+        with self.assertRaises(oh.RunError) as ctx:
+            run.wait_worker("missing", "S1", 5)
+        self.assertIn("worker status: worker unavailable", str(ctx.exception))
+        fake.agents["a1"] = "S1"
+        fake.wait_status = "failed"
+        with self.assertRaises(oh.RunError) as ctx:
+            run.wait_worker("a1", "S1", 5)
+        self.assertIn("worker status: failed", str(ctx.exception))
+        fake.wait_status = "running"
+        with self.assertRaises(oh.RunError) as ctx:
+            run.wait_worker("a1", "S1", 0)
+        self.assertEqual(ctx.exception.code, 124)
+        self.assertIn("timeout after 0s", str(ctx.exception))
+
+    def test_retry_deadline_expiry_does_not_send(self):
+        fake = FakePaseo()
+        fake.wait_status = "error"
+        fake.error_message = "network timeout"
+        run, state = self.make_run([self.step("S1", timeout=5)], fake)
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            return clock["t"]
+
+        def fake_sleep(sec):
+            clock["t"] += sec
+
+        with mock.patch.object(oh.time, "monotonic", side_effect=fake_monotonic), \
+                mock.patch.object(oh.time, "sleep", side_effect=fake_sleep), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 124)
+        self.assertEqual([c for c in fake.calls if c[0] == "send"], [])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["stop_reason"], "timeout")
+        self.assertIn("timeout after 5s", saved["steps"]["S1"]["error"])
+
+    def test_unexpected_statuses_fail_immediately_without_polling(self):
+        for index, status in enumerate(["failed", "cancelled", "stopped", "weird"]):
+            fake = FakePaseo()
+            fake.wait_status = status
+            run, state = self.make_run(
+                [self.step("S1")], fake, state_name=f"state-u{index}.json")
+            sleep = mock.Mock()
+            with mock.patch.object(oh.time, "sleep", sleep), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = run.execute()
+            self.assertEqual(rc, 1)
+            sleep.assert_not_called()
+            saved = json.loads(state.read_text(encoding="utf-8"))
+            self.assertIn(f"worker status: {status}", saved["steps"]["S1"]["error"])
+
+    def test_review_network_retry_uses_rev_tag(self):
+        fake = FakePaseo()
+        fake.status_by_step = {"S1": "idle", "S1-rev1": "error"}
+        fake.after_send_status_by_step = {"S1-rev1": "idle"}
+        fake.error_message = "network timeout"
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/m")], fake)
+        sleeps = []
+        with mock.patch.object(oh.time, "sleep", side_effect=sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        sends = [c for c in fake.calls if c[0] == "send"]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("[STEP_ID: S1-rev1] Connection dropped.", sends[0][-1])
+        self.assertEqual(sleeps, [5])
+
+    def test_fix_network_retry_uses_fix_tag(self):
+        fake = FakePaseo(replies={
+            "S1-rev1": "ID: S1-rev1\nStatus: needs-fix\nFindings: bug",
+        })
+        fake.status_by_step = {"S1": "idle", "S1-rev1": "idle", "S1-fix1": "error"}
+        fake.after_send_status_by_step = {"S1-fix1": "idle"}
+        fake.error_message = "connection closed"
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/m")], fake)
+        sleeps = []
+        with mock.patch.object(oh.time, "sleep", side_effect=sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        sends = [c for c in fake.calls if c[0] == "send"]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("[STEP_ID: S1-fix1] Connection dropped.", sends[0][-1])
+        self.assertEqual(sleeps, [5])
+
+    def test_unignored_state_path_inside_git_repo_not_flagged(self):
+        repo = self.dir / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "src/a.py")
+        git("commit", "-m", "init")
+        plan = self.write_plan(
+            [self.step("S1", review=True, review_provider="r/m",
+                       require_change=False)], cwd=repo)
+        state = repo / "state.json"
+        run = oh.Run(plan, state)
+        state.write_text("{}", encoding="utf-8")
+        with oh.working_dir(str(repo)):
+            snap = oh.snapshot()
+        run.state["snapshots"]["S1"] = snap
+        run.state["review_snapshots"]["S1"] = snap
+        run.state["fix_snapshots"]["S1"] = snap
+        run.save()
+        step = run.steps[0]
+        row = run._new_row()
+        changed, rc, error = run.check_review_files(step, row)
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(changed, [])
+        run.check_step_files(step, row)
+        self.assertEqual(row["check_rc"], 0)
+        self.assertEqual(row["changed"], [])
+        run.check_fix_files(step, row)
+        self.assertEqual(row["check_rc"], 0)
+        self.assertEqual(row["changed"], [])
+        for call, needle in [
+            (run.check_review_files, "review file check failed"),
+            (run.check_step_files, "file check failed"),
+            (run.check_fix_files, "file check failed"),
+        ]:
+            state.write_text("tampered", encoding="utf-8")
+            with self.assertRaises(oh.RunError) as ctx:
+                call(step, row)
+            self.assertIn(needle, str(ctx.exception))
+            self.assertIn("state.json", str(ctx.exception))
+
+    def test_in_repo_state_path_full_flow_no_false_unexpected(self):
+        repo = self.dir / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "src/a.py")
+        git("commit", "-m", "init")
+        plan = self.write_plan(
+            [self.step("S1", review=True, review_provider="r/m",
+                       require_change=False)], cwd=repo)
+        state = repo / "state.json"
+        fake = FakePaseo(replies={
+            "S1-rev1": "ID: S1-rev1\nStatus: needs-fix\nFindings: bug",
+        })
+        with mock.patch.object(oh, "run_paseo", side_effect=fake), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run = oh.Run(plan, state)
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "needs-fix")
+        self.assertTrue(saved["steps"]["S1"]["fix_done"])
+        self.assertEqual(saved["steps"]["S1"]["error"], "")
+        self.assertNotIn("state.json", saved["steps"]["S1"]["changed"])
+
+    def test_legacy_state_with_verify_baseline_loads(self):
+        plan = self.write_plan([self.step("S1")])
+        row = self.row(status="DONE", agent_id="impl-1")
+        state = self.make_state(plan, "r1", {"S1": row}, snapshots={
+            "S1": {"git": True, "head": "h0", "files": {}}})
+        fake = FakePaseo()
+        with mock.patch.object(oh, "run_paseo", side_effect=fake), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run = oh.Run(plan, state, "r1")
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.state["steps"]["S1"]["status"], "DONE")
+
+
+class WriteBriefTest(HelperTestBase):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(oh.tempfile, "gettempdir", return_value=str(self.dir))
+        patch.start()
+        self.addCleanup(patch.stop)
+        plan = self.write_plan([self.step("S1")])
+        self.run_obj = oh.Run(plan, self.dir / "state.json")
+
+    def test_impl_appends_when_plan_brief_has_verification_label(self):
+        path = self.run_obj.write_brief(
+            "S1", "Scope\n- **Verification:** run tests", kind="impl")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("Verification: pass | fail | skipped", text)
+        self.assertIn("Status: done | blocked", text)
+
+    def test_impl_skips_when_reply_format_present(self):
+        brief = "ID: S1\nStatus: done | blocked\nVerification: pass | fail | skipped"
+        text = self.run_obj.write_brief("S1", brief, kind="impl").read_text(encoding="utf-8")
+        self.assertEqual(text.count("Verification: pass | fail | skipped"), 1)
+        text2 = self.run_obj.write_brief("S1", "검증: 통과", kind="impl").read_text(encoding="utf-8")
+        self.assertNotIn("Reply in <= 8 lines", text2)
+
+    def test_review_appends_when_findings_label_present(self):
+        path = self.run_obj.write_brief(
+            "S1-rev1", "Review\n- **Findings:** check", kind="review")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("Status: pass | needs-fix", text)
+        self.assertIn("Findings: <critical", text)
+
+    def test_review_skips_when_status_format_present(self):
+        text = self.run_obj.write_brief(
+            "S1-rev1", "Status: pass | needs-fix", kind="review").read_text(encoding="utf-8")
+        self.assertEqual(text.count("Status: pass | needs-fix"), 1)
+        text2 = self.run_obj.write_brief(
+            "S1-rev1", "상태: 통과 | 수정필요", kind="review").read_text(encoding="utf-8")
+        self.assertNotIn("Reply in <= 8 lines", text2)
+
+
+class ReviewBriefTest(HelperTestBase):
+    def test_base_commit_and_scoped_diff_instruction(self):
+        plan = self.write_plan([self.step("S1", review=True, review_provider="r/m")])
+        run = oh.Run(plan, self.dir / "state.json")
+        run.state["snapshots"]["S1"] = {"git": True, "head": "abc123", "files": {}}
+        step = run.steps[0]
+        row = run._new_row()
+        row["changed"] = ["src/a.py"]
+        text = run.review_brief(step, row)
+        self.assertIn("Base commit (HEAD): abc123", text)
+        self.assertIn("git diff abc123 -- <files>", text)
+        self.assertIn("untracked files directly", text)
+        run.state["snapshots"]["S1"]["head"] = ""
+        text2 = run.review_brief(step, row)
+        self.assertNotIn("Base commit (HEAD):", text2)
+        self.assertIn("git diff <base> -- <files>", text2)
+
+
+class IsTestPathTest(unittest.TestCase):
+    def test_precise_detection(self):
+        for path in ["latest.py", "contest.py", "inspector.py", "respect.py",
+                     "src/attest.py", "src/specimen.py", "README.md"]:
+            self.assertFalse(oh.is_test_path(path), path)
+        for path in [
+            "test/foo.py", "tests/foo.py", "src/__tests__/a.js",
+            "spec/foo.py", "specs/foo.py", "src/tests/a.py",
+            "test_foo.py", "src/foo_test.py", "src/foo.test.js",
+            "src/foo_spec.py", "src/foo.spec.ts", "test.py", "spec.rb",
+            "src\\tests\\test_x.py", "src\\foo_test.py", "TEST/foo.py",
+            "Tests/foo.py", "src/Foo_TEST.PY", "src/Foo.TEST.JS",
+        ]:
+            self.assertTrue(oh.is_test_path(path), path)
+
+
+class CleanupTest(HelperTestBase):
+    def test_cleanup_removes_log_and_keeps_lock(self):
+        names = [
+            "orche-r1-a.json", "orche-r1-a.txt", "orche-r1-a.log",
+            "orche-r1-a.lock", "orche-lock-r1.lock", "orche-r2-a.log",
+        ]
+        for name in names:
+            (self.dir / name).write_text("x", encoding="utf-8")
+        fake = FakePaseo(ls_items=[])
+        out = io.StringIO()
+        with mock.patch.object(oh, "run_paseo", side_effect=fake), \
+                mock.patch.object(oh.tempfile, "gettempdir", return_value=str(self.dir)), \
+                contextlib.redirect_stdout(out):
+            oh.cmd_cleanup(oh.argparse.Namespace(run_id="r1"))
+        self.assertFalse((self.dir / "orche-r1-a.json").exists())
+        self.assertFalse((self.dir / "orche-r1-a.txt").exists())
+        self.assertFalse((self.dir / "orche-r1-a.log").exists())
+        self.assertTrue((self.dir / "orche-r1-a.lock").exists())
+        self.assertTrue((self.dir / "orche-lock-r1.lock").exists())
+        self.assertTrue((self.dir / "orche-r2-a.log").exists())
+        self.assertIn("ARCHIVED: 0", out.getvalue())
 
 
 class VerifyTest(HelperTestBase):
