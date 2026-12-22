@@ -11,10 +11,11 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 4. **Coordinator bloat:** Verbose worker logs and reasoning streams pile up in the coordinator's context.
 
 `orche` fixes all four:
-- **MCP off, CLI on:** Calls `paseo run` / `paseo send` / `paseo wait` / `paseo logs` directly from the terminal only when invoked (`/orche`).
+- **MCP off, CLI on:** Calls the `paseo` CLI directly from the terminal only when invoked (`/orche`).
 - **`.md`-driven execution:** The coordinator writes exact step specs in `workflow/PLAN.md` and tracks progress in `workflow/BOARD.md` (<= 20 lines). Workers start in a clean room, read ONLY their step and listed files, and return a 5–8 line summary.
 - **Cross-provider tiering:** Mix Claude, Gemini, Codex, DeepSeek, etc. under one coordinator using your Paseo profiles — always picking the lowest tier that fits, with cross-family code review.
-- **Smart cache TTL & worker rotation:** Reuses the same worker room across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies every step's file scope and reply strictly via `orche_helper.py`.
+- **Smart cache TTL & worker rotation:** Reuses the same worker room across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies file scope and every reply strictly via `orche_helper.py`.
+- **Resumable batches:** One `run-batch` call dispatches 1–3 workers, waits, validates replies, checks files and archives finished workers. Rerun the same command after a timeout; a `lock` command serializes heavy builds.
 - **Live 5h / weekly usage routing:** Checks `paseo usage ls --json` before each step and automatically steps down or reroutes to another provider when 5h usage crosses 50% / 70% / 90% (or weekly 75% / 90%).
 
 ## Quick Setup (1 Minute)
@@ -23,10 +24,10 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 
    - **One-line install (recommended):**
      ```bash
-     npx skills add SlopSpitBoy/slopskill
+     npx skills add SlopSpitBoy/LiteOrche_4_Paseo
      ```
    - **Download ZIP:**
-     Download `paseo-orche-kit.zip` from the [latest release](https://github.com/SlopSpitBoy/slopskill/releases/latest), unzip it, and follow the manual install step below.
+     Download `paseo-orche-kit.zip` from the [latest release](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/releases/latest), unzip it, and follow the manual install step below.
    - **Manual install:**
      Copy `skills/orche/` and `skills/handoff-orche/` into your shared skills folder:
      ```bash
@@ -78,7 +79,7 @@ First, ask your coordinator (a top-tier session) to write the steps into `workfl
 ## Folder Structure
 
 - `skills/orche/SKILL.md` — The orchestration skill instructions
-- `skills/orche/scripts/orche_helper.py` — Cross-platform Paseo CLI helper (`run-id`, `profiles`, `usage`, `snapshot`, `launch`, `send`, `wait`, `inspect`, `check-files`, `reply`, `cleanup`)
+- `skills/orche/scripts/orche_helper.py` — Cross-platform Paseo CLI helper (`run-id`, `profiles`, `usage`, `snapshot`, `launch`, `send`, `wait`, `inspect`, `check-files`, `reply`, `run-batch`, `lock`, `archive`, `cleanup`)
 - `skills/orche/agents/openai.yaml` — Manual-only policy metadata for Codex
 - `skills/handoff-orche/SKILL.md` — Session wrap-up & history handoff skill
 - `skills/handoff-orche/agents/openai.yaml` — Manual-only policy metadata for Codex

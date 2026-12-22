@@ -56,44 +56,40 @@ Match each profile's provider to `sourceId` (prefer rows with `account.label` wh
 - **5h usage:** `< 50%` as-is | `50%–69%` lower thinking or same-tier peer / non-quota worker | `70%–89%` actively reroute to peer / non-quota worker | `>= 90%` (or `--max-usage`) block provider (stop & report if no peer fits).
 - **Weekly usage:** `>= 75%` prefer rerouting to peer / non-quota worker | `>= 90%` (or `--max-usage`) block provider.
 
-## Paseo CLI Calls (No Paseo MCP Required)
+## One Call per Batch (No Paseo MCP Required)
 
-Use the terminal helper only (`daemon.tools.enabled` may stay `false`).
+Use the terminal helper only (`daemon.tools.enabled` may stay `false`). `run-batch` snapshots, dispatches, waits, validates replies, checks files and archives in a single call. Do not add per-worker `wait`, `reply` or log calls.
 
-1. **Before each implementation step (or batch):** Record `BASE_SHA` once (`git rev-parse HEAD`, empty if non-git/no commits). Keep this same value unchanged through its review, `fix1`, and `rev2` — never re-record it right before a review.
-2. **Before every launch or send**, write the literal briefing below as UTF-8 with a file-write tool or Python (`Path.write_text(..., encoding="utf-8")`). Never interpolate the briefing in a shell.
-   - `BRIEF_FILE`: `<tempdir>/orche-<RUN_ID>-<STEP_ID>.txt`
-   - `SNAP_FILE`: `<tempdir>/orche-<RUN_ID>-<STEP_ID>.json` outside the repo.
-   - Take a fresh snapshot immediately before dispatch, then choose **one** of launch (new) or send (eligible reuse):
-   ```text
-   python3 "$H" snapshot "$SNAP_FILE"
-   python3 "$H" launch --run-id "$RUN_ID" --title "[Orche] <step>" --provider "<provider>/<model>" --brief-file "$BRIEF_FILE" --mode "$MODE" --thinking "$THINK" --cwd "$ROOT"
-   python3 "$H" send "$ID" --brief-file "$BRIEF_FILE"
-   ```
-   Omit empty launch options (`--mode`, `--thinking`, `--cwd`). Save launch stdout as `ID`. On snapshot or dispatch failure or empty ID, log to `$WF/NOTES.md` and stop to report.
-3. **Same-model reuse & rotation:** When reusing the exact same profile/thinking level, check status & idle time:
-   ```bash
-   python3 "$H" inspect "$ID"
-   ```
-   - **Reuse cap:** Reuse a worker for **at most 2–3 consecutive steps** on related files; rotate to a fresh worker after 3 steps or when switching to unrelated files. (Treat `ctx` from `LastUsage` as advisory only — some providers aggregate multiple tool calls per turn or report `0`.)
-   - **Cache TTL guard (Claude-family):** For Claude-family workers (1-hour prompt cache), if `idle_sec >= 3000` (50 min), archive `$ID` and launch fresh (advisory for Gemini/DeepSeek).
-   - **Archive timing:** Keep an implementation worker unarchived until its review passes (so it can handle `S1-fix1` if needed), then archive it.
-4. **Wait with safe timeout (default `540`s = 9m, stays under Claude Code's 10m Bash ceiling; never poll):**
-   ```text
-   python3 "$H" wait "$ID" --timeout 540
-   ```
-   Substitute the approved timeout. On failure or timeout the helper prints `inspect` and exits non-zero.
-   (When Claude Code is the coordinator, set the Bash tool timeout to `600000` ms so it does not cut off `paseo wait` at 2 min.)
-5. **Run `check-files --snapshot "$SNAP_FILE"` immediately when the worker stops**, even on timeout, failed verification or invalid `reply`. Save the exit code before reporting, retrying or archiving.
-   - Implementation/fix: `python3 "$H" check-files --snapshot "$SNAP_FILE" --allow <target files> --require-change --no-commit`. Omit `--no-commit` only for explicitly approved commits. Omit `--require-change` on verification retries (rebuild alone is valid).
-   - Read-only review or re-report: `python3 "$H" check-files --snapshot "$SNAP_FILE" --no-commit`.
-   - **Any non-zero check-files exit: stop and report immediately.** 1/2 = helper error (Git, missing snapshot, arguments), 3 = out of scope, 4 = no allowed change, 5 = unexpected commit. Never interpret failure as no changes.
-   - Non-git directories print `CHANGED: skipped (non-git)` and pass.
-6. **Validate the latest reply:** `python3 "$H" reply "$ID" --expect "$STEP_ID" --kind impl` (or `--kind review`). Require one or more identical matching IDs and one valid status. Implementation needs one exact verification token; `done` requires `pass`. Never dump raw logs.
+- **Batch size:** one step for sequential work, two or three only for independent parallel work. Separate dependent edits. Prefer isolated working trees: a shared directory gets one combined file check, not per-worker attribution.
+- **Base commit:** record `git rev-parse HEAD` per working tree once before implementation (empty if non-git/no commits). Keep it unchanged through review, fix and re-review.
+- **Briefs:** write each briefing literally as UTF-8 with a file-write tool or Python (`Path.write_text(..., encoding="utf-8")`). Never interpolate it in a shell.
+- **Files:** keep briefs, spec and state in `<tempdir>`, named `orche-<RUN_ID>-<suffix>.txt` / `.json`. Use a new state path per batch.
+
+```json
+{
+  "batch_index": 1,
+  "steps": [{
+    "step_id": "S1-1", "title": "[Orche] <step>",
+    "provider": "<provider>/<model>", "kind": "impl",
+    "brief_file": "<absolute brief path>", "allow": ["src/example.py"]
+  }]
+}
+```
+
+```text
+python3 "$H" run-batch --run-id "<RUN_ID>" --spec "<spec.json>" --state "<state.json>" --timeout 540
+```
+
+- **Step IDs** must be unique throughout a run. Optional fields: `mode`, `thinking`, `cwd` (default: current directory), `reuse_id`.
+- `allow` lists only edit targets, relative to `cwd`. `no_commit` defaults to `true` (change only for explicitly approved commits). `require_change` and `keep` default to `true` for `impl`, `false` for `review`. Set `require_change: false` for verification-only work. Non-git directories skip file checks.
+- **Reuse & rotation:** set `reuse_id` only for an idle worker from this run with identical settings, on related files, for at most 2–3 consecutive steps. Check `python3 "$H" inspect "$ID"` first; for Claude-family workers (1-hour prompt cache), launch fresh if `idle_sec >= 3000`.
+- **Timeout:** default `540`s stays under Claude Code's 10m Bash ceiling (set that tool timeout to `600000` ms). On exit `124`, or after resolving `NEEDS_INPUT`, rerun the **identical command and state**; never rewrite its spec. Connection drops are retried at most twice.
+- **Exit codes:** `0` all passed; `1` a step failed or needs input; `2` bad spec/state; `124` timeout. File-check results appear as `rc:` — `3` out of scope, `4` no allowed change, `5` unexpected commit. **Any non-zero `rc` stops the run: report it.**
+- **Heavy builds:** when parallel workers compete for one build, tell each to wrap only that command: `python3 "$H" lock <key> -- <cmd> <args...>` (same key; serialized per machine and user).
 
 ## Worker Briefing & Lightweight Handoff
 
-Every worker starts with zero parent context. Assign a unique `STEP_ID` (`S1-1`; retry `S1-2`; fix `S1-fix1`; re-review `S1-rev2`). Paste **ONLY** (a) top-level `Constraints` (1–3 lines) from `$WF/PLAN.md` and (b) that step's `### Step N` block into the briefing file, plus up to 3–5 target file paths. **Coordinator exclusively owns `$WF/BOARD.md` and `$WF/NOTES.md`** — workers never touch workflow files.
+Every worker starts with zero parent context. Assign a unique `STEP_ID` (`S1-1`; retry `S1-2`; fix `S1-fix1`; re-review `S1-rev2`). Paste **ONLY** (a) top-level `Constraints` (1–3 lines) from `$WF/PLAN.md` and (b) that step's `### Step N` block into the briefing file, plus up to 3–5 target file paths (and, separately, any read-only references). **Coordinator exclusively owns `$WF/BOARD.md` and `$WF/NOTES.md`** — workers never touch workflow files.
 
 - **Implementation worker instruction block** (replace `<COMMIT_RULE>` concretely before launching):
 ```
@@ -123,13 +119,14 @@ Reply in 5–8 lines max (in the user's language) starting with your STEP_ID:
 
 ## Retries, Review Loop & Wrap-up
 
-**Every retry, re-report, review fix or reuse:** repeat steps 2–6 with a fresh brief and snapshot. Wait once per successful dispatch. Stop and report when a cap is reached.
+**Every retry, re-report or review fix** uses a fresh brief, one-step spec, new step ID and new state file. Stop and report when a cap is reached.
 
-- **Build/test failure:** `Verification: fail` (even if `done` invalidates the reply) or `Status: blocked` with a fixable test error → at most one verification retry via `send` with failure summary and bumped ID (`S2-1` → `S2-2`).
-- **Invalid format, clean `check-files`:** request one read-only re-report via `send` (same or bumped ID), or stop and report.
-- **Non-zero `wait`:** Read the helper's inspection line. If running, wait once more or alert the user; if errored/timed out, stop if needed, check files immediately on stop, then report.
-
-- **Review `needs-fix`:** Allow one fix (`S1-fix1`, interactive: confirm first) via the send/wait sequence above to the original implementer if eligible, else launch fresh. Re-review once (`S1-rev2`, same `BASE_SHA`) for fixes and regressions. If still `needs-fix`, log and stop.
-- **Coordinator owns `$WF/BOARD.md` & `$WF/NOTES.md`:** Read ONLY the worker's 5–8 line reply plus `check-files` output. Mark `[x]` in `$WF/BOARD.md` once verification and `check-files` pass (or review returns `pass`); log blockers/failures in `$WF/NOTES.md`.
-- **Wrap-up:** Run `python3 "$H" cleanup "$RUN_ID"` (never touch `[Orche]` workers from other runs/projects). Because `/handoff-orche` has `disable-model-invocation: true`, do NOT attempt to self-invoke it — prompt the user to run `/handoff-orche` in the final report.
-- **Final report to user (<= 10 lines):** Completed steps, any blocked/stopped step with reason, usage-routing notes if any, and a 1-line prompt to run `/handoff-orche`.
+- **Build/test failure:** `Verification: fail` or `Status: blocked` with a fixable error → at most one verification retry (`S2-1` → `S2-2`, `require_change: false`).
+- **Invalid reply format, clean file check:** one read-only re-report, or stop and report.
+- **One review per implementation batch:** pass the combined changed paths (including untracked files), their directories and base commits to one read-only reviewer (`"kind": "review"`) via `run-batch`.
+- **Review `needs-fix`** (shown as `FAILED needs-fix`, exit `1`): allow one fix (`S1-fix1`, interactive: confirm first), reusing the original implementer if eligible, then one re-review (`S1-rev2`, same base commit). If still `needs-fix`, log and stop.
+- **Coordinator owns `$WF/BOARD.md` & `$WF/NOTES.md`:** read only the compact batch summary, never raw logs (open a `REPLY:` file only when the summary is not enough). Mark `[x]` once verification, file check and review pass; log blockers in `$WF/NOTES.md`.
+- **Archive as you go:** workers with `keep: false` are archived automatically once passed. After review, release each kept implementer with `python3 "$H" archive "<RUN_ID>" "<ID>"` unless reused immediately.
+- **Keep the coordinator lean:** report mid-run progress in one line (batch, progress, blocker). On `HANDOFF_RECOMMENDED`, hand off at that batch boundary before starting more work.
+- **Wrap-up:** only after the run is resolved and recorded, run `python3 "$H" cleanup "<RUN_ID>"` (never touch workers from other runs/projects). Because `/handoff-orche` has `disable-model-invocation: true`, do NOT self-invoke it — prompt the user to run it.
+- **Final report to user (<= 10 lines):** completed steps, any blocked/stopped step with reason, usage-routing notes if any, and a 1-line prompt to run `/handoff-orche`.
