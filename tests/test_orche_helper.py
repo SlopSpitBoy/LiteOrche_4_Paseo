@@ -464,10 +464,7 @@ class RunFlowTest(HelperTestBase):
                        review_provider="r/model")],
             fake,
             verify_codes=[0, 0, 0],
-            check_changes=[
-                (["src/a.py"], 0, ""),
-                (["src/a.py"], 0, ""),
-            ],
+            check_handler=lambda args: ([], 0, "") if not args[1] else (["src/a.py"], 0, ""),
         )
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -492,6 +489,8 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0][2], saved["steps"]["S1"]["review_agent_id"])
         self.assertIn("[STEP_ID: S1-rev2]", sends[0][-1])
+        self.assertIn("Fix-changed files (inspect first): src/a.py", sends[0][-1])
+        self.assertIn("new regressions", sends[0][-1])
         self.assertIn(saved["steps"]["S1"]["review_agent_id"], fake.archived)
         self.assertIn("REVIEW: pass (after fix, reused)", out.getvalue())
         fix_brief = launched[2][1]
@@ -549,6 +548,38 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(len(run_calls), 1)
         self.assertIn("orche_step=S1-rev2", FakePaseo._labels(run_calls[0]))
         self.assertIn("Original brief:", run_calls[0][-1])
+        self.assertIn("Previous review findings", run_calls[0][-1])
+        self.assertIn("Findings: bug", run_calls[0][-1])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "pass")
+
+    def test_rereview_waits_past_stale_first_review_reply(self):
+        rev1_reply = "ID: S1-rev1\nStatus: needs-fix\nFindings: bug at src/a.py:1"
+        rev2_reply = "ID: S1-rev2\nStatus: pass\nFindings: none"
+        fake = FakePaseo(replies={"S1-rev1": rev1_reply, "S1-rev2": rev2_reply})
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/model")],
+            fake,
+            check_changes=[(["src/a.py"], 0, "")],
+        )
+        orig_extract = oh.extract_reply
+        stale = {"returned": False}
+
+        def flaky_extract(agent_id, tail):
+            reply = orig_extract(agent_id, tail)
+            if reply == rev2_reply and not stale["returned"]:
+                stale["returned"] = True
+                return rev1_reply
+            return reply
+
+        sleeps = []
+        with mock.patch.object(oh, "extract_reply", side_effect=flaky_extract), \
+                mock.patch.object(oh.time, "sleep", side_effect=sleeps.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [1])
         saved = json.loads(state.read_text(encoding="utf-8"))
         self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
         self.assertEqual(saved["steps"]["S1"]["review_status"], "pass")

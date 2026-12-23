@@ -1117,7 +1117,7 @@ class Run:
     def _new_row():
         return {
             "status": "pending", "phase": "impl", "agent_id": "", "labels": {},
-            "changed": [], "tests_changed": [], "check_rc": None, "verify_rc": None,
+            "changed": [], "fix_changed": [], "tests_changed": [], "check_rc": None, "verify_rc": None,
             "review_status": "", "review_agent_id": "", "review_done": False,
             "review_reply": "", "fix_agent_id": "", "fix_done": False,
             "rereview_agent_id": "", "rereview_done": False, "rereview_reply": "",
@@ -1210,7 +1210,7 @@ class Run:
         self.save()
         return agent_id
 
-    def review_brief(self, step, row):
+    def review_brief(self, step, row, prior_findings=""):
         sid = step["step_id"]
         head = self.state["snapshots"].get(sid, {}).get("head") or ""
         lines = [
@@ -1221,6 +1221,12 @@ class Run:
             "",
             f"Changed files: {', '.join(row['changed']) or 'none'}",
         ]
+        if prior_findings:
+            lines.extend([
+                "",
+                "Previous review findings (verify resolved and check for new regressions):",
+                prior_findings.strip(),
+            ])
         if head:
             lines.append(f"Base commit (HEAD): {head}")
         lines.append(
@@ -1299,13 +1305,18 @@ class Run:
     def rereview_brief(self, step, row):
         sid = step["step_id"]
         head = self.state["snapshots"].get(sid, {}).get("head") or ""
+        fix_changed = row.get("fix_changed") or []
         lines = [
             "Read-only re-review in the same session. Do NOT edit, create, or delete any files.",
             f"The implementer fixed your previous findings for step {sid}.",
-            f"Changed files: {', '.join(row['changed']) or 'none'}",
-            "Inspect only the updated hunks/files needed to verify your prior findings "
-            "(do not re-read unchanged parts of the codebase).",
         ]
+        if fix_changed:
+            lines.append(f"Fix-changed files (inspect first): {', '.join(fix_changed)}")
+        lines.append(f"All changed files: {', '.join(row['changed']) or 'none'}")
+        lines.append(
+            "Inspect the updated hunks/files and their direct callers to verify your prior findings "
+            "AND check for any new regressions (do not re-read unrelated unchanged parts of the codebase)."
+        )
         if head:
             lines.append(f"Base commit (HEAD): {head}")
         return "\n".join(lines)
@@ -1331,7 +1342,11 @@ class Run:
             cmd_send(argparse.Namespace(agent_id=prev_id, brief_file=brief_file))
             return prev_id
         self.save()
-        brief_file = self.write_brief(rev2_id, self.review_brief(step, row), kind="review")
+        brief_file = self.write_brief(
+            rev2_id,
+            self.review_brief(step, row, prior_findings=row.get("review_reply", "")),
+            kind="review",
+        )
         agent_id = self.launch(
             rev2_id, f"[Orche] re-review {sid}", step["review_provider"], brief_file)
         row["rereview_agent_id"] = agent_id
@@ -1347,8 +1362,16 @@ class Run:
             row["rereview_agent_id"] = self.find_worker(rev2_id)
             self.save()
         agent_id = row["rereview_agent_id"]
-        self.wait_worker(agent_id, rev2_id, step["timeout"])
-        reply = extract_reply(agent_id, 60)
+        prev_reply = row.get("review_reply", "")
+        reused = bool(prev_reply) and agent_id == row.get("review_agent_id")
+        reply = ""
+        for attempt in range(6 if reused else 1):
+            self.wait_worker(agent_id, rev2_id, step["timeout"])
+            reply = extract_reply(agent_id, 60)
+            if not reused or reply != prev_reply:
+                break
+            if attempt < 5:
+                time.sleep(1)
         ok, reason = matches_expected(reply, rev2_id, "review")
         if not ok:
             raise RunError(f"{sid} invalid re-review reply: {reason}")
@@ -1493,7 +1516,10 @@ class Run:
             | {p for p in list(all_changed) + list(fix_changed) if is_test_path(p)})
         check_rc = fix_rc or all_rc
         error = fix_error or all_error
-        row.update(changed=all_changed, tests_changed=tests_changed, check_rc=check_rc)
+        row.update(
+            changed=all_changed, fix_changed=fix_changed,
+            tests_changed=tests_changed, check_rc=check_rc,
+        )
         self.save()
         if check_rc != 0:
             raise RunError(f"{sid} file check failed (rc {check_rc}): {error}")

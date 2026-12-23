@@ -10,7 +10,7 @@ argument-hint: "[--auto] [--max-usage <pct>] [--timeout <sec>] [step or task]"
 
 Coordinator skill that delegates `PLAN.md` execution and review steps to fresh-context Paseo workers via the `paseo` CLI — zero parent conversation bleed, zero MCP overhead, minimal coordinator token usage.
 
-- **Skip overhead on tiny tasks:** For a trivial 1-step edit touching 1–2 files, skip `/orche` and run directly in a single lightweight worker session.
+- **Skip overhead on tiny tasks:** For a tiny edit (e.g., 1–2 files, a few lines), proactively ask the user whether the coordinator should make the edit directly instead of launching `/orche` workers.
 - **Setup once at start:**
   - Workbench `$WF`: `workflow` on `main` (or non-git), or `workflow/branches/<slug>` on a feature branch/worktree (`<slug>` = branch with `/` → `-`). Required: `$WF/PLAN.md` and `$WF/BOARD.md` (<= 20 lines); optional `$WF/NOTES.md`.
   - `$H` is the absolute path to `~/.agents/skills/orche/scripts/orche_helper.py` (or installed `skills/orche/scripts/orche_helper.py`). Use Python 3.9+: `python3 "$H"` on macOS/Linux, `python "$H"` on Windows. The helper uses `PASEO_CLI` or `paseo`.
@@ -114,12 +114,18 @@ For multi-step sequential work, describe the whole plan once in a `plan.json` an
 
 ## Worker Briefing & Lightweight Handoff
 
-Every worker starts with zero parent context. Assign a unique `STEP_ID` (`S1-1`; retry `S1-2`; fix `S1-fix1`; re-review `S1-rev2`). Paste **ONLY** (a) top-level `Constraints` (1–3 lines) from `$WF/PLAN.md` and (b) that step's `### Step N` block into the briefing file, plus up to 3–5 target file paths (and, separately, any read-only references). **Coordinator exclusively owns `$WF/BOARD.md` and `$WF/NOTES.md`** — workers never touch workflow files.
+Every worker starts with zero parent context. Assign a unique `STEP_ID` (`S1-1`; retry `S1-2`; fix `S1-fix1`; re-review `S1-rev2`). Keep briefs lean — give the worker **what** to achieve and the boundaries, not step-by-step coding instructions:
+1. **Goal & invariants:** concise objective plus any existing behavior that must not break.
+2. **Edit boundary (`allow`):** exact editable target files (workers may read target files plus direct callers/related tests as needed; no repo-wide scans).
+3. **Prohibitions & checks:** commit policy and verification command or acceptance criteria.
+
+**Coordinator exclusively owns `$WF/BOARD.md` and `$WF/NOTES.md`** — workers never touch workflow files.
 
 - **Implementation worker instruction block** (replace `<COMMIT_RULE>` concretely before launching):
 ```
 [STEP_ID: <STEP_ID>]
-Do NOT read PLAN.md, touch workflow files (BOARD.md/NOTES.md/history/BACKLOG), or search the whole repository — execute strictly from the constraints and step spec pasted above and touch only the listed target files.
+Touch ONLY the listed editable target files; do NOT touch workflow files (BOARD.md/NOTES.md/history/BACKLOG).
+Read target files plus direct callers/related tests as needed; do not scan the whole repository. If still unclear after reading ~5 extra files, report Status: blocked.
 Run existing checks/builds to verify.
 <COMMIT_RULE: either "Stage and commit ONLY the listed target files via `git add -- <target files> && git commit --only -m '<msg>' -- <target files>` (never include unrelated staged files; never push unless explicitly approved)." OR "Do NOT run git commit or git push.">
 Reply in 6–8 lines max (in the user's language) starting with your STEP_ID:
@@ -149,7 +155,7 @@ Reply in 5–8 lines max (in the user's language) starting with your STEP_ID:
 - **Build/test failure:** `Verification: fail` or `Status: blocked` with a fixable error → at most one verification retry (`S2-1` → `S2-2`, `require_change: false`).
 - **Invalid reply format, clean file check:** one read-only re-report, or stop and report.
 - **One review per implementation batch:** pass the combined changed paths (including untracked files), their directories and base commits to one read-only reviewer (`"kind": "review"`) via `run-batch`.
-- **Review `needs-fix`** (shown as `FAILED needs-fix`, exit `1`): allow one fix (`S1-fix1`, interactive: confirm first), reusing the original implementer if eligible, then one re-review (`S1-rev2`, same base commit). Reuse the first review worker via `reuse_id` (it stays idle and unarchived on `needs-fix`; launch fresh only if stale/unavailable) and instruct it to check only the fix changes against its prior findings rather than re-reading unchanged code. If still `needs-fix`, log and stop.
+- **Review `needs-fix`** (shown as `FAILED needs-fix`, exit `1`): allow one fix (`S1-fix1`, interactive: confirm first), reusing the original implementer if eligible, then one re-review (`S1-rev2`, same base commit). Reuse the first review worker via `reuse_id` (it stays idle and unarchived on `needs-fix`; launch fresh only if stale/unavailable, passing prior findings) and instruct it to check the fix changes and direct callers for both prior findings and new regressions rather than re-reading unrelated code. If still `needs-fix`, log and stop.
 - **Coordinator owns `$WF/BOARD.md` & `$WF/NOTES.md`:** read only the compact batch summary, never raw logs (`DONE` prints 1 line; open a `REPLY:` file only when a failure summary is not enough). Mark `[x]` once verification, file check and review pass; log blockers in `$WF/NOTES.md`.
 - **Coordinator context diet (hard limits, cumulative per task excluding `$WF/BOARD.md` & `$WF/PLAN.md`):**
   - **Direct reads:** source code <= 50 lines total (no chunked re-reads), `grep` <= 20 lines, logs/diffs <= 30 relevant lines (`cat` on task logs and unfiltered `git diff` are forbidden).
