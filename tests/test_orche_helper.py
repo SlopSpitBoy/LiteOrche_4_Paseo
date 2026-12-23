@@ -18,6 +18,8 @@ class FakePaseo:
     def __init__(self, replies=None, ls_items=None, send_fail=False):
         self.calls = []
         self.agents = {}
+        self.agent_runs = {}
+        self.archived = set()
         self.replies = dict(replies or {})
         self.ls_items = list(ls_items or [])
         self.send_fail = send_fail
@@ -53,9 +55,13 @@ class FakePaseo:
             step = next(
                 (label.split("=", 1)[1] for label in labels
                  if label.startswith("orche_step=")), "unknown")
+            run_id = next(
+                (label.split("=", 1)[1] for label in labels
+                 if label.startswith("orche_run=")), "r1")
             self.counter += 1
             aid = f"agent-{step}-{self.counter}"
             self.agents[aid] = step
+            self.agent_runs[aid] = run_id
             return aid
         if cmd == "wait":
             return {"status": self.wait_status}
@@ -68,7 +74,7 @@ class FakePaseo:
             step = self.agents.get(aid, "unknown")
             reply = self.replies.get(step)
             if reply is None:
-                if step.endswith("-rev1"):
+                if step.endswith(("-rev1", "-rev2")):
                     reply = f"ID: {step}\nStatus: pass\nFindings: none"
                 else:
                     reply = (
@@ -81,26 +87,33 @@ class FakePaseo:
             items.append({"type": "assistant_message", "text": reply})
             return {"items": items}
         if cmd == "archive":
+            if len(args) > 1:
+                self.archived.add(args[1])
             return ""
         if cmd == "send":
             if self.send_fail:
                 raise SystemExit(1)
             aid = args[2] if len(args) > 2 else ""
             step = self.agents.get(aid)
+            if aid in self.agents and len(args) > 3:
+                msg = args[-1]
+                m = oh.re.search(r"\[STEP_ID:\s*([^\]]+)\]", msg)
+                if m:
+                    self.agents[aid] = m.group(1).strip()
             if step in self.after_send_status_by_step:
                 self.status_by_step[step] = self.after_send_status_by_step[step]
             elif self.status_after_send is not None:
                 self.wait_status = self.status_after_send
             return ""
         if cmd == "ls":
-            items = [dict(item) for item in self.ls_items]
+            items = [dict(item) for item in self.ls_items if item.get("id") not in self.archived]
             ids = {item.get("id") for item in items}
             for aid, step in self.agents.items():
-                if aid in ids:
+                if aid in ids or aid in self.archived:
                     continue
                 items.append({
                     "id": aid,
-                    "labels": {"orche_run": "r1", "orche_step": step},
+                    "labels": {"orche_run": self.agent_runs.get(aid, "r1"), "orche_step": step},
                     "status": self.agent_status(aid),
                 })
             return items
@@ -462,7 +475,12 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(rc, 0)
         saved = json.loads(state.read_text(encoding="utf-8"))
         self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
-        self.assertEqual(saved["steps"]["S1"]["review_status"], "needs-fix")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "pass")
+        self.assertTrue(saved["steps"]["S1"]["rereview_done"])
+        self.assertEqual(
+            saved["steps"]["S1"]["rereview_agent_id"],
+            saved["steps"]["S1"]["review_agent_id"],
+        )
         launched = []
         for call in fake.calls:
             if call[0] == "run":
@@ -470,10 +488,70 @@ class RunFlowTest(HelperTestBase):
                 step = next(l.split("=", 1)[1] for l in labels if l.startswith("orche_step="))
                 launched.append((step, call[call.index("--") + 1]))
         self.assertEqual([s for s, _ in launched], ["S1", "S1-rev1", "S1-fix1"])
+        sends = [c for c in fake.calls if c[0] == "send"]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][2], saved["steps"]["S1"]["review_agent_id"])
+        self.assertIn("[STEP_ID: S1-rev2]", sends[0][-1])
+        self.assertIn(saved["steps"]["S1"]["review_agent_id"], fake.archived)
+        self.assertIn("REVIEW: pass (after fix, reused)", out.getvalue())
         fix_brief = launched[2][1]
         self.assertIn("bug at src/a.py:1", fix_brief)
         self.assertIn("Implement S1", fix_brief)
         self.assertEqual(saved["steps"]["S1"]["verify_rc"], 0)
+
+    def test_rereview_still_needs_fix_fails(self):
+        fake = FakePaseo(replies={
+            "S1-rev1": "ID: S1-rev1\nStatus: needs-fix\nFindings: bug at src/a.py:1",
+            "S1-rev2": "ID: S1-rev2\nStatus: needs-fix\nFindings: still broken",
+        })
+        run, state = self.make_run(
+            [self.step("S1", review=True, review_provider="r/model")],
+            fake,
+            check_changes=[(["src/a.py"], 0, "")],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = run.execute()
+        self.assertEqual(rc, 1)
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "FAILED")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "needs-fix")
+        self.assertIn("re-review still needs-fix", saved["steps"]["S1"]["error"])
+        self.assertIn("Findings: still broken", out.getvalue())
+        self.assertIn(saved["steps"]["S1"]["review_agent_id"], fake.archived)
+
+    def test_rereview_falls_back_to_fresh_worker_when_reviewer_gone(self):
+        plan = self.write_plan([self.step("S1", review=True, review_provider="r/m")])
+        row = self.row(
+            status="RUNNING", phase="fix", agent_id="impl-1",
+            labels={"orche_run": "r1", "orche_step": "S1-fix1"},
+            changed=["src/a.py"], check_rc=0,
+            review_status="needs-fix", review_done=True,
+            review_agent_id="gone-rev",
+            review_reply="ID: S1-rev1\nStatus: needs-fix\nFindings: bug")
+        state = self.make_state(plan, "r1", {"S1": row}, snapshots={
+            "S1": {"git": True, "head": "h0", "files": {}}},
+            fix_snapshots={"S1": {"git": True, "head": "fix0", "files": {}}})
+        fake = FakePaseo(ls_items=[{
+            "id": "fix-agent",
+            "labels": {"orche_run": "r1", "orche_step": "S1-fix1"},
+            "status": "idle",
+        }])
+        fake.agents["fix-agent"] = "S1-fix1"
+        with mock.patch.object(oh, "run_paseo", side_effect=fake), \
+                mock.patch.object(oh, "snapshot", return_value={"git": True, "head": "h0", "files": {}}), \
+                mock.patch.object(oh, "check_files", return_value=(["src/a.py"], 0, "")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run = oh.Run(plan, state, "r1")
+            rc = run.execute()
+        self.assertEqual(rc, 0)
+        run_calls = [c for c in fake.calls if c[0] == "run"]
+        self.assertEqual(len(run_calls), 1)
+        self.assertIn("orche_step=S1-rev2", FakePaseo._labels(run_calls[0]))
+        self.assertIn("Original brief:", run_calls[0][-1])
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "pass")
 
     def test_fix_verify_failure_stops_immediately(self):
         fake = FakePaseo(replies={
@@ -493,6 +571,7 @@ class RunFlowTest(HelperTestBase):
         saved = json.loads(state.read_text(encoding="utf-8"))
         self.assertEqual(saved["steps"]["S1"]["status"], "FAILED")
         self.assertIn("verify_cmd failed", saved["steps"]["S1"]["error"])
+        self.assertIn(saved["steps"]["S1"]["review_agent_id"], fake.archived)
         run_calls = [c for c in fake.calls if c[0] == "run"]
         self.assertEqual(len(run_calls), 3)
 
@@ -784,16 +863,25 @@ class RunFlowTest(HelperTestBase):
             labels={"orche_run": "r1", "orche_step": "S1-fix1"},
             changed=["src/a.py"], check_rc=0,
             review_status="needs-fix", review_done=True,
+            review_agent_id="rev-agent",
             review_reply="ID: S1-rev1\nStatus: needs-fix\nFindings: bug")
         state = self.make_state(plan, "r1", {"S1": row}, snapshots={
             "S1": {"git": True, "head": "h0", "files": {}}},
             fix_snapshots={"S1": {"git": True, "head": "fix0", "files": {}}})
-        fake = FakePaseo(ls_items=[{
-            "id": "fix-agent",
-            "labels": {"orche_run": "r1", "orche_step": "S1-fix1"},
-            "status": "idle",
-        }])
+        fake = FakePaseo(ls_items=[
+            {
+                "id": "fix-agent",
+                "labels": {"orche_run": "r1", "orche_step": "S1-fix1"},
+                "status": "idle",
+            },
+            {
+                "id": "rev-agent",
+                "labels": {"orche_run": "r1", "orche_step": "S1-rev1"},
+                "status": "idle",
+            },
+        ])
         fake.agents["fix-agent"] = "S1-fix1"
+        fake.agents["rev-agent"] = "S1-rev1"
         with mock.patch.object(oh, "run_paseo", side_effect=fake), \
                 mock.patch.object(oh, "snapshot", return_value={"git": True, "head": "h0", "files": {}}), \
                 mock.patch.object(oh, "check_files", return_value=(["src/a.py"], 0, "")), \
@@ -1173,8 +1261,9 @@ class RunFlowTest(HelperTestBase):
             rc = run.execute()
         self.assertEqual(rc, 0)
         sends = [c for c in fake.calls if c[0] == "send"]
-        self.assertEqual(len(sends), 1)
+        self.assertEqual(len(sends), 2)
         self.assertIn("[STEP_ID: S1-fix1] Connection dropped.", sends[0][-1])
+        self.assertIn("[STEP_ID: S1-rev2]", sends[1][-1])
         self.assertEqual(sleeps, [5])
 
     def test_unignored_state_path_inside_git_repo_not_flagged(self):
@@ -1255,8 +1344,9 @@ class RunFlowTest(HelperTestBase):
         self.assertEqual(rc, 0)
         saved = json.loads(state.read_text(encoding="utf-8"))
         self.assertEqual(saved["steps"]["S1"]["status"], "DONE")
-        self.assertEqual(saved["steps"]["S1"]["review_status"], "needs-fix")
+        self.assertEqual(saved["steps"]["S1"]["review_status"], "pass")
         self.assertTrue(saved["steps"]["S1"]["fix_done"])
+        self.assertTrue(saved["steps"]["S1"]["rereview_done"])
         self.assertEqual(saved["steps"]["S1"]["error"], "")
         self.assertNotIn("state.json", saved["steps"]["S1"]["changed"])
 

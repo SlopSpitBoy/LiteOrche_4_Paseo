@@ -1120,6 +1120,7 @@ class Run:
             "changed": [], "tests_changed": [], "check_rc": None, "verify_rc": None,
             "review_status": "", "review_agent_id": "", "review_done": False,
             "review_reply": "", "fix_agent_id": "", "fix_done": False,
+            "rereview_agent_id": "", "rereview_done": False, "rereview_reply": "",
             "archived": False, "error": "",
         }
 
@@ -1286,10 +1287,80 @@ class Run:
         token = status_line.lower().rstrip(".").strip()
         if token in ("pass", "통과"):
             row.update(review_status="pass", review_reply=reply, review_done=True)
+            self.save()
+            archive_quietly(agent_id)
         elif token in ("needs-fix", "수정필요"):
             row.update(review_status="needs-fix", review_reply=reply, review_done=True)
+            self.save()
         else:
             raise RunError(f"{sid} review status: {status_line.strip()}")
+        return reply, row["review_status"] == "needs-fix"
+
+    def rereview_brief(self, step, row):
+        sid = step["step_id"]
+        head = self.state["snapshots"].get(sid, {}).get("head") or ""
+        lines = [
+            "Read-only re-review in the same session. Do NOT edit, create, or delete any files.",
+            f"The implementer fixed your previous findings for step {sid}.",
+            f"Changed files: {', '.join(row['changed']) or 'none'}",
+            "Inspect only the updated hunks/files needed to verify your prior findings "
+            "(do not re-read unchanged parts of the codebase).",
+        ]
+        if head:
+            lines.append(f"Base commit (HEAD): {head}")
+        return "\n".join(lines)
+
+    def start_rereview(self, step, row):
+        sid = step["step_id"]
+        rev2_id = f"{sid}-rev2"
+        row["phase"] = "rereview"
+        row["labels"] = {"orche_run": self.run_id, "orche_step": rev2_id}
+        row.update(rereview_done=False, rereview_agent_id="", rereview_reply="")
+        prev_id = row.get("review_agent_id") or ""
+        agents = agents_by_id() if prev_id else {}
+        prev_agent = agents.get(prev_id) or {}
+        can_reuse = (
+            bool(prev_id)
+            and has_run_label(prev_agent.get("labels"), self.run_id)
+            and prev_agent.get("status") in ("idle", "completed")
+        )
+        if can_reuse:
+            brief_file = self.write_brief(rev2_id, self.rereview_brief(step, row), kind="review")
+            row["rereview_agent_id"] = prev_id
+            self.save()  # Persist before send so an uncertain delivery is not repeated.
+            cmd_send(argparse.Namespace(agent_id=prev_id, brief_file=brief_file))
+            return prev_id
+        self.save()
+        brief_file = self.write_brief(rev2_id, self.review_brief(step, row), kind="review")
+        agent_id = self.launch(
+            rev2_id, f"[Orche] re-review {sid}", step["review_provider"], brief_file)
+        row["rereview_agent_id"] = agent_id
+        self.save()
+        return agent_id
+
+    def run_rereview(self, step, row):
+        sid = step["step_id"]
+        rev2_id = f"{sid}-rev2"
+        if row.get("rereview_done"):
+            return row.get("rereview_reply", ""), row.get("review_status") == "needs-fix"
+        if not row.get("rereview_agent_id"):
+            row["rereview_agent_id"] = self.find_worker(rev2_id)
+            self.save()
+        agent_id = row["rereview_agent_id"]
+        self.wait_worker(agent_id, rev2_id, step["timeout"])
+        reply = extract_reply(agent_id, 60)
+        ok, reason = matches_expected(reply, rev2_id, "review")
+        if not ok:
+            raise RunError(f"{sid} invalid re-review reply: {reason}")
+        status_line = next(
+            (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
+        token = status_line.lower().rstrip(".").strip()
+        if token in ("pass", "통과"):
+            row.update(review_status="pass", rereview_reply=reply, rereview_done=True)
+        elif token in ("needs-fix", "수정필요"):
+            row.update(review_status="needs-fix", rereview_reply=reply, rereview_done=True)
+        else:
+            raise RunError(f"{sid} re-review status: {status_line.strip()}")
         self.save()
         archive_quietly(agent_id)
         return reply, row["review_status"] == "needs-fix"
@@ -1525,6 +1596,22 @@ class Run:
                 mode=step.get("mode"), thinking=step.get("thinking"))
         if row.get("phase") == "fix":
             self.run_fix(step, row)
+            with working_dir(str(self.cwd)):
+                self.state["review_snapshots"][sid] = snapshot()
+            self.save()
+            self.start_rereview(step, row)
+        if row.get("phase") == "rereview":
+            if sid not in self.state["review_snapshots"]:
+                with working_dir(str(self.cwd)):
+                    self.state["review_snapshots"][sid] = snapshot()
+                self.save()
+            reply, needs_fix = self.run_rereview(step, row)
+            self.check_review_files(step, row)
+            self.check_step_files(step, row)
+            if needs_fix:
+                detail = "\n".join(reply.splitlines()[:8])[:800].strip()
+                msg = f"{sid} re-review still needs-fix"
+                raise RunError(f"{msg}\n{detail}" if detail else msg)
             self.finish_step(step, row)
 
     def step_report(self, sid, row):
@@ -1535,7 +1622,15 @@ class Run:
         if row["verify_rc"] is not None:
             out.append("VERIFY: " + ("pass" if row["verify_rc"] == 0 else "fail"))
         if row.get("review_status"):
-            out.append("REVIEW: " + row["review_status"])
+            rev = row["review_status"]
+            if row.get("rereview_done"):
+                mode = (
+                    "reused"
+                    if row.get("rereview_agent_id") == row.get("review_agent_id")
+                    else "fresh"
+                )
+                rev += f" (after fix, {mode})"
+            out.append("REVIEW: " + rev)
         return out
 
     def notify(self, agent_id, summary, reason):
@@ -1578,6 +1673,8 @@ class Run:
                     row["status"] = "FAILED"
                     stop_reason = "failed"
                     lines.append(f"{sid} FAILED: {exc}")
+                    if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
+                        archive_quietly(row["review_agent_id"])
                 row["error"] = str(exc)[:300]
                 self.save()
                 rc = exc.code
@@ -1586,6 +1683,8 @@ class Run:
                 row["status"] = "FAILED"
                 row["error"] = str(exc)[:300]
                 self.save()
+                if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
+                    archive_quietly(row["review_agent_id"])
                 lines.append(f"{sid} FAILED: {exc}")
                 rc = 1
                 stop_reason = "failed"
@@ -1594,6 +1693,8 @@ class Run:
                 row["status"] = "FAILED"
                 row["error"] = f"paseo call failed (exit {exc.code})"[:300]
                 self.save()
+                if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
+                    archive_quietly(row["review_agent_id"])
                 lines.append(f"{sid} FAILED: {row['error']}")
                 rc = exc.code if isinstance(exc.code, int) and exc.code else 1
                 stop_reason = "failed"
