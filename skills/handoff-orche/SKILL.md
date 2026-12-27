@@ -22,7 +22,7 @@ Clean up workbench files after an `orche` run (or before rotating a coordinator 
 
 ## Wrap-Up on `main` (or Non-Git Repos)
 
-0. **Archive lingering `[Orche]` workers for this workspace:** Run `paseo ls --json` and `paseo archive` ONLY idle, non-archived `[Orche]` agents matching this exact working directory (`cwd`) or spawned by this run — never touch running workers or other projects.
+0. **Archive lingering `[Orche]` workers for this workspace:** Use the standalone LiteOrche helper (`python3 ~/.agents/skills/orche/scripts/orche_helper.py cleanup <RUN_ID>` for this run, or `inspect <ID>` / `archive <RUN_ID> <ID>` for specific workers). Archive ONLY idle, non-archived workers belonging to this workspace or run — never touch running workers or other projects.
 1. Read `workflow/BOARD.md` and any active `workflow/PLAN.md` / `workflow/NOTES.md`.
 2. Write `workflow/history/YYYY-MM-DD-<slug>.md`:
    - `# YYYY-MM-DD <topic> (<keywords>, <agent>)`
@@ -40,5 +40,5 @@ Clean up workbench files after an `orche` run (or before rotating a coordinator 
 
 ## On a Feature Branch / Worktree (`WF=workflow/branches/<slug>`)
 
-- **Pause / Refresh:** Archive idle `[Orche]` workers belonging to this worktree's `cwd` (never touch running or other-project workers). Keep `$WF/` (`BOARD.md` <= 20 lines with `Merge target: <branch>`, `PLAN.md`, `NOTES.md`). Do not touch root `workflow/` files.
-- **Close & Merge (only with explicit approval):** Archive idle `[Orche]` workers belonging to this worktree's `cwd`. Read `Merge target: <branch>` from `$WF/BOARD.md` (if missing, ask — never assume `main`), merge target into the branch, write `workflow/history/YYYY-MM-DD-<slug>.md`, update `BACKLOG.md`/`DEAD_ENDS.md`, remove `$WF/`, and fast-forward the target branch.
+- **Pause / Refresh:** Archive idle workers belonging to this worktree's `cwd` via the LiteOrche helper (never touch running or other-project workers). Keep `$WF/` (`BOARD.md` <= 20 lines with `Merge target: <branch>`, `PLAN.md`, `NOTES.md`). Do not touch root `workflow/` files.
+- **Close & Merge (only with explicit approval):** Archive idle workers belonging to this worktree's `cwd`. Read `Merge target: <branch>` from `$WF/BOARD.md` (if missing, ask — never assume `main`), merge target into the branch, write `workflow/history/YYYY-MM-DD-<slug>.md`, update `BACKLOG.md`/`DEAD_ENDS.md`, remove `$WF/`, and fast-forward the target branch.

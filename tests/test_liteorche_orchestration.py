@@ -273,6 +273,58 @@ class OrchestrationTestBase(unittest.TestCase):
 
 
 class LowLevelWorkerTests(OrchestrationTestBase):
+    def test_pi_and_gemini_routing(self):
+        store = rt.WorkerStore(None, 'r', 'w')
+        for provider, name, resume, flags in (
+                ('pi', 'PiAdapter', '--session', ['--thinking', 'high']),
+                ('gemini', 'GeminiAdapter', '--resume', ['--approval-mode', 'default'])):
+            with self.subTest(provider=provider):
+                spec = dict(provider=provider + '/test-model', cwd=str(self.root),
+                            thinking='high', mode='default')
+                data = orch.prepare_launch(store, 'a', 'task', spec, session='s1')
+                self.assertEqual(data['adapter'], 'liteorche.providers.' + provider + ':' + name)
+                self.assertFalse(data['live_permission'])
+                self.assertEqual(data['cmd'][-4:], flags + [resume, 's1'])
+                self.assertEqual(data['prompt'], 'task')
+                self.assertNotIn('task', data['cmd'])
+        with self.assertRaises(orch.ProfileError):
+            orch.prepare_launch(store, 'a', 'task', dict(provider='gemini', cwd=str(self.root), mode='yolo'))
+
+    def test_pi_read_only_defaults_and_resume(self):
+        store = rt.WorkerStore(None, 'r', 'w')
+        for role in (dict(cmd='ask'), dict(kind='review')):
+            spec = dict(provider='pi/test-model', cwd=str(self.root), **role)
+            data = orch.prepare_launch(store, 'a', 'task', spec)
+            self.assertEqual(data['spec']['mode'], 'read-only')
+            resumed = orch.prepare_launch(store, 'b', 'more', data['spec'], session='s')
+            for cmd in (data['cmd'], resumed['cmd']):
+                self.assertEqual(cmd[cmd.index('--tools') + 1], 'read,grep,find,ls')
+            explicit = orch.prepare_launch(store, 'c', 'task', dict(spec, mode='default'))
+            self.assertNotIn('--tools', explicit['cmd'])
+
+    def test_pi_read_only_overrides_profile_tools(self):
+        store = rt.WorkerStore(None, 'r', 'w')
+        spec = dict(provider='reviewer', kind='review', cwd=str(self.root))
+        profile = dict(provider='pi', args=['--tools', 'bash,write'])
+        with patch.object(orch, 'resolve_profile', return_value=profile):
+            for session in (None, 's'):
+                cmd = orch.prepare_launch(store, 'a', 'task', spec, session=session)['cmd']
+                self.assertLess(cmd.index('bash,write'), cmd.index('--no-mcp'))
+                self.assertEqual(cmd[cmd.index('--no-mcp'):][:3],
+                                 ['--no-mcp', '--tools', 'read,grep,find,ls'])
+            profile['args'].append('--')
+            with self.assertRaises(orch.ProfileError):
+                orch.prepare_launch(store, 'a', 'task', spec)
+
+    def test_gemini_stdin_prompt(self):
+        store = rt.WorkerStore(None, 'r', 'w')
+        spec = dict(provider='gemini/test-model', cwd=str(self.root))
+        prompt = 'Check & echo %PATH%\n"second line"' * 5000
+        for session in (None, 's1'):
+            data = orch.prepare_launch(store, 'a', prompt, spec, session=session)
+            self.assertEqual(data['prompt'], prompt)
+            self.assertNotIn(prompt, data['cmd'])
+
     def test_launch_wait_inspect_reply_send_archive(self):
         log = self.root / 'invocations.jsonl'
         script = self._script('''
@@ -745,6 +797,19 @@ class PermissionApprovalTests(OrchestrationTestBase):
 
 
 class RunAndBatchTests(OrchestrationTestBase):
+    def test_pi_review_reads_files_without_shell(self):
+        step = self._step('s1', review=True, review_provider='pi/test-model')
+        plan = self._plan([step], self.root)
+        run = orch.Run(plan, self.root / 'state.json', 'rbrief')
+        row = dict(changed=['a.txt'])
+        for prior in ('', 'check again'):
+            prompt = run.review_brief(step, row, prior)
+            self.assertNotIn('git diff', prompt)
+            self.assertIn('Read the changed files directly', prompt)
+            self.assertIn('a.txt', prompt)
+        step['review_provider'] = 'codex/test-model'
+        self.assertIn('git diff', run.review_brief(step, row))
+
     def _review_flow_script(self, log=None):
         return self._script('''
             if tag == 's1':

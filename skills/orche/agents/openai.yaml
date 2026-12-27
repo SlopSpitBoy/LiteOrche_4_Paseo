@@ -1,5 +1,5 @@
 interface:
   display_name: "Orche"
-  short_description: "Dispatch PLAN.md steps to Paseo workers with usage-aware routing"
+  short_description: "Dispatch PLAN.md steps with standalone LiteOrche workers and usage-aware routing"
 policy:
   allow_implicit_invocation: false

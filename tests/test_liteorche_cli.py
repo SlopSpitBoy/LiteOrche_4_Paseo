@@ -90,6 +90,20 @@ class CliTests(unittest.TestCase):
                          {'count': 1, 'probes': ['ok']})
         summary.assert_called_once_with(self.root, 1.5)
 
+    def test_pi_and_gemini_launch(self):
+        self.mock(cli.engine, 'shutil').which.return_value = None
+        start = self.mock(cli.engine, 'start')
+        with patch.dict(os.environ, {'LITEORCHE_HOME': str(self.root)}):
+            for provider in ('pi', 'gemini'):
+                with self.subTest(provider=provider):
+                    self.invoke('launch', '--run-id', 'r', '--title', 'Task', '--cwd', self.root,
+                                '--provider', provider + '/test-model', '--brief-file', self.file)
+                    data = start.call_args.args[1]
+                    self.assertEqual(data['provider_name'], provider)
+                    self.assertEqual(data['cmd'][0], provider)
+                    self.assertIn('test-model', data['cmd'])
+                    self.assertEqual((data['cmd'] + [data['prompt']]).count('first\nsecond\n'), 1)
+
     def test_launch_send(self):
         dispatch = self.mock(cli.engine, 'dispatch', return_value='w')
         self.assertEqual(self.invoke('launch', '--run-id', 'r', '--title', 'Task',

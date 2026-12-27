@@ -17,8 +17,7 @@ import time
 from . import runtime as rt
 from .platform_compat import acquire_lock, atomic_write_json, is_locked
 from .profiles import ProfileError, resolve_profile
-from .providers.claude import ClaudeAdapter
-from .providers.codex import CodexAdapter
+from .providers import ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
 from .supervisor import cancel_worker, launch_detached_supervisor, wait_worker
 
 try:
@@ -35,7 +34,8 @@ def _require_worktrees():
     return worktrees
 
 
-ADAPTERS = {'claude': ClaudeAdapter, 'codex': CodexAdapter}
+ADAPTERS = {'claude': ClaudeAdapter, 'codex': CodexAdapter,
+            'pi': PiAdapter, 'gemini': GeminiAdapter}
 INPUT = (rt.WAITING_INPUT, rt.WAITING_PERMISSION, rt.RETRY_WITH_APPROVAL)
 
 
@@ -70,24 +70,42 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     mode = spec.get('mode')
     if provider == 'codex':
         options['sandbox'] = sandbox or mode or profile.get('sandbox')
+    elif provider == 'gemini':
+        options['approval_mode'] = mode or profile.get('approval_mode')
+        options['sandbox'] = profile.get('sandbox')
+    elif provider == 'pi':
+        if not mode and (spec.get('cmd') == 'ask' or spec.get('kind') in ('ask', 'review')):
+            mode = 'read-only'
+        options['mode'] = mode
+        options['thinking'] = options['effort']
     else:
         options['permission_mode'] = mode or profile.get('permission_mode')
     if not profile.get('allow_dangerous') and (options.get('sandbox') == 'danger-full-access'
+                                               or options.get('approval_mode') == 'yolo'
                                                or options.get('permission_mode') == 'bypassPermissions'):
         raise ProfileError('Dangerous permission mode requires global opt-in')
     if session:
+        if not adapter.capabilities.supports_resume:
+            raise ProfileError('Provider does not support resume: ' + provider)
         cmd = adapter.build_resume_cmd(session, prompt, **options)
     else:
         cmd = adapter.build_launch_cmd(prompt, **options)
     exe = profile.get('executable') or cmd[0]
     cmd[0] = shutil.which(exe) or exe
     pos = len(cmd) - (provider == 'codex')
-    cmd[pos:pos] = profile['args']
+    extra_args = profile['args']
+    if provider == 'pi' and '--no-mcp' in cmd:
+        # Pi uses the last --tools value. Keep both restrictions after profile flags.
+        if '--' in extra_args:
+            raise ProfileError('Read-only pi profiles cannot end option parsing with --')
+        pos = cmd.index('--no-mcp')
+    cmd[pos:pos] = extra_args
     root = str(rt.runtime_root().resolve())
     return dict(run_id=store.run_id, worker_id=store.worker_id, attempt_id=attempt,
                 store_root=root, usage_root=root, provider_name=provider, model=options['model'],
                 adapter=type(adapter).__module__ + ':' + type(adapter).__name__, cmd=cmd,
-                cwd=cwd, prompt=prompt, live_permission=live, retry_of=retry_of,
+                cwd=cwd, prompt=prompt,
+                live_permission=live, retry_of=retry_of,
                 spec=dict(provider=spec['provider'], cwd=cwd, mode=mode, thinking=spec.get('thinking'),
                           title=spec.get('title'), step_id=spec.get('step_id')))
 
@@ -138,7 +156,10 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
             if state.get('status') != rt.COMPLETED or not session or archived(store):
                 raise ValueError('Reuse requires a completed session from this run')
             previous = config(store, state['attempt_id'])
+            requested = spec
             spec, env = previous['spec'], previous.get('env')
+            if requested.get('kind') == 'review' and previous['provider_name'] == 'pi':
+                spec = dict(spec, kind='review', mode=requested.get('mode'))
         attempt = secrets.token_hex(12)
         data = prepare_launch(store, attempt, prompt, spec, session)
         if phase:
@@ -232,13 +253,18 @@ def approve(store, attempt, req, decision, sandbox=None):
         if not pending or pending != req:
             raise ValueError('Permission request mismatch')
         live = state['status'] == rt.WAITING_PERMISSION
+        previous = config(store, attempt)
+        caps = ADAPTERS[previous['provider_name']]().capabilities
+        if live and not caps.supports_live_permission:
+            raise ValueError('Provider does not support live approval')
+        if not live and not caps.supports_retry_approval:
+            raise ValueError('Provider does not support retry approval')
         if live:
             store.write_permission_response(req, decision, attempt_id=attempt)
         else:
             session = state.get('session_id')
             if not session:
                 raise ValueError('Cannot retry without a session')
-            previous = config(store, attempt)
             codex = previous['provider_name'] == 'codex'
             if decision == 'allow' and codex and not sandbox:
                 raise ValueError('Specify --sandbox for this retry only')
@@ -968,7 +994,7 @@ class Run:
 
     def start_worker_phase(self, step, row, phase, tag, title, provider, brief, kind,
                            mode=None, thinking=None, reuse=None):
-        spec = dict(step_id=tag, title=title, provider=provider, cwd=str(self.cwd),
+        spec = dict(step_id=tag, title=title, provider=provider, cwd=str(self.cwd), kind=kind,
                     mode=mode, thinking=thinking)
         prompt = self.write_brief(tag, brief, kind).read_text(encoding='utf-8')
         key = 'agent_id' if phase == 'impl' else phase + '_agent_id'
@@ -993,10 +1019,14 @@ class Run:
             ])
         if head:
             lines.append(f"Base commit (HEAD): {head}")
-        lines.append(
-            f"For tracked files run scoped `git diff {head or '<base>'} -- <files>`; "
-            "read untracked files directly."
-        )
+        reviewer = resolve_profile(step['review_provider'], project_dir=str(self.cwd))
+        if reviewer['provider'] == 'pi':
+            lines.append('Read the changed files directly. Shell commands are unavailable.')
+        else:
+            lines.append(
+                f"For tracked files run scoped `git diff {head or '<base>'} -- <files>`; "
+                "read untracked files directly."
+            )
         return "\n".join(lines)
 
     def wait_worker(self, row, tag, timeout):
