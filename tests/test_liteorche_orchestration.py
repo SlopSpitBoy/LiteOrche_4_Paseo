@@ -1,0 +1,1159 @@
+import argparse
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
+
+from liteorche import cli
+from liteorche import orchestration as orch
+from liteorche import runtime as rt
+from liteorche.platform_compat import acquire_lock, atomic_write_json
+from liteorche.providers.base import Capabilities, Event, ProviderAdapter
+from liteorche.supervisor import run_supervisor, wait_worker as supervisor_wait_worker
+
+Namespace = argparse.Namespace
+
+
+class FakeAdapter(ProviderAdapter):
+    script = None
+    live = False
+    scope = 'command'
+
+    @property
+    def name(self):
+        return 'fake'
+
+    @property
+    def capabilities(self):
+        return Capabilities(
+            supports_resume=True,
+            supports_live_permission=type(self).live,
+            supports_retry_approval=True,
+            approval_scope=type(self).scope,
+        )
+
+    def build_launch_cmd(self, prompt, **options):
+        cmd = [sys.executable, type(self).script]
+        if options.get('live_permission'):
+            cmd.append('--live')
+        return cmd
+
+    def build_resume_cmd(self, session_id, prompt, **options):
+        return self.build_launch_cmd(prompt, **options) + ['--resume', session_id]
+
+    def parse_line(self, line):
+        payload = json.loads(line)
+        kind = payload.get('kind')
+        if kind == 'session':
+            return [Event('SESSION_STARTED', {'session_id': payload['session_id']})]
+        if kind == 'message':
+            return [Event('MESSAGE', {'text': payload['text']})]
+        if kind == 'permission':
+            data = {k: v for k, v in payload.items() if k != 'kind'}
+            return [Event('PERMISSION_REQUEST', data)]
+        if kind == 'usage':
+            data = {k: v for k, v in payload.items() if k != 'kind'}
+            return [Event('USAGE', data)]
+        if kind == 'completed':
+            data = {k: v for k, v in payload.items() if k != 'kind'}
+            return [Event('COMPLETED', data)]
+        return [Event('MESSAGE', {'text': line})]
+
+    def format_user_message(self, prompt):
+        return json.dumps({'text': prompt})
+
+    def format_permission_response(self, req_id, decision, updated_input=None):
+        return '%s %s' % (decision.upper(), req_id)
+
+
+class FakeLauncher:
+    def __init__(self):
+        self.threads = []
+        self.errors = []
+        self.permission_timeout = 300
+
+    def __call__(self, python_exe, supervisor_script_or_module, config_path, store,
+                 ready_timeout=10.0):
+        config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+        adapter = FakeAdapter()
+        attempt_id = config['attempt_id']
+
+        def target():
+            try:
+                run_supervisor(
+                    store, adapter, config['cmd'], config.get('prompt', ''),
+                    config.get('cwd'), attempt_id,
+                    usage_root=config.get('usage_root'),
+                    provider_name=config.get('provider_name', ''),
+                    model=config.get('model', ''),
+                    poll_interval=0.02,
+                    permission_timeout=self.permission_timeout,
+                    live_permission=config.get('live_permission', False),
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced by tests
+                self.errors.append(exc)
+
+        thread = threading.Thread(target=target, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            state = store.read_state()
+            if state.get('attempt_id') == attempt_id and state.get('status') in (
+                    rt.RUNNING, rt.WAITING_PERMISSION, rt.WAITING_INPUT, *rt.TERMINAL_STATES):
+                break
+            if not thread.is_alive():
+                break
+            time.sleep(0.01)
+        return thread
+
+    def wait_idle(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        for thread in self.threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        alive = [t for t in self.threads if t.is_alive()]
+        if alive:
+            raise AssertionError('fake supervisor threads still running: %d' % len(alive))
+        if self.errors:
+            raise AssertionError('fake supervisor errors: %r' % (self.errors,))
+
+
+class OrchestrationTestBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        env = patch.dict(os.environ, {'LITEORCHE_HOME': str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        old_adapters = dict(orch.ADAPTERS)
+        orch.ADAPTERS['fake'] = FakeAdapter
+        self.addCleanup(lambda: (orch.ADAPTERS.clear(), orch.ADAPTERS.update(old_adapters)))
+        FakeAdapter.live = False
+        FakeAdapter.scope = 'command'
+        self.launcher = FakeLauncher()
+        launcher_patch = patch.object(orch, 'launch_detached_supervisor', self.launcher)
+        launcher_patch.start()
+        self.addCleanup(launcher_patch.stop)
+        self.addCleanup(self._cleanup_threads)
+        self._script_index = 0
+
+    def _cleanup_threads(self):
+        for thread in self.launcher.threads:
+            thread.join(timeout=3.0)
+
+    def _script(self, body, log=None):
+        self._script_index += 1
+        path = self.root / ('fake_cli_%d.py' % self._script_index)
+        header = (
+            "import json, os, re, sys, time\n"
+            "LOG = %r\n"
+            "args = sys.argv[1:]\n"
+            "resume = args[args.index('--resume') + 1] if '--resume' in args else None\n"
+            "live = '--live' in args\n"
+            "if live:\n"
+            "    raw = sys.stdin.readline()\n"
+            "    try:\n"
+            "        parsed = json.loads(raw)\n"
+            "        prompt = parsed.get('text', raw) if isinstance(parsed, dict) else raw\n"
+            "    except Exception:\n"
+            "        prompt = raw\n"
+            "else:\n"
+            "    prompt = sys.stdin.read()\n"
+            "m = re.search(r'\\[STEP_ID:\\s*([^\\]]+)\\]', prompt)\n"
+            "tag = m.group(1).strip() if m else ''\n"
+            "if LOG:\n"
+            "    with open(LOG, 'a', encoding='utf-8') as _f:\n"
+            "        _f.write(json.dumps({'args': args, 'resume': resume, 'prompt': prompt, "
+            "'tag': tag}, ensure_ascii=False) + '\\n')\n"
+            "def emit(obj):\n"
+            "    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        ) % (str(log) if log else None)
+        path.write_text(header + textwrap.dedent(body), encoding='utf-8')
+        return path
+
+    def _git(self, cwd, *args):
+        subprocess.run(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+             '-c', 'commit.gpgsign=false', *args],
+            cwd=str(cwd), check=True, capture_output=True, text=True,
+        )
+
+    def _git_repo(self, name='repo'):
+        if not shutil.which('git'):
+            self.skipTest('git is required')
+        repo = self.root / name
+        repo.mkdir()
+        self._git(repo, 'init', '-q')
+        (repo / 'a.txt').write_text('base\n', encoding='utf-8')
+        (repo / 'allowed.txt').write_text('base\n', encoding='utf-8')
+        self._git(repo, 'add', 'a.txt', 'allowed.txt')
+        self._git(repo, 'commit', '-q', '-m', 'init')
+        return repo
+
+    def _wait_status(self, store, expected, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = store.read_state()
+            if state.get('status') == expected:
+                return state
+            time.sleep(0.02)
+        self.fail('expected %s, got %r' % (expected, store.read_state()))
+
+    def _wait_attempt_status(self, store, attempt_id, expected, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = store.read_state()
+            if state.get('attempt_id') == attempt_id and state.get('status') == expected:
+                return state
+            time.sleep(0.02)
+        self.fail('expected attempt %s status %s, got %r' % (
+            attempt_id, expected, store.read_state()))
+
+    def _dispatch(self, run_id, script, prompt='hi', cwd=None, **spec_extra):
+        FakeAdapter.script = str(script)
+        spec = dict(provider='fake', cwd=str(cwd or self.root), title='t',
+                    step_id=spec_extra.pop('step_id', 's1'), mode=None, thinking=None,
+                    **spec_extra)
+        row = {}
+        worker = orch.dispatch(run_id, spec, prompt, row, lambda: None)
+        return worker, row
+
+    def _launch(self, run_id, script, brief_text, cwd=None, step_id='w1'):
+        FakeAdapter.script = str(script)
+        brief = self.root / ('brief_%s.txt' % step_id)
+        brief.write_text(brief_text, encoding='utf-8')
+        args = Namespace(run_id=run_id, title='t', provider='fake', mode=None,
+                         thinking=None, cwd=str(cwd or self.root), step_id=step_id,
+                         brief_file=brief)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.cmd_launch(args)
+        return out.getvalue().strip()
+
+    def _plan(self, steps, cwd, name='plan.json'):
+        path = self.root / name
+        path.write_text(json.dumps({'cwd': str(cwd), 'steps': steps}), encoding='utf-8')
+        return path
+
+    def _step(self, sid, **overrides):
+        step = dict(step_id=sid, title='Task ' + sid, provider='fake',
+                    brief='Implement ' + sid, allow=[], require_change=False)
+        step.update(overrides)
+        return step
+
+    def _capture(self, func, *args, **kwargs):
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                result = func(*args, **kwargs)
+            except SystemExit as exc:
+                code = exc.code
+            else:
+                if result is not None:
+                    code = result
+        return code, out.getvalue(), err.getvalue()
+
+
+class LowLevelWorkerTests(OrchestrationTestBase):
+    def test_launch_wait_inspect_reply_send_archive(self):
+        log = self.root / 'invocations.jsonl'
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-1'})
+            if tag == 'w1':
+                text = 'ID: w1\\nStatus: done\\nVerification: pass\\nNotes: none'
+            else:
+                text = 'echo:' + prompt.strip()
+            emit({'kind': 'message', 'text': text})
+            emit({'kind': 'completed'})
+        ''', log=log)
+        worker = self._launch('r1', script, '[STEP_ID: w1]\\nhello')
+        store = orch.lookup(worker)
+        state = supervisor_wait_worker(store, timeout=5, poll_interval=0.02)
+        self.assertEqual(state['status'], rt.COMPLETED)
+        self.assertEqual(state['session_id'], 'sess-1')
+        self.launcher.wait_idle()
+
+        code, out, _ = self._capture(cli.cmd_inspect, Namespace(agent_id=worker))
+        self.assertIsNone(code)
+        self.assertIn('status: COMPLETED', out)
+        self.assertIn('ctx: unknown', out)
+
+        code, out, err = self._capture(
+            orch.cmd_reply, Namespace(agent_id=worker, tail=20, expect='w1', kind='impl'))
+        self.assertIsNone(code)
+        self.assertIn('ID: w1', out)
+        code, out, err = self._capture(
+            orch.cmd_reply, Namespace(agent_id=worker, tail=20, expect='other', kind='impl'))
+        self.assertEqual(code, 2)
+        self.assertIn('reply validation failed', err)
+
+        old_attempt = state['attempt_id']
+        brief2 = self.root / 'brief2.txt'
+        brief2.write_text('second', encoding='utf-8')
+        cli.cmd_send(Namespace(agent_id=worker, brief_file=brief2))
+        state2 = supervisor_wait_worker(store, timeout=5, poll_interval=0.02)
+        self.assertEqual(state2['status'], rt.COMPLETED)
+        self.assertNotEqual(state2['attempt_id'], old_attempt)
+        self.assertEqual(state2['last_message'], 'echo:second')
+        launch_cfg = orch.config(store, state2['attempt_id'])
+        self.assertIn('--resume', launch_cfg['cmd'])
+        self.assertIn('sess-1', launch_cfg['cmd'])
+        self.launcher.wait_idle()
+
+        code, out, _ = self._capture(
+            cli.cmd_archive, Namespace(run_id='r1', agent_id=worker))
+        self.assertIsNone(code)
+        self.assertIn('ARCHIVED:', out)
+        code, out, _ = self._capture(
+            cli.cmd_archive, Namespace(run_id='r1', agent_id=worker))
+        self.assertIn('ARCHIVED: already', out)
+
+    def test_wait_timeout_cancel_archive_skip_and_cleanup(self):
+        slow = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-slow'})
+            time.sleep(30)
+        ''')
+        fast = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-fast'})
+            emit({'kind': 'message', 'text': 'done'})
+            emit({'kind': 'completed'})
+        ''')
+        fast_worker, _ = self._dispatch('r2', fast, prompt='fast')
+        fast_store = orch.lookup(fast_worker)
+        self.assertEqual(
+            supervisor_wait_worker(fast_store, timeout=5, poll_interval=0.02)['status'],
+            rt.COMPLETED)
+        slow_worker, _ = self._dispatch('r2', slow, prompt='slow')
+        slow_store = orch.lookup(slow_worker)
+        self._wait_status(slow_store, rt.RUNNING)
+
+        code, out, _ = self._capture(
+            cli.cmd_wait, Namespace(agent_id=slow_worker, timeout=0.1))
+        self.assertEqual(code, 124)
+        self.assertIn('status: RUNNING', out)
+
+        code, out, _ = self._capture(
+            cli.cmd_archive, Namespace(run_id='r2', agent_id=slow_worker))
+        self.assertIsNone(code)
+        self.assertIn('SKIPPED_NON_IDLE', out)
+
+        code, out, _ = self._capture(cli.cmd_cleanup, Namespace(run_id='r2'))
+        self.assertIsNone(code)
+        self.assertIn('ARCHIVED: 1', out)
+        self.assertIn('SKIPPED_NON_IDLE:', out)
+        self.assertTrue(orch.archived(fast_store))
+        self.assertFalse(orch.archived(slow_store))
+
+        code, out, _ = self._capture(
+            cli.cmd_cancel, Namespace(agent_id=slow_worker))
+        self.assertIsNone(code)
+        self.assertIn('CANCELLED', out)
+        self.assertEqual(slow_store.read_state()['status'], rt.CANCELLED)
+        self.launcher.wait_idle()
+
+    def test_cancel_retry_with_approval_worker(self):
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-cancel'})
+            emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                  'tool_input': {'cmd': 'ls'}})
+            sys.stdin.readline()
+        ''')
+        worker, _ = self._dispatch('r3', script)
+        store = orch.lookup(worker)
+        self._wait_status(store, rt.RETRY_WITH_APPROVAL)
+        self.launcher.wait_idle()
+        launches_before = sorted(store.worker_dir.glob('launch-*.json'))
+        code, out, _ = self._capture(cli.cmd_cancel, Namespace(agent_id=worker))
+        self.assertIsNone(code)
+        self.assertIn('CANCELLED', out)
+        self.assertEqual(store.read_state()['status'], rt.CANCELLED)
+        self.assertEqual(sorted(store.worker_dir.glob('launch-*.json')), launches_before)
+
+    def test_snapshot_and_check_files_codes(self):
+        repo = self._git_repo()
+        with orch.working_dir(str(repo)):
+            snap = orch.snapshot()
+        self.assertTrue(snap['git'])
+        self.assertEqual(snap['files'], {})
+
+        (repo / 'allowed.txt').write_text('changed\n', encoding='utf-8')
+        with orch.working_dir(str(repo)):
+            changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True)
+        self.assertEqual((changed, rc, error), (['allowed.txt'], 0, ''))
+
+        (repo / 'extra.txt').write_text('oops\n', encoding='utf-8')
+        with orch.working_dir(str(repo)):
+            changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True)
+        self.assertEqual(rc, 3)
+        self.assertIn('extra.txt', error)
+        self.assertIn('extra.txt', changed)
+
+        with orch.working_dir(str(repo)):
+            snap_clean = orch.snapshot()
+            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True)
+        self.assertEqual((changed, rc, error), ([], 4, 'NO_ALLOWED_CHANGE'))
+
+        (repo / 'allowed.txt').write_text('committed\n', encoding='utf-8')
+        self._git(repo, 'add', 'allowed.txt')
+        self._git(repo, 'commit', '-q', '-m', 'later')
+        with orch.working_dir(str(repo)):
+            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True)
+        self.assertEqual((changed, rc, error), ([], 5, 'UNEXPECTED_COMMIT'))
+        with orch.working_dir(str(repo)):
+            # no_commit=False accepts the committed allowed change.
+            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], False, True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(changed, ['allowed.txt'])
+
+        snap_file = self.root / 'snap.json'
+        with orch.working_dir(str(repo)):
+            code, out, err = self._capture(
+                orch.cmd_snapshot, Namespace(snap_file=str(snap_file)))
+        self.assertIsNone(code)
+        self.assertTrue(snap_file.exists())
+        with orch.working_dir(str(repo)):
+            code, out, err = self._capture(
+                orch.cmd_check_files,
+                Namespace(snapshot=str(snap_file), allow=['allowed.txt'],
+                          no_commit=True, require_change=False))
+        self.assertIsNone(code)
+        self.assertIn('CHANGED:', out)
+
+    def test_snapshot_non_git_and_lock(self):
+        non_git = self.root / 'plain'
+        non_git.mkdir()
+        with orch.working_dir(str(non_git)):
+            self.assertEqual(orch.snapshot(), {'git': False})
+            snap_file = self.root / 'plain_snap.json'
+            orch.cmd_snapshot(Namespace(snap_file=str(snap_file)))
+            code, out, err = self._capture(
+                orch.cmd_check_files,
+                Namespace(snapshot=str(snap_file), allow=[], no_commit=True,
+                          require_change=False))
+        self.assertIsNone(code)
+        self.assertIn('CHANGED: skipped (non-git)', out)
+
+        code, out, err = self._capture(
+            orch.cmd_lock, Namespace(key='lock-test', command=[]))
+        self.assertEqual(code, 2)
+        self.assertIn('lock requires a command', err)
+        code, out, err = self._capture(
+            orch.cmd_lock,
+            Namespace(key='lock-test', command=[sys.executable, '-c', 'raise SystemExit(7)']))
+        self.assertEqual(code, 7)
+        key = 'key-' + self.root.name
+        lock_path = Path(tempfile.gettempdir()) / ('orche-lock-%s.lock' % orch.safe_key(key))
+        with orch.file_lock(key):
+            with self.assertRaises(BlockingIOError):
+                acquire_lock(lock_path)
+
+    def test_peek(self):
+        text = self.root / 'lines.txt'
+        text.write_text('a\nb\nc\n', encoding='utf-8')
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(text), start=2, lines=2))
+        self.assertIsNone(code)
+        self.assertEqual(out, '2: b\n3: c\n')
+
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(text), start=0, lines=2))
+        self.assertEqual(code, 2)
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(self.root / 'missing.txt'), start=1, lines=2))
+        self.assertEqual(code, 2)
+        binary = self.root / 'bin.dat'
+        binary.write_bytes(b'abc\x00def')
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(binary), start=1, lines=2))
+        self.assertEqual(code, 2)
+        self.assertIn('binary', err)
+        bad_utf8 = self.root / 'bad.txt'
+        bad_utf8.write_bytes(b'\xff\xfe')
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(bad_utf8), start=1, lines=2))
+        self.assertEqual(code, 2)
+        many = self.root / 'many.txt'
+        many.write_text(''.join('line %d\n' % i for i in range(250)), encoding='utf-8')
+        code, out, err = self._capture(
+            cli.cmd_peek, Namespace(file=str(many), start=1, lines=500))
+        self.assertIsNone(code)
+        self.assertIn('[peek truncated]', out)
+
+    def test_ask_command(self):
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-ask'})
+            emit({'kind': 'message', 'text': 'answer: ' + prompt.splitlines()[1]})
+            emit({'kind': 'completed'})
+        ''')
+        FakeAdapter.script = str(script)
+        args = Namespace(run_id='rask', provider='fake', thinking=None,
+                         cwd=str(self.root), timeout=5, question='what is this?',
+                         agent_id=None)
+        code, out, err = self._capture(cli.cmd_ask, args)
+        self.assertIsNone(code)
+        self.assertIn('answer:', out)
+        self.assertIn('Question: what is this?', out)
+        self.launcher.wait_idle()
+        with self.assertRaises(ValueError):
+            cli.cmd_ask(Namespace(run_id='rask2', provider='fake', thinking=None,
+                                  cwd=str(self.root), timeout=5, question='   ',
+                                  agent_id=None))
+
+
+class PermissionApprovalTests(OrchestrationTestBase):
+    def test_live_permission_allow_and_deny_roundtrip(self):
+        FakeAdapter.live = True
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-live'})
+            emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                  'tool_input': {'cmd': 'ls'}})
+            response = sys.stdin.readline().strip()
+            emit({'kind': 'message', 'text': 'response:' + response})
+            if response.startswith('ALLOW'):
+                emit({'kind': 'completed'})
+            else:
+                emit({'kind': 'completed', 'is_error': True})
+        ''')
+        for decision, expected_status in (('allow', rt.COMPLETED), ('deny', rt.FAILED)):
+            with self.subTest(decision=decision):
+                worker, _ = self._dispatch('rlive', script)
+                store = orch.lookup(worker)
+                state = self._wait_status(store, rt.WAITING_PERMISSION)
+                req, data = orch.request(store, state)
+                self.assertEqual(req, 'p1')
+                self.assertEqual(data['tool_name'], 'bash')
+                summary = orch.permission_summary(store, state)
+                self.assertIn('WAITING_INPUT ' + worker + ' live_permission', summary)
+                self.assertIn('--attempt-id ' + state['attempt_id'], summary)
+                with self.assertRaises(ValueError):
+                    orch.approve(store, 'wrong-attempt', 'p1', decision)
+                with self.assertRaises(ValueError):
+                    orch.approve(store, state['attempt_id'], 'wrong-req', decision)
+                orch.approve(store, state['attempt_id'], 'p1', decision)
+                final = supervisor_wait_worker(store, timeout=5, poll_interval=0.02)
+                self.assertEqual(final['status'], expected_status)
+                messages = [e['data'].get('text') for e in store.read_events()
+                            if e['type'] == 'MESSAGE']
+                self.assertIn('response:' + decision.upper() + ' p1', messages)
+                self.launcher.wait_idle()
+
+    def test_run_detects_waiting_input_stops_and_resumes_after_approval(self):
+        FakeAdapter.live = True
+        repo = self._git_repo('repo_waiting_input')
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-runlive'})
+            emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                  'tool_input': {'cmd': 'ls'}})
+            response = sys.stdin.readline().strip()
+            if response.startswith('ALLOW'):
+                with open('a.txt', 'w', encoding='utf-8') as f:
+                    f.write('allowed')
+                emit({'kind': 'message',
+                      'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+                emit({'kind': 'completed'})
+            else:
+                emit({'kind': 'completed', 'is_error': True})
+        ''')
+        FakeAdapter.script = str(script)
+        plan = self._plan([
+            self._step('s1', allow=['a.txt'], require_change=True),
+        ], repo, 'waiting_input_plan.json')
+        state_path = self.root / 'waiting_input_state.json'
+        run = orch.Run(plan, state_path, run_id='rwait')
+        code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('NEEDS_INPUT', out)
+        self.assertIn('WAITING_INPUT', out)
+        self.assertIn('live_permission', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state['stop_reason'], 'needs_input')
+        self.assertFalse(state['finished'])
+        row = state['steps']['s1']
+        self.assertEqual(row['status'], 'NEEDS_INPUT')
+        store = orch.lookup(row['agent_id'], 'rwait')
+        pending = store.read_state()
+        self.assertEqual(pending['status'], rt.WAITING_PERMISSION)
+        req, _ = orch.request(store, pending)
+        orch.approve(store, pending['attempt_id'], req, 'allow')
+        self.launcher.wait_idle()
+
+        code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ALL_DONE', out)
+        state2 = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state2['stop_reason'], 'completed')
+        self.assertTrue(state2['finished'])
+        self.assertEqual(state2['steps']['s1']['status'], 'DONE')
+        self.assertEqual(len(list((self.home / 'runs' / 'rwait' / 'workers').iterdir())), 1)
+        self.launcher.wait_idle()
+
+    def test_retry_with_approval_resume_once(self):
+        log = self.root / 'retry_log.jsonl'
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-retry'})
+            if resume:
+                emit({'kind': 'message',
+                      'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+                emit({'kind': 'completed'})
+            else:
+                emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                      'tool_input': {'cmd': 'ls'}})
+                sys.stdin.readline()
+        ''', log=log)
+        worker, _ = self._dispatch('rretry', script, step_id='s1')
+        store = orch.lookup(worker)
+        state = self._wait_status(store, rt.RETRY_WITH_APPROVAL)
+        self.launcher.wait_idle()
+        old_attempt = state['attempt_id']
+        req, data = orch.request(store, state)
+        self.assertEqual(req, 'p1')
+        self.assertIn('retry_with_approval', orch.permission_summary(store, state))
+
+        orch.approve(store, old_attempt, 'p1', 'allow')
+        final = supervisor_wait_worker(store, timeout=5, poll_interval=0.02)
+        self.assertEqual(final['status'], rt.COMPLETED)
+        self.assertNotEqual(final['attempt_id'], old_attempt)
+        self.assertEqual(final['session_id'], 'sess-retry')
+        cfg = orch.config(store, final['attempt_id'])
+        self.assertEqual(cfg['retry_of'], old_attempt)
+        self.assertIn('--resume', cfg['cmd'])
+        self.assertIn('sess-retry', cfg['cmd'])
+        self.assertIn('decision for this request only: allow', cfg['prompt'])
+        receipt = store.control_dir / ('retry-' + old_attempt)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(receipt.read_text(encoding='utf-8'), final['attempt_id'])
+        launches = list(store.worker_dir.glob('launch-*.json'))
+        self.assertEqual(len(launches), 2)
+        records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([r['resume'] for r in records], [None, 'sess-retry'])
+        self.launcher.wait_idle()
+
+    def test_retry_timeout_does_not_reuse_old_approval(self):
+        FakeAdapter.live = True
+        self.launcher.permission_timeout = 0.8
+        log = self.root / 'timeout_log.jsonl'
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-old'})
+            if resume:
+                emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                      'tool_input': {'cmd': 'new'}})
+            else:
+                emit({'kind': 'permission', 'req_id': 'p1', 'tool_name': 'bash',
+                      'tool_input': {'cmd': 'old'}})
+            response = sys.stdin.readline().strip()
+            emit({'kind': 'message', 'text': 'got:' + response})
+            sys.exit(1)
+        ''', log=log)
+        worker, _ = self._dispatch('rtimeout', script, step_id='s1')
+        store = orch.lookup(worker)
+        first = self._wait_status(store, rt.RETRY_WITH_APPROVAL, timeout=5)
+        self.launcher.wait_idle()
+        old_attempt = first['attempt_id']
+        denials = [e for e in store.read_events() if e['type'] == 'PERMISSION_DENIED']
+        self.assertEqual(denials[-1]['data']['reason'], 'permission_timeout')
+
+        # An approval written for the old attempt must never satisfy a new attempt.
+        store.write_permission_response('p1', 'allow', attempt_id=old_attempt)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            orch.approve(store, old_attempt, 'p1', 'allow')
+        waiting = self._wait_status(store, rt.WAITING_PERMISSION, timeout=5)
+        new_attempt = waiting['attempt_id']
+        self.assertNotEqual(new_attempt, old_attempt)
+        self.assertFalse((store.control_dir / new_attempt / 'perm-p1.res.json').exists())
+        self.assertIn('WAITING_INPUT ' + worker + ' live_permission', out.getvalue())
+        self.assertTrue((store.control_dir / old_attempt / 'perm-p1.res.json').exists())
+
+        # After another timeout the coordinator must not auto-launch a third attempt.
+        final = self._wait_attempt_status(store, new_attempt, rt.RETRY_WITH_APPROVAL, timeout=5)
+        self.assertEqual(final['attempt_id'], new_attempt)
+        self.assertEqual(len(list(store.worker_dir.glob('launch-*.json'))), 2)
+        records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[1]['resume'], 'sess-old')
+        self.launcher.wait_idle()
+
+    def test_retry_receipt_blocks_replay_after_restart(self):
+        FakeAdapter.live = False
+        store = rt.WorkerStore(None, 'rrestart', 'wrestart')
+        store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a1',
+                               session_id='sess-1', started_at='2000-01-01T00:00:00+00:00',
+                               approval_scope='command'))
+        store.append_event({'type': 'PERMISSION_DENIED',
+                            'data': {'req_id': 'p1', 'request': {}},
+                            'ts': '2000-01-01T00:00:01+00:00'})
+        spec = dict(provider='fake', cwd=str(self.root), mode=None, thinking=None,
+                    title='t', step_id='s1')
+        atomic_write_json(store.worker_dir / 'launch-a1.json', {
+            'run_id': 'rrestart', 'worker_id': 'wrestart', 'attempt_id': 'a1',
+            'provider_name': 'fake', 'spec': spec, 'cmd': [], 'prompt': 'p',
+            'cwd': str(self.root), 'retry_of': None,
+        })
+        (store.control_dir / 'retry-a1').write_text('a2', encoding='utf-8')
+        with self.assertRaises(FileExistsError):
+            orch.approve(store, 'a1', 'p1', 'allow')
+        self.assertFalse((store.worker_dir / 'launch-a2.json').exists())
+
+    def test_allow_retry_wait_releases_dispatch_lock_and_timeout_succeeds(self):
+        store = rt.WorkerStore(None, 'rtimeout', 'wtimeout')
+        store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a1', session_id='s'))
+        atomic_write_json(store.worker_dir / 'launch-a1.json', {
+            'provider_name': 'claude', 'spec': {'provider': 'fake', 'cwd': str(self.root)}})
+
+        def wait(worker, timeout):
+            with acquire_lock(worker.worker_dir / 'dispatch.lock'):
+                raise TimeoutError('still running')
+
+        with patch.object(orch, 'start'), patch.object(orch, 'wait_worker', side_effect=wait):
+            code, out, err = self._capture(cli.main, ['approve', 'wtimeout', '--attempt-id', 'a1',
+                                                     '--request-id', 'a1', '--decision', 'allow'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('RUNNING: wtimeout', out)
+
+    def test_retry_without_session_rejected(self):
+        store = rt.WorkerStore(None, 'rnosession', 'wnosession')
+        store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a1',
+                               session_id=None, started_at='2000-01-01T00:00:00+00:00'))
+        store.append_event({'type': 'PERMISSION_DENIED',
+                            'data': {'req_id': 'p1', 'request': {}},
+                            'ts': '2000-01-01T00:00:01+00:00'})
+        atomic_write_json(store.worker_dir / 'launch-a1.json', {
+            'run_id': 'rnosession', 'worker_id': 'wnosession', 'attempt_id': 'a1',
+            'provider_name': 'fake', 'spec': {'provider': 'fake', 'cwd': str(self.root)},
+            'cmd': [], 'prompt': 'p', 'cwd': str(self.root), 'retry_of': None,
+        })
+        with self.assertRaises(ValueError):
+            orch.approve(store, 'a1', 'p1', 'allow')
+
+
+class RunAndBatchTests(OrchestrationTestBase):
+    def _review_flow_script(self, log=None):
+        return self._script('''
+            if tag == 's1':
+                with open('a.txt', 'w', encoding='utf-8') as f:
+                    f.write('impl')
+                emit({'kind': 'session', 'session_id': 'sess-impl'})
+                emit({'kind': 'message',
+                      'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+                emit({'kind': 'completed'})
+            elif tag == 's1-rev1':
+                emit({'kind': 'session', 'session_id': 'sess-review'})
+                emit({'kind': 'message',
+                      'text': 'ID: s1-rev1\\nStatus: needs-fix\\nFindings: fix it'})
+                emit({'kind': 'completed'})
+            elif tag == 's1-fix1':
+                with open('a.txt', 'w', encoding='utf-8') as f:
+                    f.write('fixed')
+                emit({'kind': 'session', 'session_id': 'sess-fix'})
+                emit({'kind': 'message',
+                      'text': 'ID: s1-fix1\\nStatus: done\\nVerification: pass'})
+                emit({'kind': 'completed'})
+            elif tag == 's1-rev2':
+                emit({'kind': 'session',
+                      'session_id': resume or 'sess-review-fresh'})
+                emit({'kind': 'message', 'text': 'ID: s1-rev2\\nStatus: pass'})
+                emit({'kind': 'completed'})
+            else:
+                emit({'kind': 'completed', 'is_error': True})
+        ''', log=log)
+
+    def _verify_script(self, log):
+        path = self.root / 'verify.py'
+        path.write_text(
+            "from pathlib import Path\n"
+            "with Path(%r).open('a', encoding='utf-8') as f:\n"
+            "    f.write('verify\\n')\n" % str(log),
+            encoding='utf-8',
+        )
+        return [sys.executable, str(path)]
+
+    def test_slow_launch_recovers_same_worker(self):
+        repo = self._git_repo()
+        plan = self._plan([self._step('s1')], repo)
+        state = self.root / 'slow.json'
+        FakeAdapter.script = str(self._script('''
+            emit({'kind': 'message', 'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        '''))
+
+        def slow_launch(python, target, path, store):
+            self.assertEqual(target, str(Path(orch.__file__).with_name('supervisor.py').resolve()))
+            self.launcher(python, target, path, store)
+            raise TimeoutError('slow startup')
+
+        with patch.object(orch, 'launch_detached_supervisor', side_effect=slow_launch):
+            code, out, err = self._capture(orch.Run(plan, state, 'rslow').execute)
+        self.assertEqual(code, 124, out + err)
+        restarted = orch.Run(plan, state)
+        self.assertEqual(restarted.state['steps']['s1']['status'], 'launching')
+        code, out, err = self._capture(restarted.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.launcher.threads), 1)
+
+    def test_profile_failure_leaves_run_pending(self):
+        plan = self._plan([self._step('s1')], self._git_repo())
+        state = self.root / 'profile.json'
+        with patch.object(orch, 'resolve_profile', side_effect=orch.ProfileError('invalid profile')):
+            code, out, err = self._capture(orch.Run(plan, state, 'rprofile').execute)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('s1 pending: invalid profile', out)
+        row = orch.Run(plan, state).state['steps']['s1']
+        self.assertEqual(row['status'], 'pending')
+        self.assertFalse(row.get('attempt_id'))
+
+    def test_notify_profile_error_is_recorded_and_run_still_prints_summary(self):
+        repo = self._git_repo()
+        plan = self._plan([self._step('s1')], repo)
+        state = self.root / 'notify_profile.json'
+        FakeAdapter.script = str(self._script('''
+            emit({'kind': 'message', 'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        '''))
+        with patch.object(orch, 'send', side_effect=orch.ProfileError('bad profile')):
+            code, out, err = self._capture(
+                orch.Run(plan, state, 'rnotify').execute, 'agent-x')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('RUN: rnotify | completed | steps: 1/1', out)
+        self.assertIn('ALL_DONE', out)
+        self.assertEqual(orch.Run(plan, state).state['notify_error'], 'bad profile')
+
+    def test_batch_rejects_dangerous_mode_before_launch_and_preserves_timeout(self):
+        brief = self.root / 'brief.txt'
+        brief.write_text('task', encoding='utf-8')
+        args = Namespace(spec=self.root / 'batch.json', state=self.root / 'state.json',
+                         run_id='rbad', timeout=1)
+        step = self._step('s1', kind='impl', brief_file=str(brief), cwd=str(self._git_repo()),
+                          mode='bypassPermissions')
+        args.spec.write_text(json.dumps({'batch_index': 1, 'steps': [step]}), encoding='utf-8')
+        code, out, err = self._capture(orch.cmd_run_batch, args)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn('s1 pending', out)
+        self.assertIn('global opt-in', err)
+        self.assertFalse(orch.Batch(args).steps['s1'].get('attempt_id'))
+        profile = dict(provider='fake', args=[], allow_dangerous=True)
+        with patch.object(orch, 'resolve_profile', return_value=profile), \
+                patch.object(orch, 'launch_detached_supervisor', side_effect=TimeoutError):
+            code, out, err = self._capture(orch.cmd_run_batch, args)
+        self.assertEqual(code, 124, out + err)
+        self.assertEqual(orch.Batch(args).steps['s1']['status'], 'launching')
+
+    def test_depends_on_rejected_in_run_and_batch(self):
+        repo = self._git_repo()
+        brief = self.root / 'batch_brief.txt'
+        brief.write_text('[STEP_ID: s1]\ndo', encoding='utf-8')
+        batch_spec = self.root / 'batch.json'
+        batch_spec.write_text(json.dumps({
+            'batch_index': 1,
+            'steps': [{'step_id': 's1', 'kind': 'impl', 'title': 't',
+                       'provider': 'fake', 'brief_file': str(brief),
+                       'cwd': str(repo), 'depends_on': ['other']}],
+        }), encoding='utf-8')
+        batch_args = Namespace(run_id='rb', spec=batch_spec,
+                               state=self.root / 'batch_state.json', timeout=5)
+        with self.assertRaises(ValueError):
+            orch.Batch(batch_args)
+        code, out, err = self._capture(orch.cmd_run_batch, batch_args)
+        self.assertEqual(code, 2)
+        self.assertIn('depends_on is not supported', err)
+
+        plan = self._plan([self._step('s1', depends_on=['other'])], repo, 'bad_plan.json')
+        with self.assertRaises(ValueError):
+            orch.Run(plan, self.root / 'bad_state.json')
+        code, out, err = self._capture(
+            orch.cmd_run,
+            Namespace(plan=plan, state=self.root / 'bad_state.json',
+                      run_id='rr', dry_run=False, notify_agent=None))
+        self.assertEqual(code, 2)
+        self.assertIn('depends_on is not supported', err)
+
+    def test_run_verify_review_fix_rereview_reuses_session(self):
+        repo = self._git_repo()
+        log = self.root / 'flow_log.jsonl'
+        verify_log = self.root / 'verify.log'
+        FakeAdapter.script = str(self._review_flow_script(log=log))
+        plan = self._plan([
+            self._step('s1', allow=['a.txt'], verify_cmd=self._verify_script(verify_log),
+                       review=True, review_provider='fake'),
+        ], repo, 'flow_plan.json')
+        state_path = self.root / 'flow_state.json'
+        run = orch.Run(plan, state_path, run_id='rflow')
+        code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ALL_DONE', out)
+        self.assertIn('VERIFY: pass', out)
+        self.assertIn('REVIEW: pass (after fix, reused)', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        row = state['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertTrue(state['finished'])
+        self.assertEqual(state['stop_reason'], 'completed')
+        self.assertEqual(row['verify_rc'], 0)
+        self.assertEqual(row['changed'], ['a.txt'])
+        self.assertEqual(row['fix_changed'], ['a.txt'])
+        self.assertEqual(row['review_status'], 'pass')
+        self.assertEqual(row['rereview_agent_id'], row['review_agent_id'])
+        self.assertTrue(row['rereview_done'])
+        self.assertEqual(verify_log.read_text(encoding='utf-8').splitlines(),
+                         ['verify', 'verify'])
+        records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([r['tag'] for r in records],
+                         ['s1', 's1-rev1', 's1-fix1', 's1-rev2'])
+        self.assertIsNone(records[1]['resume'])
+        self.assertEqual(records[3]['resume'], 'sess-review')
+        self.launcher.wait_idle()
+
+    def test_run_rereview_falls_back_to_fresh_session(self):
+        repo = self._git_repo()
+        log = self.root / 'fallback_log.jsonl'
+        verify_log = self.root / 'fallback_verify.log'
+        FakeAdapter.script = str(self._review_flow_script(log=log))
+        plan = self._plan([
+            self._step('s1', allow=['a.txt'], verify_cmd=self._verify_script(verify_log),
+                       review=True, review_provider='fake'),
+        ], repo, 'fallback_plan.json')
+        state_path = self.root / 'fallback_state.json'
+        run = orch.Run(plan, state_path, run_id='rfallback')
+        original = orch.Run.start_rereview
+
+        def clear_reviewer_session(run_obj, step, row, fresh=False):
+            if not fresh:
+                store = orch.lookup(row['review_agent_id'], run_obj.run_id)
+                review_state = store.read_state()
+                review_state['session_id'] = None
+                store.write_state(review_state)
+            return original(run_obj, step, row, fresh)
+
+        with patch.object(orch.Run, 'start_rereview', clear_reviewer_session):
+            code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('REVIEW: pass (after fix, fresh)', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        row = state['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertNotEqual(row['rereview_agent_id'], row['review_agent_id'])
+        records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+        rev2 = [r for r in records if r['tag'] == 's1-rev2']
+        self.assertEqual(len(rev2), 1)
+        self.assertIsNone(rev2[0]['resume'])
+        self.launcher.wait_idle()
+
+    def test_run_verify_cmd_failure_marks_step_failed(self):
+        repo = self._git_repo()
+        script = self._script('''
+            with open('a.txt', 'w', encoding='utf-8') as f:
+                f.write('impl')
+            emit({'kind': 'session', 'session_id': 'sess-fail'})
+            emit({'kind': 'message',
+                  'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''')
+        FakeAdapter.script = str(script)
+        plan = self._plan([
+            self._step('s1', allow=['a.txt'],
+                       verify_cmd=[sys.executable, '-c', 'import sys; print("bad"); sys.exit(3)']),
+        ], repo, 'fail_plan.json')
+        state_path = self.root / 'fail_state.json'
+        run = orch.Run(plan, state_path, run_id='rfail')
+        code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 1)
+        self.assertIn('verify_cmd failed', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        row = state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertEqual(row['verify_rc'], 3)
+        self.assertFalse(state['finished'])
+        self.assertEqual(state['stop_reason'], 'failed')
+        self.launcher.wait_idle()
+
+    def test_run_verify_cmd_timeout_and_missing_executable(self):
+        rc, out = orch.run_verify([sys.executable, '-c', 'import time; time.sleep(5)'],
+                                  self.root, timeout=0.1)
+        self.assertEqual(rc, 124)
+        self.assertIn('timeout', out)
+        rc, out = orch.run_verify(['definitely-missing-command-xyz'], self.root, timeout=5)
+        self.assertEqual(rc, 127)
+
+    def test_run_checkpoint_stops_and_resumes(self):
+        repo = self._git_repo()
+        script = self._script('''
+            emit({'kind': 'session', 'session_id': 'sess-' + tag})
+            emit({'kind': 'message',
+                  'text': 'ID: ' + tag + '\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''')
+        FakeAdapter.script = str(script)
+        plan = self._plan([
+            self._step('s1', checkpoint=True),
+            self._step('s2'),
+        ], repo, 'checkpoint_plan.json')
+        state_path = self.root / 'checkpoint_state.json'
+        run = orch.Run(plan, state_path, run_id='rcheck')
+        code, out, err = self._capture(run.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('CHECKPOINT: s1', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state['stop_reason'], 'checkpoint')
+        self.assertFalse(state['finished'])
+        self.assertEqual(state['steps']['s1']['status'], 'DONE')
+        self.assertEqual(state['steps']['s2']['status'], 'pending')
+        self.assertEqual(len(list((self.home / 'runs' / 'rcheck' / 'workers').iterdir())), 1)
+        self.launcher.wait_idle()
+
+        run2 = orch.Run(plan, state_path)
+        code, out, err = self._capture(run2.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('s1 DONE (already)', out)
+        self.assertIn('ALL_DONE', out)
+        state2 = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state2['stop_reason'], 'completed')
+        self.assertTrue(state2['finished'])
+        self.assertEqual(state2['steps']['s2']['status'], 'DONE')
+        self.assertEqual(len(list((self.home / 'runs' / 'rcheck' / 'workers').iterdir())), 2)
+        self.launcher.wait_idle()
+
+    def _run_recovery_case(self, status):
+        repo = self._git_repo('repo_' + status)
+        run_id = 'rrec_' + status
+        script = self._script('''
+            with open('a.txt', 'w', encoding='utf-8') as f:
+                f.write('recovered')
+            emit({'kind': 'session', 'session_id': 'sess-rec'})
+            time.sleep(0.4)
+            emit({'kind': 'message',
+                  'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''')
+        FakeAdapter.script = str(script)
+        plan = self._plan([
+            self._step('s1', allow=['a.txt'], require_change=True),
+        ], repo, 'rec_%s_plan.json' % status)
+        state_path = self.root / ('rec_%s_state.json' % status)
+        run = orch.Run(plan, state_path, run_id=run_id)
+        with orch.working_dir(str(repo)):
+            run.state['snapshots']['s1'] = orch.snapshot()
+        run.save()
+        row = run.state['steps']['s1']
+        spec = dict(provider='fake', cwd=str(repo), title='Task s1', step_id='s1',
+                    mode=None, thinking=None)
+        orch.dispatch(run_id, spec, '[STEP_ID: s1]\\nImplement s1', row, run.save)
+        worker_id, attempt_id = row['worker_id'], row['attempt_id']
+        if status == 'launching':
+            row['status'] = 'launching'
+            run.save()
+        self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))
+                         ['steps']['s1']['status'], status)
+
+        restarted = orch.Run(plan, state_path)
+        code, out, err = self._capture(restarted.execute)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ALL_DONE', out)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        final_row = state['steps']['s1']
+        self.assertEqual(final_row['status'], 'DONE')
+        self.assertEqual(final_row['worker_id'], worker_id)
+        self.assertEqual(final_row['attempt_id'], attempt_id)
+        self.assertEqual(final_row['agent_id'], worker_id)
+        worker_root = self.home / 'runs' / run_id / 'workers'
+        self.assertEqual(len(list(worker_root.iterdir())), 1)
+        self.assertEqual(len(list((worker_root / worker_id).glob('launch-*.json'))), 1)
+        self.launcher.wait_idle()
+
+    def test_run_recovers_running_and_launching_state_without_duplicate(self):
+        for status in ('RUNNING', 'launching'):
+            with self.subTest(status=status):
+                self._run_recovery_case(status)
+
+    def test_recover_waits_for_launching_state_and_rejects_missing(self):
+        store = rt.WorkerStore(None, 'rrecover', 'wrecover')
+        row = {'worker_id': 'wrecover', 'attempt_id': 'a1', 'status': 'launching'}
+
+        def write_later():
+            time.sleep(0.15)
+            atomic_write_json(store.state_path, {
+                'status': rt.RUNNING, 'attempt_id': 'a1', 'session_id': None,
+                'run_id': 'rrecover', 'worker_id': 'wrecover',
+            })
+
+        thread = threading.Thread(target=write_later, daemon=True)
+        thread.start()
+        recovered = orch.recover('rrecover', row)
+        thread.join(timeout=2)
+        self.assertEqual(recovered.worker_id, 'wrecover')
+        self.assertTrue(store.state_path.exists())
+        with self.assertRaises(ValueError):
+            orch.recover('rrecover', {'worker_id': 'wmissing', 'attempt_id': 'a2',
+                                      'status': rt.RUNNING})
+
+    def test_batch_recovers_existing_worker_without_duplicate(self):
+        repo = self._git_repo('repo_batch')
+        brief = self.root / 'batch_brief_rec.txt'
+        brief.write_text('[STEP_ID: s1]\\nImplement s1', encoding='utf-8')
+        spec_path = self.root / 'batch_rec.json'
+        spec_path.write_text(json.dumps({
+            'batch_index': 1,
+            'steps': [{'step_id': 's1', 'kind': 'impl', 'title': 't',
+                       'provider': 'fake', 'brief_file': str(brief),
+                       'cwd': str(repo), 'allow': ['a.txt']}],
+        }), encoding='utf-8')
+        state_path = self.root / 'batch_rec_state.json'
+        args = Namespace(run_id='rbatch', spec=spec_path, state=state_path, timeout=5)
+        script = self._script('''
+            with open('a.txt', 'w', encoding='utf-8') as f:
+                f.write('batch')
+            emit({'kind': 'session', 'session_id': 'sess-batch'})
+            time.sleep(0.4)
+            emit({'kind': 'message',
+                  'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''')
+        FakeAdapter.script = str(script)
+        batch = orch.Batch(args)
+        cwd = batch.config['s1']['cwd']
+        with orch.working_dir(cwd):
+            batch.state['cwd_snapshots'][cwd] = orch.snapshot()
+        batch.save()
+        row = batch.steps['s1']
+        orch.dispatch(batch.run_id, batch.config['s1'],
+                      batch.config['s1']['brief_file'].read_text(encoding='utf-8'),
+                      row, batch.save)
+        worker_id, attempt_id = row['worker_id'], row['attempt_id']
+
+        restarted = orch.Batch(args)
+        self.assertEqual(restarted.steps['s1']['status'], 'RUNNING')
+        restarted.dispatch()
+        self.assertEqual(restarted.steps['s1']['agent_id'], worker_id)
+        code, out, err = self._capture(restarted.wait, 5)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('s1 DONE', out)
+        final_row = restarted.steps['s1']
+        self.assertEqual(final_row['worker_id'], worker_id)
+        self.assertEqual(final_row['attempt_id'], attempt_id)
+        self.assertEqual(final_row['agent_id'], worker_id)
+        self.assertEqual(final_row['check_rc'], 0)
+        self.assertEqual(final_row['changed'], ['a.txt'])
+        worker_root = self.home / 'runs' / 'rbatch' / 'workers'
+        self.assertEqual(len(list(worker_root.iterdir())), 1)
+        self.assertEqual(len(list((worker_root / worker_id).glob('launch-*.json'))), 1)
+        self.launcher.wait_idle()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,590 @@
+"""Per-worker detached supervisor for liteorche.
+
+Runs one independent supervisor process per worker attempt. The supervisor
+holds the worker lock, drives the provider CLI over stdin/stdout/stderr,
+records normalized events, handles the live permission mailbox and persists
+the final worker state plus an optional usage ledger record.
+
+Standard library only, Python 3.9+.
+"""
+
+import importlib
+import json
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+try:
+    from .platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
+                                  terminate_process_tree)
+    from .runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
+                          RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
+                          WAITING_INPUT, WorkerStore)
+    from .usage import record_usage
+except ImportError:  # pragma: no cover - direct script execution
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from liteorche.platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
+                                           terminate_process_tree)
+    from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
+                                   RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
+                                   WAITING_INPUT, WorkerStore)
+    from liteorche.usage import record_usage
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _event_to_dict(event):
+    if isinstance(event, dict):
+        data = event.get('data')
+        return {
+            'type': event.get('type', 'MESSAGE'),
+            'data': data if isinstance(data, dict) else {},
+            'ts': event.get('ts') or _now(),
+        }
+    data = getattr(event, 'data', None)
+    return {
+        'type': getattr(event, 'type', 'MESSAGE'),
+        'data': data if isinstance(data, dict) else {},
+        'ts': getattr(event, 'ts', None) or _now(),
+    }
+
+
+def _request_id(data):
+    for key in ('raw_request_id', 'request_id', 'req_id', 'id'):
+        value = data.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None,
+                   provider_name='', model='', poll_interval=0.1, permission_timeout=300,
+                   live_permission=False):
+    """Run one worker attempt under the worker lock and return the final state."""
+    lock = acquire_lock(store.lock_path)
+    proc = None
+    stdout_thread = None
+    stderr_thread = None
+    try:
+        started_at = _now()
+        started_mono = time.monotonic()
+        state = {
+            'status': STARTING,
+            'pid': None,
+            'attempt_id': attempt_id,
+            'started_at': started_at,
+            'updated_at': started_at,
+            'cwd': str(cwd) if cwd is not None else None,
+            'session_id': None,
+            'last_message': None,
+            'usage': None,
+        }
+        initial = store.update_state(lambda _: state)
+        if initial['status'] != STARTING:
+            return initial
+
+        def persist():
+            return store.update_state(lambda current: state if
+                                      current.get('attempt_id') == attempt_id else None)
+
+        popen_kwargs = detached_popen_kwargs()
+        popen_kwargs.setdefault('close_fds', True)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd) if cwd is not None else None,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                **popen_kwargs
+            )
+        except Exception:
+            state['status'] = FAILED
+            state['updated_at'] = _now()
+            persist()
+            raise
+
+        state['status'] = RUNNING
+        state['pid'] = proc.pid
+        state['updated_at'] = _now()
+        running = persist()
+        if running['status'] != RUNNING:
+            return running
+
+        capabilities = adapter.capabilities
+        live_mode = bool(live_permission and capabilities.supports_live_permission)
+        completion = {}
+        completed = threading.Event()
+        approval_scope = getattr(capabilities, 'approval_scope', 'none')
+
+        shared = {'session_id': None, 'last_message': None, 'usage': None, 'stderr': []}
+        shared_lock = threading.Lock()
+        event_lock = threading.Lock()
+        perm_queue = queue.Queue()
+        retry_with_approval = False
+        req_seq = 0
+
+        def append_event(event):
+            with event_lock:
+                store.append_event(event)
+
+        def sync_shared():
+            with shared_lock:
+                state['session_id'] = shared['session_id']
+                state['last_message'] = shared['last_message']
+                state['usage'] = shared['usage']
+
+        def send_stdin(text):
+            if text is None or proc.stdin is None:
+                return
+            try:
+                payload = text if text.endswith('\n') else text + '\n'
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+        def read_stdout():
+            try:
+                for raw in proc.stdout:
+                    line = raw.rstrip('\r\n')
+                    if not line:
+                        continue
+                    try:
+                        events = adapter.parse_line(line) or []
+                    except Exception as exc:
+                        append_event({
+                            'type': 'ERROR',
+                            'data': {'reason': 'parse_line_failed', 'message': str(exc),
+                                     'line': line[:500]},
+                            'ts': _now(),
+                        })
+                        continue
+                    for event in events:
+                        event_dict = _event_to_dict(event)
+                        append_event(event_dict)
+                        etype = event_dict.get('type')
+                        data = event_dict.get('data') or {}
+                        if etype == 'SESSION_STARTED':
+                            sid = data.get('session_id')
+                            if sid is None:
+                                sid = data.get('id')
+                            if sid is not None:
+                                with shared_lock:
+                                    shared['session_id'] = sid
+                        elif etype == 'MESSAGE':
+                            text = data.get('text')
+                            if text is None:
+                                text = data.get('content')
+                            if text is None:
+                                text = data.get('message')
+                            if text is not None:
+                                with shared_lock:
+                                    shared['last_message'] = text
+                        elif etype == 'USAGE':
+                            with shared_lock:
+                                shared['usage'] = dict(data)
+                        elif etype == COMPLETED:
+                            completion.update(data)
+                            completed.set()
+                        elif etype == 'PERMISSION_REQUEST':
+                            perm_queue.put(event_dict)
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+        def read_stderr():
+            try:
+                for raw in proc.stderr:
+                    with shared_lock:
+                        shared['stderr'].append(raw.rstrip('\r\n'))
+                        if len(shared['stderr']) > 50:
+                            del shared['stderr'][0]
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        def close_stdin():
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+        stdout_thread = threading.Thread(target=read_stdout, name='liteorche-stdout', daemon=True)
+        stderr_thread = threading.Thread(target=read_stderr, name='liteorche-stderr', daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+
+        if prompt is not None:
+            formatter = getattr(adapter, 'format_user_message', None) if live_mode else None
+            send_stdin(formatter(str(prompt)) if formatter else str(prompt))
+        if not live_mode:
+            close_stdin()
+
+        def deny_unsupported(req_id, data):
+            nonlocal retry_with_approval
+            append_event({
+                'type': 'PERMISSION_DENIED',
+                'data': {
+                    'req_id': req_id,
+                    'request': data,
+                    'decision': 'deny',
+                    'reason': 'live_permission_unsupported',
+                    'approval_scope': approval_scope,
+                },
+                'ts': _now(),
+            })
+            retry_with_approval = True
+            if proc.poll() is None:
+                try:
+                    terminate_process_tree(proc.pid)
+                except (ProcessLookupError, PermissionError, OSError, ValueError):
+                    pass
+
+        def handle_permission(event_dict):
+            nonlocal retry_with_approval, approval_scope, req_seq
+            data = event_dict.get('data') or {}
+            raw_req_id = _request_id(data)
+            if raw_req_id is None:
+                req_seq += 1
+                raw_req_id = 'req-%d' % req_seq
+            req_id = str(raw_req_id)
+            if not live_mode:
+                deny_unsupported(req_id, data)
+                return
+            try:
+                store.write_permission_request(req_id, dict(data, raw_request_id=raw_req_id))
+            except FileExistsError:
+                append_event({
+                    'type': 'ERROR',
+                    'data': {'reason': 'duplicate_permission_request', 'req_id': req_id},
+                    'ts': _now(),
+                })
+                return
+            sync_shared()
+            state['status'] = WAITING_PERMISSION
+            state['updated_at'] = _now()
+            if persist()['status'] != WAITING_PERMISSION:
+                return
+
+            deadline = time.monotonic() + max(0.0, float(permission_timeout))
+            response = None
+            while True:
+                if completed.is_set() or store.read_state().get('status') in TERMINAL_STATES:
+                    return
+                try:
+                    response = store.consume_permission_response(req_id)
+                except Exception:
+                    response = None
+                if response is not None:
+                    break
+                if proc.poll() is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(max(0.01, poll_interval))
+
+            if response is not None:
+                decision = 'allow' if response.get('decision') == 'allow' else 'deny'
+                updated_input = response.get('updated_input') if decision == 'allow' else None
+                if decision == 'allow' and updated_input is None:
+                    updated_input = data.get('tool_input')
+                try:
+                    formatted = adapter.format_permission_response(
+                        raw_req_id, decision, updated_input)
+                except Exception as exc:
+                    formatted = None
+                    append_event({
+                        'type': 'ERROR',
+                        'data': {'reason': 'format_permission_response_failed',
+                                 'message': str(exc), 'req_id': req_id},
+                        'ts': _now(),
+                    })
+                send_stdin(formatted)
+                sync_shared()
+                state['status'] = RUNNING
+                state['updated_at'] = _now()
+                persist()
+            elif proc.poll() is not None:
+                return
+            else:
+                try:
+                    formatted = adapter.format_permission_response(raw_req_id, 'deny', None)
+                except Exception:
+                    formatted = None
+                send_stdin(formatted)
+                append_event({
+                    'type': 'PERMISSION_DENIED',
+                    'data': {
+                        'req_id': req_id,
+                        'request': data,
+                        'decision': 'deny',
+                        'reason': 'permission_timeout',
+                        'approval_scope': approval_scope,
+                    },
+                    'ts': _now(),
+                })
+                retry_with_approval = True
+                sync_shared()
+                state['status'] = RUNNING
+                state['updated_at'] = _now()
+                persist()
+
+        last_shared = (state['session_id'], state['last_message'], state['usage'])
+        while proc.poll() is None:
+            while True:
+                try:
+                    event_dict = perm_queue.get_nowait()
+                except queue.Empty:
+                    break
+                handle_permission(event_dict)
+            if live_mode and completed.is_set() and not proc.stdin.closed:
+                close_stdin()
+            sync_shared()
+            current = (state['session_id'], state['last_message'], state['usage'])
+            if current != last_shared:
+                state['updated_at'] = _now()
+                persist()
+                last_shared = current
+            time.sleep(max(0.01, poll_interval))
+
+        for thread in (stdout_thread, stderr_thread):
+            if thread is not None:
+                thread.join(timeout=5.0)
+
+        while True:
+            try:
+                event_dict = perm_queue.get_nowait()
+            except queue.Empty:
+                break
+            if not live_mode:
+                handle_permission(event_dict)
+
+        ended_at = _now()
+        sync_shared()
+        if retry_with_approval or completion.get('permission_denials'):
+            final_status = RETRY_WITH_APPROVAL
+        elif completion.get('is_error'):
+            final_status = FAILED
+        elif proc.returncode == 0:
+            final_status = COMPLETED
+        elif proc.returncode is not None and proc.returncode < 0:
+            final_status = CRASHED
+        else:
+            final_status = FAILED
+
+        state.update({
+            'status': final_status,
+            'updated_at': ended_at,
+            'ended_at': ended_at,
+            'returncode': proc.returncode,
+        })
+        if final_status == RETRY_WITH_APPROVAL:
+            state['approval_scope'] = approval_scope
+        final = persist()
+
+        if state.get('usage') is not None:
+            usage_data = state['usage']
+            provider = provider_name
+            if not provider:
+                try:
+                    provider = adapter.name
+                except Exception:
+                    provider = ''
+            entry = {
+                'run_id': store.run_id,
+                'worker_id': store.worker_id,
+                'attempt_id': attempt_id,
+                'provider': provider,
+                'model': model,
+                'started_at': started_at,
+                'ended_at': ended_at,
+                'duration_sec': max(0.0, time.monotonic() - started_mono),
+                'retries': usage_data.get('retries'),
+                'input_tokens': usage_data.get('input_tokens'),
+                'output_tokens': usage_data.get('output_tokens'),
+                'cached_tokens': usage_data.get('cached_tokens'),
+                'reasoning_tokens': usage_data.get('reasoning_tokens'),
+                'cost_usd': usage_data.get('cost_usd'),
+                'cost_estimated': bool(usage_data.get('cost_estimated', False)),
+                'raw_cumulative': bool(usage_data.get('raw_cumulative', False)),
+            }
+            try:
+                record_usage(usage_root, entry)
+            except Exception as exc:
+                append_event({
+                    'type': 'ERROR',
+                    'data': {'reason': 'record_usage_failed', 'message': str(exc)},
+                    'ts': _now(),
+                })
+
+        return final
+    finally:
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    terminate_process_tree(proc.pid)
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        try:
+            lock.close()
+        except Exception:
+            pass
+
+
+def launch_detached_supervisor(python_exe, supervisor_script_or_module, config_path,
+                               store, ready_timeout=10.0):
+    """Launch a detached supervisor process and wait until it becomes ready."""
+    with open(config_path, encoding='utf-8') as stream:
+        attempt_id = json.load(stream)['attempt_id']
+    target = str(supervisor_script_or_module)
+    if Path(target).is_absolute():
+        args = [python_exe, target, str(config_path)]
+    else:
+        args = [python_exe, '-m', target, str(config_path)]
+    proc = detached_popen(args, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + ready_timeout
+    while True:
+        state = store.read_state()
+        status = state.get('status') if state.get('attempt_id') == attempt_id else None
+        if status == RUNNING or status in TERMINAL_STATES or status in (
+                WAITING_PERMISSION, WAITING_INPUT):
+            return proc
+        if proc.poll() is not None:
+            return proc
+        if status is not None and store.check_liveness() == CRASHED:
+            return proc
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Supervisor did not become ready in time')
+        time.sleep(0.05)
+
+
+def wait_worker(store, timeout=300, poll_interval=0.1):
+    """Wait until a worker reaches a terminal or actionable state."""
+    deadline = time.monotonic() + timeout
+    while True:
+        state = store.read_state()
+        status = state.get('status')
+        if status in TERMINAL_STATES or status in (WAITING_PERMISSION, WAITING_INPUT):
+            return state
+        if status is not None and store.check_liveness() == CRASHED:
+            def mark_crashed(current):
+                if store.check_liveness() == CRASHED:
+                    return dict(current, status=CRASHED, updated_at=_now())
+            state = store.update_state(mark_crashed)
+            if state.get('status') in TERMINAL_STATES:
+                return state
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Timed out waiting for worker')
+        time.sleep(max(0.01, poll_interval))
+
+
+def cancel_worker(store):
+    """Terminate the worker process tree and mark the worker as cancelled."""
+    pid = None
+
+    def cancel(current):
+        nonlocal pid
+        if current.get('status') == WAITING_INPUT:
+            # The previous process may have exited and its PID may be reused.
+            return dict(current, status=CANCELLED, updated_at=_now())
+        if current.get('status') not in (STARTING, RUNNING, WAITING_PERMISSION):
+            return None
+        if store.check_liveness() == CRASHED:
+            return None
+        pid = current.get('pid')
+        return dict(current, status=CANCELLED, updated_at=_now())
+
+    updated = store.update_state(cancel)
+    if type(pid) is int and pid > 0:
+        try:
+            terminate_process_tree(pid)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return updated
+
+
+def _load_adapter(spec):
+    if isinstance(spec, dict):
+        module = spec.get('module') or spec.get('adapter_module')
+        attr = (spec.get('attr') or spec.get('adapter_attr') or spec.get('class')
+                or spec.get('factory'))
+    else:
+        text = str(spec)
+        if ':' in text:
+            module, attr = text.split(':', 1)
+        elif '.' in text:
+            module, attr = text.rsplit('.', 1)
+        else:
+            module, attr = text, None
+    obj = importlib.import_module(module)
+    if attr:
+        for part in attr.split('.'):
+            obj = getattr(obj, part)
+    if isinstance(obj, type):
+        return obj()
+    if not hasattr(obj, 'capabilities') or not hasattr(obj, 'parse_line'):
+        obj = obj()
+    return obj
+
+
+def main(argv=None):
+    """CLI entry point: python -m liteorche.supervisor CONFIG.json."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) != 1:
+        sys.stderr.write('usage: supervisor.py CONFIG.json\n')
+        return 2
+    with open(argv[0], encoding='utf-8') as stream:
+        config = json.load(stream)
+    store_cfg = config.get('store')
+    if isinstance(store_cfg, dict):
+        store = WorkerStore(store_cfg.get('root'), store_cfg.get('run_id'),
+                            store_cfg.get('worker_id'))
+    elif isinstance(store_cfg, str):
+        store = WorkerStore(store_cfg, config['run_id'], config['worker_id'])
+    else:
+        store = WorkerStore(config.get('store_root'), config['run_id'], config['worker_id'])
+    adapter = _load_adapter(config.get('adapter'))
+    final = run_supervisor(
+        store,
+        adapter,
+        config['cmd'],
+        config.get('prompt', ''),
+        config.get('cwd'),
+        config['attempt_id'],
+        usage_root=config.get('usage_root'),
+        provider_name=config.get('provider_name', ''),
+        model=config.get('model', ''),
+        poll_interval=config.get('poll_interval', 0.1),
+        permission_timeout=config.get('permission_timeout', 300),
+        live_permission=config.get('live_permission', False),
+    )
+    return 0 if final.get('status') == COMPLETED else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
