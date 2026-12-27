@@ -349,6 +349,29 @@ def main(argv=None):
     p_run.add_argument("--notify-agent")
     p_run.set_defaults(func=engine.cmd_run)
 
+    p_rp = sub.add_parser("run-parallel")
+    p_rp.add_argument("--plan", type=Path, required=True)
+    p_rp.add_argument("--state", type=Path, required=True)
+    p_rp.add_argument("--run-id")
+    p_rp.add_argument("--max-parallel", type=int)
+    p_rp.add_argument("--timeout", type=int)
+    p_rp.add_argument("--dry-run", action="store_true")
+    p_rp.set_defaults(func=engine.cmd_run_parallel)
+
+    p_merge = sub.add_parser("merge")
+    p_merge.add_argument("--state", type=Path, required=True)
+    p_merge.add_argument("--approve", action="store_true")
+    p_merge.add_argument("--commit", action="store_true")
+    p_merge.add_argument("--step", action="append")
+    p_merge.set_defaults(func=engine.cmd_merge)
+
+    p_clean = sub.add_parser("clean")
+    p_clean.add_argument("--state", type=Path, required=True)
+    p_clean.add_argument("--approve", action="store_true")
+    p_clean.add_argument("--force", action="store_true")
+    p_clean.add_argument("--step", action="append")
+    p_clean.set_defaults(func=engine.cmd_clean)
+
     args = parser.parse_args(argv)
     try:
         return args.func(args) or 0

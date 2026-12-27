@@ -1,0 +1,443 @@
+"""Isolated worktree snapshots, conflict previews and approval-gated changes."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager, nullcontext
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from .platform_compat import acquire_lock
+from .runtime import RETRY_WITH_APPROVAL, TERMINAL_STATES, WorkerStore, runtime_root
+
+DEFAULT_MAX_PARALLEL = 3
+
+
+class WorktreeError(RuntimeError):
+    pass
+
+
+def _git(root, *args, env=None, data=None, allowed=(0,)):
+    # Never inherit a caller's index, repository selection or object store.
+    variables = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    variables.update(GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
+    variables.update(env or {})
+    try:
+        result = subprocess.run(['git', '-c', 'core.splitIndex=false', *args],
+                                cwd=root, env=variables, input=data, capture_output=True)
+    except OSError as exc:
+        raise WorktreeError(str(exc)) from exc
+    if result.returncode not in allowed:
+        message = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
+        raise WorktreeError(f'git {args[0]} failed: {message}')
+    return result
+
+
+def _text(root, *args, **kwargs):
+    return _git(root, *args, **kwargs).stdout.decode('utf-8', 'surrogateescape').rstrip('\n')
+
+
+def _common(root):
+    return (Path(root) / _text(root, 'rev-parse', '--git-common-dir')).resolve()
+
+
+@contextmanager
+def repo_lock(repo_root: Path):
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(_common(repo_root))))).hexdigest()
+    with acquire_lock(runtime_root() / 'locks' / f'{key}.lock', blocking=True):
+        yield
+
+
+def git_version(repo_root: Path) -> tuple[int, int, int]:
+    version = _text(repo_root, '--version')
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', version)
+    if not match:
+        raise WorktreeError(f'Unknown Git version: {version}')
+    return tuple(map(int, match.groups()))
+
+
+def supports_merge_tree_write_tree(repo_root: Path) -> bool:
+    return git_version(repo_root) >= (2, 38, 0)
+
+
+def _safe(value):
+    name = re.sub(r'[^A-Za-z0-9._-]+', '-', value).strip('-.')
+    name = re.sub(r'\.{2,}', '-', name)
+    if not name or name.lower().endswith('.lock'):
+        raise WorktreeError('Empty or invalid worktree identifier')
+    if re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]', name.split('.')[0], re.I):
+        name = '_' + name
+    return name
+
+
+def _base(root, sha):
+    if not re.fullmatch(r'[a-fA-F0-9]{4,64}', sha):
+        raise WorktreeError('Expected a base commit SHA')
+    return _text(root, 'rev-parse', '--verify', sha + '^{commit}')
+
+
+def create_worktree(repo_root: Path, run_id: str, step_id: str, base_sha: str, *,
+                    worktree_root: Path | None = None, branch_prefix: str = 'liteorche') -> dict:
+    run, step = _safe(run_id), _safe(step_id)
+    prefix = '/'.join(_safe(part) for part in branch_prefix.split('/'))
+    branch = f'{prefix}/{run}/{step}'
+    parent = worktree_root or runtime_root() / 'worktrees'
+    path = Path(parent).expanduser().resolve() / run / step
+    with repo_lock(repo_root):
+        base = _base(repo_root, base_sha)
+        if path.exists() or path.is_symlink():
+            raise WorktreeError(f'Worktree path already exists: {path}')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo_root, 'worktree', 'add', '-b', branch, str(path), base)
+    return {'step_id': step_id, 'branch': branch, 'path': str(path), 'base_sha': base_sha}
+
+
+_BLOCKED = {'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'SHELL', 'COMSPEC', 'SYSTEMROOT',
+            'WINDIR', 'BASH_ENV', 'ENV', 'CDPATH', 'IFS', 'NODE_OPTIONS', 'NODE_PATH',
+            'RUBYOPT', 'PERL5OPT', 'PERL5LIB', 'VIRTUAL_ENV', 'XDG_CONFIG_HOME', 'ZDOTDIR'}
+
+
+def build_worktree_env(worktree: dict, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    # Persist only step overrides, never the parent environment or credentials.
+    env = {}
+    for key, value in (extra_env or {}).items():
+        if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)
+                or not isinstance(value, str) or '\0' in value or key.upper() in _BLOCKED
+                or key.upper().startswith(('GIT_', 'LD_', 'DYLD_', 'PYTHON', 'LITEORCHE_', 'SUDO_'))):
+            raise WorktreeError(f'Unsafe environment key or value: {key!r}')
+        env[key] = value
+    env.update(LITEORCHE_WORKTREE_DIR=str(worktree['path']),
+               LITEORCHE_WORKTREE_BRANCH=worktree['branch'],
+               LITEORCHE_BASE_SHA=worktree['base_sha'], LITEORCHE_STEP_ID=worktree['step_id'])
+    return env
+
+
+def run_setup(worktree: dict, setup_cmd: str | list[str] | None, *,
+              env: dict[str, str] | None = None, timeout: int = 300) -> dict:
+    if not setup_cmd:
+        return {'ran': False, 'returncode': 0, 'output': ''}
+    variables = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    injected = build_worktree_env(worktree)
+    extra = {key: value for key, value in (env or {}).items() if key not in injected}
+    variables.update(build_worktree_env(worktree, extra))
+    try:
+        result = subprocess.run(setup_cmd, cwd=worktree['path'], env=variables,
+                                shell=isinstance(setup_cmd, str), timeout=timeout,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding='utf-8', errors='replace')
+    except subprocess.TimeoutExpired as exc:
+        raise WorktreeError(f'Setup timed out after {timeout}s') from exc
+    except (OSError, ValueError) as exc:
+        raise WorktreeError(f'Setup failed: {exc}') from exc
+    if result.returncode:
+        raise WorktreeError(f'Setup failed ({result.returncode}): {result.stdout}')
+    return {'ran': True, 'returncode': 0, 'output': result.stdout}
+
+
+def _objects(root, directory):
+    objects = directory.resolve() / 'objects'
+    real = _common(root) / 'objects'
+    if objects.resolve() == real.resolve():
+        raise WorktreeError('Temporary object store must be separate from the repository')
+    info = objects / 'info'
+    info.mkdir(parents=True, exist_ok=True)
+    source = real.as_posix()
+    if '\n' in source or '\r' in source:
+        raise WorktreeError('Invalid alternate object directory')
+    (info / 'alternates').write_bytes(os.fsencode(source) + b'\n')
+    return {'GIT_OBJECT_DIRECTORY': str(objects)}
+
+
+def snapshot_worktree_tree(worktree_path: Path, *, temp_dir: Path | None = None) -> str:
+    if temp_dir is None:
+        with tempfile.TemporaryDirectory() as directory:
+            return snapshot_worktree_tree(worktree_path, temp_dir=Path(directory))
+    env = _objects(worktree_path, Path(temp_dir))
+    # Start from HEAD so tracked files matching ignore rules are still included.
+    with tempfile.TemporaryDirectory(dir=temp_dir) as index_dir:
+        env['GIT_INDEX_FILE'] = str(Path(index_dir).resolve() / 'index')
+        _git(worktree_path, 'read-tree', 'HEAD', env=env)
+        _git(worktree_path, 'add', '-A', env=env)
+        return _text(worktree_path, 'write-tree', env=env)
+
+
+def _virtual_commit(root, tree, base, env):
+    identity = dict(env)
+    for role in ('AUTHOR', 'COMMITTER'):
+        identity[f'GIT_{role}_NAME'] = 'LiteOrche'
+        identity[f'GIT_{role}_EMAIL'] = 'preview@example.invalid'
+    return _text(root, 'commit-tree', tree, '-p', base, '-m', 'Worktree preview', env=identity)
+
+
+def _merge_pair(root, base, left, right, env):
+    options = ['merge-tree', '--write-tree', '--name-only', '-z']
+    result = _git(root, *options, '--merge-base=' + base, left, right,
+                  env=env, allowed=(0, 1, 129))
+    if result.returncode == 129:
+        # Early write-tree versions lack --merge-base. Both commits have only base as parent.
+        result = _git(root, *options, left, right, env=env, allowed=(0, 1))
+    fields = result.stdout.decode('utf-8', 'surrogateescape').split('\0')
+    files = []
+    for name in fields[1:]:
+        if not name:
+            break
+        files.append(name)
+    return fields[0], files, result.returncode == 1
+
+
+def _predict(root, base_sha, worktrees, directory, fallback):
+    base = _base(root, base_sha)
+    common = _common(root)
+    env = _objects(root, directory)
+    snapshots = {}
+    conflicts = []
+    for item in worktrees:
+        step, path = item['step_id'], Path(item['path'])
+        if step in snapshots or _common(path) != common:
+            raise WorktreeError(f'Duplicate step or unrelated repository: {step}')
+        tree = snapshot_worktree_tree(path, temp_dir=directory)
+        names = _text(root, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z',
+                      base, tree, '--', env=env).split('\0')[:-1]
+        snapshots[step] = {'tree_sha': tree, 'changed_files': names,
+                           'branch': item['branch'], 'path': str(path)}
+
+    fallback = fallback or not supports_merge_tree_write_tree(root)
+    merged = None
+    previous = []
+    for step, snapshot in snapshots.items():
+        if fallback:
+            for other in previous:
+                overlap = sorted(set(snapshot['changed_files']) & set(snapshots[other]['changed_files']))
+                if overlap:
+                    conflicts.append({'steps': [other, step], 'files': overlap,
+                                      'detail': 'Both worktrees changed the same paths.'})
+        elif merged is None:
+            merged = snapshot['tree_sha']
+        else:
+            left = _virtual_commit(root, merged, base, env)
+            right = _virtual_commit(root, snapshot['tree_sha'], base, env)
+            merged, files, failed = _merge_pair(root, base, left, right, env)
+            if failed:
+                conflicts.append({'steps': previous + [step], 'files': files,
+                                  'detail': 'Three-way merge conflict.'})
+        previous.append(step)
+    return {'method': 'fallback_overlap' if fallback else 'merge-tree', 'base_sha': base_sha,
+            'has_conflicts': bool(conflicts), 'conflicts': conflicts,
+            'predicted_tree_sha': merged, 'worktrees': snapshots,
+            'warning': 'Only changed path overlap was checked.' if fallback else ''}
+
+
+def predict_conflicts(repo_root: Path, base_sha: str, worktrees: list[dict], *,
+                      force_fallback: bool = False) -> dict:
+    with tempfile.TemporaryDirectory() as directory:
+        return _predict(repo_root, base_sha, worktrees, Path(directory), force_fallback)
+
+
+def _selection(state, step_ids, *, merging=False):
+    prediction = state.get('prediction') or state
+    records = prediction.get('worktrees') or state.get('worktrees', {})
+    if isinstance(records, list):
+        records = {item['step_id']: item for item in records}
+    excluded = set(state.get('cleaned_steps', []))
+    if merging:
+        excluded.update(state.get('merged_steps', []))
+    ids = [sid for sid in records if sid not in excluded] if step_ids is None else step_ids
+    if excluded.intersection(ids):
+        raise WorktreeError('Worktree step already cleaned or merged')
+    if len(set(ids)) != len(ids) or any(step not in records for step in ids):
+        raise WorktreeError('Unknown or duplicate worktree step')
+    return prediction, [dict(records[step], step_id=step) for step in ids]
+
+
+def _check_target(root, item):
+    path = Path(item['path']).resolve()
+    branch = item['branch']
+    if (path == Path(root).resolve() or not (path / '.git').is_file()
+            or _common(path) != _common(root) or branch.startswith('-')
+            or _text(path, 'symbolic-ref', 'HEAD') != 'refs/heads/' + branch):
+        raise WorktreeError(f'Invalid worktree or changed branch: {path}')
+
+
+def _patch(root, base, tree, env):
+    return _git(root, 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
+                '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', base, tree, '--', env=env).stdout
+
+
+def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, commit: bool = False,
+                    step_ids: list[str] | None = None, save=None) -> dict:
+    prediction, plan = _selection(state, step_ids, merging=True)
+    for item in plan:
+        sid = item['step_id']
+        if state.get('steps', {}).get(sid, {}).get('status') != 'DONE':
+            raise WorktreeError(f'Only DONE steps can be merged: {sid}')
+    if not plan:
+        raise WorktreeError('No remaining steps to merge')
+    if not prediction.get('worktrees') or 'base_sha' not in prediction or not state.get('prediction'):
+        raise WorktreeError('A worktree prediction is required before merging')
+    base = prediction['base_sha']
+    with (repo_lock(repo_root) if approve else nullcontext()), tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        drift = []
+        head = _text(repo_root, 'rev-parse', 'HEAD')
+        expected = state.get('merge_head', _base(repo_root, base))
+        if head != expected:
+            # Accept only a direct commit of the exact previously staged tree.
+            if (not state.get('merged_steps') or
+                    _text(repo_root, 'show', '-s', '--format=%P %T', head).split()
+                    != [expected, state.get('merge_index')]):
+                drift.append('HEAD')
+        if state.get('merged_steps'):
+            prior = state.get('merge_index')
+            if not prior or _git(repo_root, 'diff', '--cached', '--quiet', prior, '--',
+                                 allowed=(0, 1)).returncode:
+                drift.append('index')
+            previous = {name for sid in state['merged_steps']
+                        for name in prediction['worktrees'][sid]['changed_files']}
+            if any(previous.intersection(item['changed_files']) for item in plan):
+                raise WorktreeError('Sequential merges require disjoint files; predict together on a new base')
+        for item in plan:
+            _check_target(repo_root, item)
+        current = _predict(repo_root, base, plan, directory, prediction.get('method') == 'fallback_overlap')
+        for item in plan:
+            step = item['step_id']
+            if current['worktrees'][step]['tree_sha'] != item.get('tree_sha'):
+                drift.append(step)
+        full_plan = len(plan) == len(prediction['worktrees'])
+        conflicts = current['has_conflicts'] or (full_plan and bool(prediction.get('has_conflicts')))
+        if (full_plan and prediction.get('predicted_tree_sha') and not conflicts
+                and current['predicted_tree_sha'] != prediction['predicted_tree_sha']):
+            drift.append('predicted_tree_sha')
+        result = {'approved': approve, 'applied': False, 'drift': drift,
+                  'plan': plan, 'has_conflicts': conflicts}
+        if not approve:
+            return result
+        dirty = (_git(repo_root, 'diff', '--quiet', '--', allowed=(0, 1)).returncode
+                 or _text(repo_root, 'ls-files', '--others', '--exclude-standard', '-z'))
+        if not state.get('merged_steps'):
+            dirty = dirty or _text(repo_root, 'status', '--porcelain', '-uall')
+        if drift or conflicts or dirty:
+            raise WorktreeError('Drift, conflicts or dirty main worktree; predict and approve again')
+        trees = ([current['predicted_tree_sha']] if current['predicted_tree_sha'] else
+                 [record['tree_sha'] for record in current['worktrees'].values()])
+        env = _objects(repo_root, directory)
+        patch = b''.join(_patch(repo_root, base, tree, env) for tree in trees)
+        if patch:
+            _git(repo_root, 'apply', '--index', '--whitespace=nowarn', '-', data=patch)
+            result['applied'] = True
+        result['merged_steps'] = list(current['worktrees'])
+        state['merge_index'] = _text(repo_root, 'write-tree')
+        state['merge_head'] = head
+        state.setdefault('merged_steps', []).extend(result['merged_steps'])
+        if commit and patch:
+            if save:
+                save()
+            _git(repo_root, 'commit', '-m', 'Merge worktree changes')
+            state['merge_head'] = result['commit_sha'] = _text(repo_root, 'rev-parse', 'HEAD')
+        return result
+
+
+def _merged_copy(root, item, base):
+    # A recorded approval alone cannot prove the main copy still exists.
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        tree = snapshot_worktree_tree(Path(item['path']), temp_dir=directory)
+        if tree != item.get('tree_sha'):
+            return False
+        env = _objects(root, directory)
+        options = ('--no-renames', '--name-only', '-z')
+        changed = _git(root, 'diff', *options, _base(root, base), tree, '--', env=env).stdout
+        different = _git(root, 'diff', '--cached', *options, tree, '--', env=env).stdout
+        return not set(changed.split(b'\0')[:-1]).intersection(different.split(b'\0'))
+
+
+def _process_alive(pid):
+    if pid is None:
+        return False
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+        return True
+    if os.name == 'nt':
+        # os.kill(pid, 0) can terminate a Windows process. Query a wait handle instead.
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID.
+        try:
+            return kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _guard_cleanup(state, step, locks):
+    row = state.get('steps', {}).get(step, {})
+    error = f'Worker stop not confirmed: {step}'
+    if row.get('status') not in ('DONE', 'FAILED'):
+        raise WorktreeError(error)
+    worker = row.get('worker_id') or row.get('agent_id')
+    if not worker:
+        if row.get('attempt_id'):
+            raise WorktreeError(error)
+        return
+    if not state.get('run_id'):
+        raise WorktreeError(error)
+    store = WorkerStore(None, state['run_id'], worker)
+    try:
+        # Exclude approval/send and supervisor startup through branch deletion.
+        locks.enter_context(acquire_lock(store.worker_dir / 'dispatch.lock'))
+        locks.enter_context(acquire_lock(store.lock_path))
+        latest = store.read_state()
+    except (OSError, ValueError) as exc:
+        raise WorktreeError(error) from exc
+    if (latest.get('status') not in TERMINAL_STATES or latest['status'] == RETRY_WITH_APPROVAL
+            or _process_alive(latest.get('pid'))):
+        raise WorktreeError(error)
+
+
+def _safe_to_remove(root, item, prediction, state):
+    step = item['step_id']
+    unmerged = _git(root, 'merge-base', '--is-ancestor', 'refs/heads/' + item['branch'],
+                    'HEAD', allowed=(0, 1)).returncode
+    dirty = _text(item['path'], 'status', '--porcelain', '-uall', '--ignored')
+    if unmerged or (dirty and not (
+            step in state.get('merged_steps', [])
+            and all(line.startswith((' M', ' D', '??')) for line in dirty.splitlines())
+            and _merged_copy(root, item, prediction['base_sha']))):
+        raise WorktreeError(f'Unmerged changes in worktree: {step}')
+    return bool(dirty)
+
+
+def clean_worktrees(repo_root: Path, state: dict, *, approve: bool = False, force: bool = False,
+                    step_ids: list[str] | None = None, save=None) -> dict:
+    prediction, targets = _selection(state, step_ids)
+    result = {'approved': approve, 'cleaned': False, 'targets': targets}
+    if not approve:
+        return result
+    with repo_lock(repo_root), ExitStack() as locks:
+        for item in targets:
+            _guard_cleanup(state, item['step_id'], locks)
+            _check_target(repo_root, item)
+            if not force:
+                _safe_to_remove(repo_root, item, prediction, state)
+        for item in targets:
+            # Earlier removals and checkpoints can take time. Revalidate before forcing.
+            _check_target(repo_root, item)
+            flags = ['--force'] if force or _safe_to_remove(repo_root, item, prediction, state) else []
+            _git(repo_root, 'worktree', 'remove', *flags, '--', item['path'])
+            state.setdefault('cleaned_steps', []).append(item['step_id'])
+            if save:
+                save()
+            _git(repo_root, 'branch', '-D' if force else '-d', '--', item['branch'])
+        result['cleaned'] = True
+        result['cleaned_steps'] = [item['step_id'] for item in targets]
+        return result

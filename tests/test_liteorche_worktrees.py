@@ -1,0 +1,1108 @@
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
+
+from liteorche import cli
+from liteorche import orchestration as orch
+from liteorche import runtime as rt
+from liteorche import worktrees as wt
+from liteorche.platform_compat import is_locked
+from liteorche.providers.base import Capabilities, Event, ProviderAdapter
+from liteorche.supervisor import run_supervisor
+
+
+
+class FakeAdapter(ProviderAdapter):
+    script = None
+    live = False
+    scope = 'command'
+
+    @property
+    def name(self):
+        return 'fake'
+
+    @property
+    def capabilities(self):
+        return Capabilities(
+            supports_resume=True,
+            supports_live_permission=type(self).live,
+            supports_retry_approval=True,
+            approval_scope=type(self).scope,
+        )
+
+    def build_launch_cmd(self, prompt, **options):
+        cmd = [sys.executable, type(self).script]
+        if options.get('live_permission'):
+            cmd.append('--live')
+        return cmd
+
+    def build_resume_cmd(self, session_id, prompt, **options):
+        return self.build_launch_cmd(prompt, **options) + ['--resume', session_id]
+
+    def parse_line(self, line):
+        payload = json.loads(line)
+        kind = payload.get('kind')
+        if kind == 'session':
+            return [Event('SESSION_STARTED', {'session_id': payload['session_id']})]
+        if kind == 'message':
+            return [Event('MESSAGE', {'text': payload['text']})]
+        if kind == 'completed':
+            data = {k: v for k, v in payload.items() if k != 'kind'}
+            return [Event('COMPLETED', data)]
+        return [Event('MESSAGE', {'text': line})]
+
+    def format_user_message(self, prompt):
+        return json.dumps({'text': prompt})
+
+    def format_permission_response(self, req_id, decision, updated_input=None):
+        return '%s %s' % (decision.upper(), req_id)
+
+
+class FakeLauncher:
+    def __init__(self):
+        self.threads = []
+        self.errors = []
+        self.permission_timeout = 300
+
+    def __call__(self, python_exe, supervisor_script_or_module, config_path, store,
+                 ready_timeout=10.0):
+        config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+        adapter = FakeAdapter()
+        attempt_id = config['attempt_id']
+
+        def target():
+            try:
+                run_supervisor(
+                    store, adapter, config['cmd'], config.get('prompt', ''),
+                    config.get('cwd'), attempt_id,
+                    usage_root=config.get('usage_root'),
+                    provider_name=config.get('provider_name', ''),
+                    model=config.get('model', ''),
+                    poll_interval=0.02,
+                    permission_timeout=self.permission_timeout,
+                    live_permission=config.get('live_permission', False),
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced by tests
+                self.errors.append(exc)
+
+        thread = threading.Thread(target=target, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            state = store.read_state()
+            if state.get('attempt_id') == attempt_id and state.get('status') in (
+                    rt.RUNNING, rt.WAITING_PERMISSION, rt.WAITING_INPUT, *rt.TERMINAL_STATES):
+                break
+            if not thread.is_alive():
+                break
+            time.sleep(0.01)
+        return thread
+
+    def wait_idle(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        for thread in self.threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        alive = [t for t in self.threads if t.is_alive()]
+        if alive:
+            raise AssertionError('fake supervisor threads still running: %d' % len(alive))
+        if self.errors:
+            raise AssertionError('fake supervisor errors: %r' % (self.errors,))
+
+
+class WorktreeTestBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        env = patch.dict(os.environ, {'LITEORCHE_HOME': str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        old_adapters = dict(orch.ADAPTERS)
+        orch.ADAPTERS['fake'] = FakeAdapter
+        self.addCleanup(lambda: (orch.ADAPTERS.clear(), orch.ADAPTERS.update(old_adapters)))
+        FakeAdapter.live = False
+        FakeAdapter.scope = 'command'
+        self.launcher = FakeLauncher()
+        launcher_patch = patch.object(orch, 'launch_detached_supervisor', self.launcher)
+        launcher_patch.start()
+        self.addCleanup(launcher_patch.stop)
+        self.addCleanup(self._cleanup_threads)
+        self._script_index = 0
+
+    def _cleanup_threads(self):
+        for thread in self.launcher.threads:
+            thread.join(timeout=3.0)
+
+    def _git(self, cwd, *args, check=True):
+        return subprocess.run(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+             '-c', 'commit.gpgsign=false', *args],
+            cwd=str(cwd), check=check, capture_output=True, text=True,
+        )
+
+    def _git_repo(self, name='repo'):
+        if not shutil.which('git'):
+            self.skipTest('git is required')
+        repo = self.root / name
+        repo.mkdir()
+        self._git(repo, 'init', '-q')
+        self._git(repo, 'config', 'user.name', 'Test')
+        self._git(repo, 'config', 'user.email', 'test@example.com')
+        self._git(repo, 'config', 'commit.gpgsign', 'false')
+        (repo / 'shared.txt').write_text('line1\nline2\nline3\n', encoding='utf-8')
+        (repo / 'a.txt').write_text('base\n', encoding='utf-8')
+        (repo / 'b.txt').write_text('base\n', encoding='utf-8')
+        (repo / 'other.txt').write_text('other\n', encoding='utf-8')
+        self._git(repo, 'add', '-A')
+        self._git(repo, 'commit', '-q', '-m', 'init')
+        return repo
+
+    def _head(self, repo):
+        return self._git(repo, 'rev-parse', 'HEAD').stdout.strip()
+
+    def _create(self, repo, run_id, step_id, base_sha=None, **kwargs):
+        base_sha = base_sha or self._head(repo)
+        wt_root = kwargs.pop('worktree_root', self.root / 'worktrees')
+        return wt.create_worktree(repo, run_id, step_id, base_sha,
+                                  worktree_root=wt_root, **kwargs)
+
+    def _predicted(self, repo, base, edits, run_id='run-1'):
+        infos = []
+        for sid, files in edits.items():
+            info = self._create(repo, run_id, sid, base)
+            for rel, content in files.items():
+                target = Path(info['path']) / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding='utf-8')
+            infos.append(info)
+        prediction = wt.predict_conflicts(repo, base, infos)
+        return {
+            'repo_root': str(repo),
+            'base_sha': base,
+            'worktrees': infos,
+            'steps': {sid: {'status': 'DONE'} for sid in edits},
+            'prediction': prediction,
+            'merged_steps': [],
+            'cleaned_steps': [],
+        }
+
+    def _object_snapshot(self, repo):
+        objects = repo / '.git' / 'objects'
+        snapshot = {}
+        for path in sorted(objects.rglob('*')):
+            if path.is_file():
+                snapshot[str(path.relative_to(objects))] = (
+                    path.stat().st_size,
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+        return snapshot
+
+    def _parallel_script(self, log, sleep=0.0):
+        self._script_index += 1
+        path = self.root / ('fake_parallel_%d.py' % self._script_index)
+        template = textwrap.dedent('''
+            import json, re, sys, time
+            from pathlib import Path
+            LOG = __LOG__
+            SLEEP = __SLEEP__
+            raw = sys.stdin.read()
+            try:
+                parsed = json.loads(raw)
+                prompt = parsed.get('text', raw) if isinstance(parsed, dict) else str(parsed)
+            except Exception:
+                prompt = raw
+            m = re.search(r'\\[STEP_ID:\\s*([^\\]]+)\\]', prompt)
+            tag = m.group(1).strip() if m else 'unknown'
+            def record(kind):
+                with open(LOG, 'a', encoding='utf-8') as f:
+                    f.write(kind + ' ' + tag + '\\n')
+            def emit(obj):
+                sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\\n')
+                sys.stdout.flush()
+            record('start')
+            Path('step-' + tag + '.txt').write_text(tag + '\\n', encoding='utf-8')
+            time.sleep(SLEEP)
+            record('end')
+            reply = ('ID: %s\\nStatus: done\\nVerification: pass\\nChanged: step-%s.txt\\n'
+                     'Checks: ok\\nNotes: none') % (tag, tag)
+            emit({'kind': 'session', 'session_id': 'sess-' + tag})
+            emit({'kind': 'message', 'text': reply})
+            emit({'kind': 'completed'})
+        ''')
+        source = template.replace('__LOG__', repr(str(log))).replace('__SLEEP__', repr(float(sleep)))
+        path.write_text(source, encoding='utf-8')
+        return path
+
+    def _plan(self, steps, cwd, name='plan.json', **extra):
+        doc = {'cwd': str(cwd), 'steps': steps}
+        doc.update(extra)
+        path = self.root / name
+        path.write_text(json.dumps(doc), encoding='utf-8')
+        return path
+
+    def _pstep(self, sid, **overrides):
+        step = {'step_id': sid, 'title': 'Task ' + sid, 'provider': 'fake',
+                'brief': 'Implement ' + sid, 'allow': ['step-' + sid + '.txt']}
+        step.update(overrides)
+        return step
+
+    def _capture(self, func, *args, **kwargs):
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                result = func(*args, **kwargs)
+            except SystemExit as exc:
+                code = exc.code
+            else:
+                if result is not None:
+                    code = result
+        return code, out.getvalue(), err.getvalue()
+
+
+class CreateAndLockTests(WorktreeTestBase):
+    def test_create_worktree_at_fixed_base_with_branch_and_paths(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        wt_root = self.root / 'wts'
+        w1 = self._create(repo, 'run-1', 's1', base, worktree_root=wt_root)
+        w2 = self._create(repo, 'run-1', 's2', base, worktree_root=wt_root)
+        for info, sid in ((w1, 's1'), (w2, 's2')):
+            self.assertEqual(info['step_id'], sid)
+            self.assertEqual(info['branch'], 'liteorche/run-1/' + sid)
+            self.assertEqual(info['base_sha'], base)
+            path = Path(info['path'])
+            self.assertTrue(path.is_dir())
+            self.assertTrue((path / '.git').is_file())
+            self.assertEqual(self._git(path, 'rev-parse', 'HEAD').stdout.strip(), base)
+            self.assertEqual(self._git(path, 'symbolic-ref', '--short', 'HEAD').stdout.strip(),
+                             info['branch'])
+        listed = [line for line in self._git(repo, 'worktree', 'list', '--porcelain').stdout.splitlines()
+                  if line.startswith('worktree ')]
+        self.assertEqual(len(listed), 3)
+        with self.assertRaises(wt.WorktreeError):
+            wt.create_worktree(repo, 'run-1', 's1', base, worktree_root=wt_root)
+        with self.assertRaises(wt.WorktreeError):
+            wt.create_worktree(repo, 'run-1', 's3', 'not-a-sha', worktree_root=wt_root)
+
+    def test_custom_root_isolates_runs(self):
+        repo = self._git_repo()
+        for run in ('first', 'second'):
+            info = self._create(repo, run, 'same')
+            self.assertEqual(Path(info['path']), self.root / 'worktrees' / run / 'same')
+
+    def test_repo_lock_locks_and_releases(self):
+        repo = self._git_repo()
+        common = (repo / self._git(repo, 'rev-parse', '--git-common-dir').stdout.strip()).resolve()
+        key = hashlib.sha256(os.fsencode(os.path.normcase(str(common)))).hexdigest()
+        lock_path = rt.runtime_root() / 'locks' / (key + '.lock')
+        self.assertFalse(lock_path.exists())
+        with wt.repo_lock(repo):
+            self.assertTrue(lock_path.exists())
+            self.assertTrue(is_locked(lock_path))
+        self.assertFalse(is_locked(lock_path))
+
+
+class EnvAndSetupTests(WorktreeTestBase):
+    def test_build_worktree_env_injects_and_blocks_sensitive_keys(self):
+        worktree = {
+            'step_id': 's1',
+            'branch': 'liteorche/run-1/s1',
+            'path': str(self.root / 'wt'),
+            'base_sha': 'a' * 40,
+        }
+        env = wt.build_worktree_env(worktree, {'CUSTOM_VAR': 'yes'})
+        self.assertEqual(env['LITEORCHE_WORKTREE_DIR'], worktree['path'])
+        self.assertEqual(env['LITEORCHE_WORKTREE_BRANCH'], worktree['branch'])
+        self.assertEqual(env['LITEORCHE_BASE_SHA'], worktree['base_sha'])
+        self.assertEqual(env['LITEORCHE_STEP_ID'], 's1')
+        self.assertEqual(env['CUSTOM_VAR'], 'yes')
+        blocked = [
+            'PATH', 'path', 'HOME', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'LITEORCHE_HOME',
+            'LITEORCHE_WORKTREE_DIR', 'LD_PRELOAD', 'DYLD_LIBRARY_PATH', 'PYTHONPATH',
+            'PYTHONHOME', 'SUDO_USER', 'NODE_OPTIONS', 'BASH_ENV', 'VIRTUAL_ENV',
+        ]
+        for key in blocked:
+            with self.subTest(key=key):
+                with self.assertRaises(wt.WorktreeError):
+                    wt.build_worktree_env(worktree, {key: 'x'})
+        invalid = [
+            {'1BAD': 'x'}, {'A-B': 'x'}, {'': 'x'}, {'OK': 123}, {'OK': 'a\0b'}, {'OK': None},
+        ]
+        for extra in invalid:
+            with self.subTest(extra=extra):
+                with self.assertRaises(wt.WorktreeError):
+                    wt.build_worktree_env(worktree, extra)
+
+    def test_approve_and_send_preserve_only_step_env(self):
+        repo = self._git_repo()
+        info = self._create(repo, 'run', 'one')
+        env = wt.build_worktree_env(info, {'CUSTOM_VAR': 'step'})
+        parent = {key: 'parent' for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+                  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR')}
+        launches = []
+
+        def launch(exe, script, path, store):
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            self.assertEqual(data['env'], env)
+            self.assertFalse(parent.keys() & os.environ.keys())
+            self.assertEqual({k: os.environ[k] for k in env}, env)
+            status = rt.COMPLETED if launches else rt.RETRY_WITH_APPROVAL
+            launches.append(data['attempt_id'])
+            store.write_state(dict(status=status, attempt_id=launches[-1], session_id='session'))
+
+        with patch.dict(os.environ, parent), patch.object(orch, 'launch_detached_supervisor', launch):
+            spec = dict(provider='fake', cwd=info['path'])
+            worker = orch.dispatch('run', spec, 'task', {}, lambda: None, env=env)
+            orch.approve(orch.lookup(worker), launches[0], launches[0], 'deny')
+            orch.send(worker, 'again')
+            self.assertEqual(len(launches), 3)
+            self.assertEqual({k: os.environ[k] for k in parent}, parent)
+
+    def test_run_setup_injects_isolated_env_and_runs_in_worktree(self):
+        repo = self._git_repo()
+        info = self._create(repo, 'run-1', 's1', self._head(repo))
+        code = (
+            'import json, os\n'
+            'from pathlib import Path\n'
+            'keys = ("LITEORCHE_WORKTREE_DIR", "LITEORCHE_WORKTREE_BRANCH", '
+            '"LITEORCHE_BASE_SHA", "LITEORCHE_STEP_ID", "CUSTOM_VAR", "GIT_INDEX_FILE")\n'
+            'Path("setup.out").write_text("ok\\n", encoding="utf-8")\n'
+            'print(json.dumps({k: os.environ.get(k) for k in keys}))\n'
+        )
+        with patch.dict(os.environ, {'GIT_INDEX_FILE': str(self.root / 'host-index')}):
+            result = wt.run_setup(info, [sys.executable, '-c', code],
+                                  env={'CUSTOM_VAR': 'hello'})
+        self.assertTrue(result['ran'])
+        self.assertEqual(result['returncode'], 0)
+        data = json.loads(result['output'].strip().splitlines()[-1])
+        self.assertEqual(data['LITEORCHE_WORKTREE_DIR'], info['path'])
+        self.assertEqual(data['LITEORCHE_WORKTREE_BRANCH'], info['branch'])
+        self.assertEqual(data['LITEORCHE_BASE_SHA'], info['base_sha'])
+        self.assertEqual(data['LITEORCHE_STEP_ID'], 's1')
+        self.assertEqual(data['CUSTOM_VAR'], 'hello')
+        self.assertIsNone(data['GIT_INDEX_FILE'])
+        self.assertTrue((Path(info['path']) / 'setup.out').is_file())
+
+        skipped = wt.run_setup({'path': str(self.root / 'missing')}, None)
+        self.assertEqual(skipped, {'ran': False, 'returncode': 0, 'output': ''})
+
+    def test_run_setup_failure_timeout_and_blocked_env(self):
+        repo = self._git_repo()
+        info = self._create(repo, 'run-1', 's1', self._head(repo))
+        with self.assertRaises(wt.WorktreeError) as ctx:
+            wt.run_setup(info, [sys.executable, '-c',
+                                'import sys; print("setup boom"); sys.exit(3)'])
+        self.assertIn('3', str(ctx.exception))
+        self.assertIn('setup boom', str(ctx.exception))
+
+        started = time.monotonic()
+        with self.assertRaises(wt.WorktreeError) as ctx:
+            wt.run_setup(info, [sys.executable, '-c', 'import time; time.sleep(10)'], timeout=1)
+        self.assertIn('timed out', str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 8)
+
+        with self.assertRaises(wt.WorktreeError):
+            wt.run_setup(info, [str(self.root / 'no-such-executable')])
+        with self.assertRaises(wt.WorktreeError):
+            wt.run_setup(info, [sys.executable, '-c', 'pass'], env={'GIT_DIR': 'x'})
+
+
+class SnapshotAndPredictionTests(WorktreeTestBase):
+    def test_snapshot_worktree_tree_includes_tracked_and_untracked_changes(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        info = self._create(repo, 'run-1', 's1', base)
+        path = Path(info['path'])
+        (path / 'a.txt').write_text('changed\n', encoding='utf-8')
+        (path / 'new.txt').write_text('new\n', encoding='utf-8')
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = wt.snapshot_worktree_tree(path, temp_dir=Path(tmp))
+            self.assertRegex(tree, r'^[0-9a-f]{40,64}$')
+            base_tree = self._git(repo, 'rev-parse', base + '^{tree}').stdout.strip()
+            self.assertNotEqual(tree, base_tree)
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+            env['GIT_OBJECT_DIRECTORY'] = str(Path(tmp) / 'objects')
+            diff = subprocess.run(
+                ['git', 'diff', '--name-only', base, tree, '--'],
+                cwd=str(path), env=env, capture_output=True, text=True, check=True,
+            ).stdout.split()
+            self.assertEqual(sorted(diff), ['a.txt', 'new.txt'])
+
+    def test_predict_no_conflict_and_objects_untouched(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        w1 = self._create(repo, 'run-1', 's1', base)
+        w2 = self._create(repo, 'run-1', 's2', base)
+        (Path(w1['path']) / 'a.txt').write_text('s1\n', encoding='utf-8')
+        (Path(w2['path']) / 'b.txt').write_text('s2\n', encoding='utf-8')
+        before = self._object_snapshot(repo)
+        prediction = wt.predict_conflicts(repo, base, [w1, w2])
+        after = self._object_snapshot(repo)
+        self.assertEqual(before, after)
+        self.assertFalse(prediction['has_conflicts'])
+        self.assertEqual(prediction['conflicts'], [])
+        if wt.supports_merge_tree_write_tree(repo):
+            self.assertRegex(prediction['predicted_tree_sha'], r'^[0-9a-f]{40,64}$')
+        else:
+            self.assertIsNone(prediction['predicted_tree_sha'])
+        self.assertEqual(prediction['base_sha'], base)
+        self.assertEqual(prediction['worktrees']['s1']['changed_files'], ['a.txt'])
+        self.assertEqual(prediction['worktrees']['s2']['changed_files'], ['b.txt'])
+        if wt.supports_merge_tree_write_tree(repo):
+            self.assertEqual(prediction['method'], 'merge-tree')
+        else:
+            self.assertEqual(prediction['method'], 'fallback_overlap')
+
+    def test_predict_detects_three_way_conflict_and_objects_untouched(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        w1 = self._create(repo, 'run-1', 's1', base)
+        w2 = self._create(repo, 'run-1', 's2', base)
+        (Path(w1['path']) / 'shared.txt').write_text('line1\nLEFT\nline3\n', encoding='utf-8')
+        (Path(w2['path']) / 'shared.txt').write_text('line1\nRIGHT\nline3\n', encoding='utf-8')
+        before = self._object_snapshot(repo)
+        prediction = wt.predict_conflicts(repo, base, [w1, w2])
+        after = self._object_snapshot(repo)
+        self.assertEqual(before, after)
+        self.assertTrue(prediction['has_conflicts'])
+        self.assertTrue(prediction['conflicts'])
+        files = [name for conflict in prediction['conflicts'] for name in conflict['files']]
+        self.assertIn('shared.txt', files)
+        if wt.supports_merge_tree_write_tree(repo):
+            self.assertEqual(prediction['method'], 'merge-tree')
+            self.assertIn('Three-way', prediction['conflicts'][0]['detail'])
+        else:
+            self.assertEqual(prediction['method'], 'fallback_overlap')
+
+    def test_force_fallback_detects_overlap_and_warns(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        w1 = self._create(repo, 'run-1', 's1', base)
+        w2 = self._create(repo, 'run-1', 's2', base)
+        (Path(w1['path']) / 'shared.txt').write_text('LEFT\nline2\nline3\n', encoding='utf-8')
+        (Path(w2['path']) / 'shared.txt').write_text('line1\nline2\nRIGHT\n', encoding='utf-8')
+        prediction = wt.predict_conflicts(repo, base, [w1, w2], force_fallback=True)
+        self.assertEqual(prediction['method'], 'fallback_overlap')
+        self.assertTrue(prediction['warning'])
+        self.assertTrue(prediction['has_conflicts'])
+        files = [name for conflict in prediction['conflicts'] for name in conflict['files']]
+        self.assertIn('shared.txt', files)
+        self.assertIsNone(prediction['predicted_tree_sha'])
+
+
+class ApprovalMergeCleanTests(WorktreeTestBase):
+    def test_merge_requires_every_selected_step_done(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {}, 's2': {'b.txt': 'new'}})
+        for status in ('FAILED', 'RUNNING', 'NEEDS_INPUT', 'CANCELLED', 'pending'):
+            state['steps']['s2']['status'] = status
+            for approve in (False, True):
+                with self.assertRaisesRegex(wt.WorktreeError, 'DONE'):
+                    wt.merge_worktrees(repo, state, approve=approve)
+        self.assertEqual((repo / 'b.txt').read_text(), 'base\n')
+
+    def test_sequential_merge_refuses_extra_index_changes(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo),
+                                {'s1': {'a.txt': 'first'}, 's2': {'b.txt': 'second'}})
+        wt.merge_worktrees(repo, state, approve=True, step_ids=['s1'])
+        (repo / 'other.txt').write_text('unrelated')
+        self._git(repo, 'add', 'other.txt')
+        with self.assertRaisesRegex(wt.WorktreeError, 'Drift'):
+            wt.merge_worktrees(repo, state, approve=True, commit=True)
+
+    def test_merge_dry_run_makes_no_changes(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'merged\n'}})
+        head_before = self._head(repo)
+        status_before = self._git(repo, 'status', '--porcelain').stdout
+        index_before = (repo / '.git' / 'index').read_bytes()
+        result = wt.merge_worktrees(repo, state, approve=False)
+        self.assertFalse(result['approved'])
+        self.assertFalse(result['applied'])
+        self.assertEqual(result['drift'], [])
+        self.assertEqual(self._head(repo), head_before)
+        self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, status_before)
+        self.assertEqual((repo / '.git' / 'index').read_bytes(), index_before)
+        self.assertEqual((repo / 'a.txt').read_text(encoding='utf-8'), 'base\n')
+        worktree_path = Path(state['worktrees'][0]['path'])
+        self.assertEqual((worktree_path / 'a.txt').read_text(encoding='utf-8'), 'merged\n')
+
+    def test_merge_approve_applies_without_commit(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'merged\n'}})
+        result = wt.merge_worktrees(repo, state, approve=True)
+        self.assertTrue(result['approved'])
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['merged_steps'], ['s1'])
+        self.assertEqual((repo / 'a.txt').read_text(encoding='utf-8'), 'merged\n')
+        self.assertEqual(self._head(repo), base)
+        self.assertIn('a.txt', self._git(repo, 'diff', '--cached', '--name-only').stdout)
+
+    def test_merge_rejects_main_head_drift(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'merged\n'}})
+        (repo / 'drift.txt').write_text('drift\n', encoding='utf-8')
+        self._git(repo, 'add', 'drift.txt')
+        self._git(repo, 'commit', '-q', '-m', 'drift')
+        with self.assertRaises(wt.WorktreeError) as ctx:
+            wt.merge_worktrees(repo, state, approve=True)
+        self.assertIn('Drift', str(ctx.exception))
+        self.assertEqual((repo / 'a.txt').read_text(encoding='utf-8'), 'base\n')
+
+    def test_merge_rejects_worktree_drift(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'merged\n'}})
+        worktree_path = Path(state['worktrees'][0]['path'])
+        (worktree_path / 'a.txt').write_text('changed again\n', encoding='utf-8')
+        with self.assertRaises(wt.WorktreeError) as ctx:
+            wt.merge_worktrees(repo, state, approve=True)
+        self.assertIn('Drift', str(ctx.exception))
+        self.assertEqual((repo / 'a.txt').read_text(encoding='utf-8'), 'base\n')
+
+    def test_merge_rejects_conflicting_prediction(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {
+            's1': {'shared.txt': 'line1\nLEFT\nline3\n'},
+            's2': {'shared.txt': 'line1\nRIGHT\nline3\n'},
+        })
+        self.assertTrue(state['prediction']['has_conflicts'])
+        with self.assertRaises(wt.WorktreeError):
+            wt.merge_worktrees(repo, state, approve=True)
+        self.assertEqual((repo / 'shared.txt').read_text(encoding='utf-8'),
+                         'line1\nline2\nline3\n')
+
+    def test_clean_refuses_unstopped_step_lock_and_live_pid_even_with_force(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {}})
+        state['run_id'] = 'run-1'
+        row = state['steps']['s1']
+        store = rt.WorkerStore(None, 'run-1', 'worker')
+        row['worker_id'] = 'worker'
+
+        def refuse():
+            for force in (False, True):
+                with self.assertRaisesRegex(wt.WorktreeError, 'stop not confirmed'):
+                    wt.clean_worktrees(repo, state, approve=True, force=force)
+                self.assertTrue(Path(state['worktrees'][0]['path']).exists())
+                self.assertFalse(state['cleaned_steps'])
+
+        store.write_state(dict(status=rt.COMPLETED))
+        for row['status'] in ('pending', 'launching', 'RUNNING', 'NEEDS_INPUT'):
+            refuse()
+        row['status'] = 'DONE'
+        for lock in (store.lock_path, store.worker_dir / 'dispatch.lock'):
+            with orch.acquire_lock(lock):
+                refuse()
+        store.write_state(dict(status=rt.RUNNING))
+        refuse()
+        store.write_state(dict(status=rt.COMPLETED, pid=os.getpid()))
+        refuse()
+
+    def test_clean_rechecks_later_target_after_checkpoint(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'a': {}, 'b': {'a.txt': 'merged'}})
+        wt.merge_worktrees(repo, state, approve=True)
+        later = Path(state['worktrees'][1]['path']) / 'a.txt'
+        with self.assertRaisesRegex(wt.WorktreeError, 'Unmerged'):
+            wt.clean_worktrees(repo, state, approve=True, save=lambda: later.write_text('new'))
+        self.assertEqual(state['cleaned_steps'], ['a'])
+        self.assertEqual(later.read_text(), 'new')
+
+    def test_clean_dry_run_unmerged_protection_and_force(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'changed\n'}})
+        worktree_path = Path(state['worktrees'][0]['path'])
+        dry = wt.clean_worktrees(repo, state, approve=False)
+        self.assertFalse(dry['approved'])
+        self.assertFalse(dry['cleaned'])
+        self.assertTrue(worktree_path.exists())
+        self.assertIn('liteorche/run-1/s1',
+                      self._git(repo, 'branch', '--list').stdout)
+        with self.assertRaises(wt.WorktreeError) as ctx:
+            wt.clean_worktrees(repo, state, approve=True)
+        self.assertIn('Unmerged', str(ctx.exception))
+        self.assertTrue(worktree_path.exists())
+        forced = wt.clean_worktrees(repo, state, approve=True, force=True)
+        self.assertTrue(forced['cleaned'])
+        self.assertEqual(forced['cleaned_steps'], ['s1'])
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn('liteorche/run-1/s1',
+                         self._git(repo, 'branch', '--list').stdout)
+
+    def test_clean_after_approved_merge_succeeds_without_force(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'merged\n'}})
+        worktree_path = Path(state['worktrees'][0]['path'])
+        merged = wt.merge_worktrees(repo, state, approve=True)
+        self.assertTrue(merged['applied'])
+        state['merged_steps'] = merged['merged_steps']
+        cleaned = wt.clean_worktrees(repo, state, approve=True)
+        self.assertTrue(cleaned['cleaned'])
+        self.assertEqual(cleaned['cleaned_steps'], ['s1'])
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn('liteorche/run-1/s1',
+                         self._git(repo, 'branch', '--list').stdout)
+
+
+class ParallelRunTests(WorktreeTestBase):
+    def test_done_requires_confirmed_stop_and_successful_prediction(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('a')], repo)
+        run = orch.ParallelRun(plan, self.root / 'state', 'stop')
+        run.state['steps']['a']['status'] = 'DONE'
+        with patch.object(run, '_stopped', return_value=False), patch.object(wt, 'predict_conflicts') as predict:
+            self.assertEqual(self._capture(run.execute)[0], 1)
+            predict.assert_not_called()
+        with patch.object(wt, 'predict_conflicts', side_effect=wt.WorktreeError('preview failed')):
+            self.assertEqual(self._capture(run.execute)[0], 1)
+            self.assertEqual(run.state['prediction']['error'], 'preview failed')
+
+    def test_step_timeouts_cancel_before_prediction_and_keep_queue_running(self):
+        repo = self._git_repo()
+        script = self._parallel_script(self.root / 'events')
+        script.write_text(script.read_text().replace('time.sleep(SLEEP)',
+                                                    "time.sleep(15 if tag == 'slow' else .2)"))
+        FakeAdapter.script = str(script)
+        plan = self._plan([self._pstep('slow', timeout=1), self._pstep('next', timeout=5)],
+                          repo, max_parallel=1)
+        run = orch.ParallelRun(plan, self.root / 'state', 'timeouts', timeout=1)
+        predict = wt.predict_conflicts
+
+        def stopped_prediction(*args):
+            self.launcher.wait_idle(timeout=.1)
+            row = run.state['steps']['slow']
+            self.assertEqual(orch.recover(run.run_id, row).read_state()['status'], rt.CANCELLED)
+            return predict(*args)
+
+        with patch.object(wt, 'predict_conflicts', side_effect=stopped_prediction):
+            self.assertEqual(self._capture(run.execute, 1)[0], 124)
+        self.assertIn('worktrees', run.state['prediction'])
+        self.assertEqual(run.state['steps']['slow']['status'], 'FAILED')
+        self.assertEqual(run.state['steps']['next']['status'], 'DONE')
+
+    def test_repredict_after_clean_preserves_merged_snapshot(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo)
+        path = self.root / 'state'
+        run = orch.ParallelRun(plan, path, 'partial')
+        run.state.update(self._predicted(repo, run.base_sha, {
+            's1': {'step-s1.txt': 'one'}, 's2': {'step-s2.txt': 'two'}}))
+        snapshot = run.state['prediction']['worktrees']['s1']
+        wt.merge_worktrees(repo, run.state, approve=True, step_ids=['s1'])
+        wt.clean_worktrees(repo, run.state, approve=True, step_ids=['s1'])
+        run.save()
+        resumed = orch.ParallelRun(plan, path)
+        self.assertEqual(self._capture(resumed.execute)[0], 0)
+        self.assertEqual(resumed.state['prediction']['worktrees']['s1'], snapshot)
+        result = wt.merge_worktrees(repo, resumed.state, approve=True)
+        self.assertEqual(result['merged_steps'], ['s2'])
+
+    def test_expired_retry_waits_and_resumes_after_approval(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('a', timeout=1)], repo)
+        path = self.root / 'state'
+        run = orch.ParallelRun(plan, path, 'expired')
+        info = wt.create_worktree(repo, run.run_id, 'a', run.base_sha,
+                                  worktree_root=run.worktree_root, branch_prefix=run.branch_prefix)
+        run.state['worktrees'].append(info)
+        run.state['steps']['a']['worktree_path'] = str(info['path'])
+        store = rt.WorkerStore(None, run.run_id, 'worker')
+        store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='first', returncode=1))
+        run.state['steps']['a'].update(status='NEEDS_INPUT', worker_id='worker', started_at_epoch=0)
+        with patch.object(orch, 'cancel_worker') as cancel:
+            self.assertEqual(self._capture(run.execute)[0], 1)
+            cancel.assert_not_called()
+        self.assertEqual(run.state['steps']['a']['status'], 'NEEDS_INPUT')
+        self.assertIsNone(run.state['prediction'])
+        (Path(info['path']) / 'step-a.txt').write_text('approved')
+        store.write_state(dict(status=rt.COMPLETED, attempt_id='approved', returncode=0))
+        resumed = orch.ParallelRun(plan, path)
+        reply = 'ID: a\nStatus: done\nVerification: pass\nChanged: step-a.txt\nChecks: ok\nNotes: none'
+        with patch.object(orch, 'extract_reply', return_value=reply):
+            self.assertEqual(self._capture(resumed.execute)[0], 0)
+        self.assertEqual(resumed.state['steps']['a']['status'], 'DONE')
+        self.assertIn('worktrees', resumed.state['prediction'])
+
+    def test_user_cancel_while_waiting_allows_prediction(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('a', timeout=1)], repo)
+        path = self.root / 'state'
+        run = orch.ParallelRun(plan, path, 'cancelled')
+        store = rt.WorkerStore(None, run.run_id, 'worker')
+        store.write_state(dict(status=rt.WAITING_INPUT, attempt_id='first'))
+        run.state['steps']['a'].update(status='NEEDS_INPUT', worker_id='worker', started_at_epoch=0)
+        self.assertEqual(self._capture(run.execute)[0], 1)
+        self.assertEqual(run.state['steps']['a']['status'], 'NEEDS_INPUT')
+        orch.cancel_worker(store)
+        resumed = orch.ParallelRun(plan, path)
+        self.assertEqual(self._capture(resumed.execute)[0], 1)
+        self.assertEqual(resumed.state['steps']['a']['status'], 'FAILED')
+        self.assertEqual(resumed.state['steps']['a']['error'], rt.CANCELLED)
+        self.assertIn('worktrees', resumed.state['prediction'])
+
+    def test_approved_worker_gets_fresh_timeout(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('a', timeout=30)], repo)
+        run = orch.ParallelRun(plan, self.root / 'state', 'approved')
+        row = run.state['steps']['a']
+        row.update(status='NEEDS_INPUT', worker_id='worker', started_at_epoch=0)
+        store = rt.WorkerStore(None, run.run_id, 'worker')
+        store.write_state(dict(status=rt.RUNNING, attempt_id='first'))
+        states = [store.read_state(), dict(status=rt.WAITING_INPUT, attempt_id='first')]
+        with patch.object(orch, 'current', side_effect=states), patch.object(orch, 'cancel_worker') as cancel:
+            self.assertEqual(self._capture(run.execute)[0], 1)
+            cancel.assert_not_called()
+        self.assertGreater(row['started_at_epoch'], 0)
+        self.assertEqual(row['status'], 'NEEDS_INPUT')
+
+    def test_input_holds_slot_and_is_observed_on_resume(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('a'), self._pstep('b')], repo, max_parallel=1)
+        state = self.root / 'state'
+        run = orch.ParallelRun(plan, state, 'resume')
+        run.state['steps']['a']['status'] = 'NEEDS_INPUT'
+        run.save()
+        with patch.object(run, '_observe_step') as observe, patch.object(run, '_start_step') as start:
+            self.assertEqual(self._capture(run.execute)[0], 1)
+            observe.assert_called_once()
+            start.assert_not_called()
+            self.assertIsNone(run.state['prediction'])
+        run = orch.ParallelRun(plan, state)
+        events = []
+
+        def finish(step, row):
+            events.append(step['step_id'])
+            row['status'] = 'DONE'
+
+        with patch.object(run, '_observe_step', finish), patch.object(
+                run, '_start_step', lambda wt, step, row: finish(step, row)):
+            self.assertEqual(self._capture(run.execute)[0], 0)
+        self.assertEqual(events, ['a', 'b'])
+
+    def test_outside_allow_fails_and_blocks_merge(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events'))
+        setup = [sys.executable, '-c', "from pathlib import Path; Path('a.txt').write_text('bad')"]
+        plan = self._plan([self._pstep('s1', allow=[], setup_cmd=setup)], repo)
+        run = orch.ParallelRun(plan, self.root / 'state', 'scope')
+        self.assertEqual(self._capture(run.execute)[0], 1)
+        row = run.state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertIn('a.txt', row['error'])
+        self.assertIn('step-s1.txt', row['error'])
+        with self.assertRaisesRegex(wt.WorktreeError, 'DONE'):
+            wt.merge_worktrees(repo, run.state, approve=True)
+
+    def test_parallel_run_rejects_depends_on(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('s1', depends_on=['s0'])], repo)
+        state = self.root / 'state.json'
+        with self.assertRaises(orch.RunError) as ctx:
+            orch.ParallelRun(plan, state, 'r1')
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('depends_on', str(ctx.exception))
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state)])
+        self.assertEqual(code, 2)
+        self.assertIn('depends_on', err)
+        self.assertFalse(state.exists())
+
+    def test_parallel_run_dry_run_makes_no_changes(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo)
+        state = self.root / 'dry_state.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rdry', '--dry-run'])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('STEP | PROFILE | BRANCH | SETUP', out)
+        self.assertIn('liteorche/rdry/s1', out)
+        self.assertFalse(state.exists())
+        self.assertEqual(self._head(repo), base)
+        self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
+        listed = [line for line in self._git(repo, 'worktree', 'list', '--porcelain').stdout.splitlines()
+                  if line.startswith('worktree ')]
+        self.assertEqual(len(listed), 1)
+        wt_dir = rt.runtime_root() / 'worktrees'
+        if wt_dir.exists():
+            self.assertEqual([p for p in wt_dir.rglob('*') if p.is_file()], [])
+
+    def test_parallel_run_executes_and_saves_state(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        log = self.root / 'events.log'
+        FakeAdapter.script = str(self._parallel_script(log, sleep=0.3))
+        plan = self._plan(
+            [self._pstep('s1'), self._pstep('s2'), self._pstep('s3')], repo,
+            worktree_root=str(self.root / 'wts'))
+        state = self.root / 'state.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rpar', '--max-parallel', '2', '--timeout', '60'])
+        self.assertEqual(code, 0, out + err)
+        self.launcher.wait_idle()
+        self.assertIn('PARALLEL RUN: rpar', out)
+        self.assertIn('PREDICTION: clean', out)
+
+        data = json.loads(state.read_text(encoding='utf-8'))
+        self.assertEqual(data['run_id'], 'rpar')
+        self.assertEqual(data['base_sha'], base)
+        self.assertEqual(data['max_parallel'], 2)
+        self.assertEqual(sorted(w['step_id'] for w in data['worktrees']),
+                         ['s1', 's2', 's3'])
+        for info in data['worktrees']:
+            sid = info['step_id']
+            self.assertEqual(info['base_sha'], base)
+            self.assertEqual(info['branch'], 'liteorche/rpar/' + sid)
+            self.assertTrue(Path(info['path']).is_dir())
+            self.assertTrue((Path(info['path']) / ('step-%s.txt' % sid)).is_file())
+        for sid in ('s1', 's2', 's3'):
+            self.assertEqual(data['steps'][sid]['status'], 'DONE', data['steps'][sid])
+        prediction = data['prediction']
+        self.assertIsInstance(prediction, dict)
+        self.assertFalse(prediction.get('has_conflicts'))
+        self.assertEqual(prediction.get('base_sha'), base)
+        if wt.supports_merge_tree_write_tree(repo):
+            self.assertEqual(prediction.get('method'), 'merge-tree')
+            self.assertRegex(prediction.get('predicted_tree_sha') or '',
+                             r'^[0-9a-f]{40,64}$')
+        else:
+            self.assertEqual(prediction.get('method'), 'fallback_overlap')
+
+        self.assertEqual(self._head(repo), base)
+        self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
+
+        events = [tuple(line.split()) for line in log.read_text(encoding='utf-8').splitlines()
+                  if line.strip()]
+        active = set()
+        peak = 0
+        started = set()
+        ended = set()
+        for kind, tag in events:
+            if kind == 'start':
+                active.add(tag)
+                started.add(tag)
+            elif kind == 'end':
+                active.discard(tag)
+                ended.add(tag)
+            peak = max(peak, len(active))
+        self.assertEqual(started, {'s1', 's2', 's3'})
+        self.assertEqual(ended, {'s1', 's2', 's3'})
+        self.assertGreaterEqual(peak, 1)
+        self.assertLessEqual(peak, 2)
+
+    def test_parallel_run_enforces_max_parallel_one(self):
+        repo = self._git_repo()
+        log = self.root / 'events_one.log'
+        FakeAdapter.script = str(self._parallel_script(log, sleep=0.15))
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo,
+                          worktree_root=str(self.root / 'wts1'))
+        state = self.root / 'state_one.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rone', '--max-parallel', '1', '--timeout', '60'])
+        self.assertEqual(code, 0, out + err)
+        self.launcher.wait_idle()
+        events = [tuple(line.split()) for line in log.read_text(encoding='utf-8').splitlines()
+                  if line.strip()]
+        self.assertEqual(events, [('start', 's1'), ('end', 's1'),
+                                  ('start', 's2'), ('end', 's2')])
+
+
+class CliMergeCleanTests(WorktreeTestBase):
+    def test_sequential_steps_and_explicit_commit(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'one'}, 's2': {'b.txt': 'two'}})
+        path = self.root / 'state'
+        path.write_text(json.dumps(state))
+        args = ['merge', '--state', str(path)]
+        code, out, err = self._capture(cli.main, args + ['--approve', '--step', 's1'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._head(repo), base)
+        self.assertEqual([i['step_id'] for i in json.loads(self._capture(cli.main, args)[1])['plan']], ['s2'])
+        code, out, err = self._capture(cli.main, args + ['--approve', '--step', 's2', '--commit'])
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(self._head(repo), base)
+        self.assertEqual(self._head(repo), json.loads(out)['commit_sha'])
+        self.assertEqual(json.loads(path.read_text())['merged_steps'], ['s1', 's2'])
+        self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
+        self.assertEqual((repo / 'a.txt').read_text(), 'one')
+        self.assertEqual((repo / 'b.txt').read_text(), 'two')
+
+    def test_sequential_merge_after_manual_commit(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}, 's2': {'b.txt': 'two'}})
+        wt.merge_worktrees(repo, state, approve=True, step_ids=['s1'])
+        self._git(repo, 'commit', '-q', '-m', 'First step')
+        result = wt.merge_worktrees(repo, state, approve=True, step_ids=['s2'])
+        self.assertEqual(result['merged_steps'], ['s2'])
+        self.assertEqual(state['merge_head'], self._head(repo))
+        self.assertEqual((repo / 'b.txt').read_text(), 'two')
+
+    def test_commit_failure_keeps_applied_step_cleanable(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}})
+        path = self.root / 'state'
+        path.write_text(json.dumps(state))
+        args = ['--state', str(path), '--approve']
+        git = wt._git
+
+        def fail_commit(root, *cmd, **kwargs):
+            if cmd[0] == 'commit':
+                self.assertEqual(json.loads(path.read_text())['merged_steps'], ['s1'])
+                raise wt.WorktreeError('commit rejected')
+            return git(root, *cmd, **kwargs)
+
+        with patch.object(wt, '_git', side_effect=fail_commit):
+            code, _, err = self._capture(cli.main, ['merge', *args, '--commit'])
+        self.assertEqual(code, 2)
+        self.assertIn('commit rejected', err)
+        self.assertEqual((repo / 'a.txt').read_text(), 'one')
+        code, _, err = self._capture(cli.main, ['clean', *args])
+        self.assertEqual(code, 0, err)
+
+    def test_partial_clean_and_failure_checkpoint(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo),
+                                {'s1': {}, 's2': {'a.txt': 'one'}, 's3': {'b.txt': 'two'}})
+        path = self.root / 'state'
+        path.write_text(json.dumps(state))
+        args = ['--state', str(path), '--approve']
+        code, out, err = self._capture(cli.main, ['clean', *args, '--step', 's1'])
+        self.assertEqual(code, 0, err)
+        code, out, err = self._capture(cli.main, ['merge', *args])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['merged_steps'], ['s2', 's3'])
+        git = wt._git
+
+        def fail_last(root, *cmd, **kwargs):
+            if cmd[:2] == ('worktree', 'remove') and cmd[-1] == state['worktrees'][2]['path']:
+                raise wt.WorktreeError('interrupted')
+            return git(root, *cmd, **kwargs)
+
+        with patch.object(wt, '_git', side_effect=fail_last):
+            code, out, err = self._capture(cli.main, ['clean', *args])
+        self.assertIn('interrupted', err)
+        self.assertEqual(json.loads(path.read_text())['cleaned_steps'], ['s1', 's2'])
+        code, out, err = self._capture(cli.main, ['clean', *args])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['cleaned_steps'], ['s3'])
+
+    def test_merge_and_clean_lock_parallel_state_from_load_through_save(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'a': {'a.txt': 'edited'}})
+        path = self.root / 'state'
+        path.write_text(json.dumps(state), encoding='utf-8')
+        key = 'run-parallel-' + hashlib.sha256(str(path.resolve()).encode()).hexdigest()
+        lock = Path(tempfile.gettempdir()) / ('orche-lock-' + orch.safe_key(key) + '.lock')
+        load, save = orch._load_parallel_state, orch.atomic_write
+
+        def checked(fn):
+            def call(*args):
+                self.assertTrue(is_locked(lock))
+                return fn(*args)
+            return call
+
+        for command in ('merge', 'clean'):
+            with patch.object(orch, '_load_parallel_state', side_effect=checked(load)) as read, \
+                    patch.object(orch, 'atomic_write', side_effect=checked(save)) as write:
+                code, out, err = self._capture(cli.main, [command, '--state', str(path), '--approve'])
+                self.assertEqual(code, 0, out + err)
+                read.assert_called_once()
+                write.assert_called_once()
+            self.assertFalse(is_locked(lock))
+
+    def test_cli_merge_and_clean_flow(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        log = self.root / 'cli_events.log'
+        FakeAdapter.script = str(self._parallel_script(log, sleep=0.0))
+        plan = self._plan([self._pstep('s1')], repo,
+                          worktree_root=str(self.root / 'wts'))
+        state = self.root / 'state.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rcli', '--max-parallel', '1', '--timeout', '60'])
+        self.assertEqual(code, 0, out + err)
+        self.launcher.wait_idle()
+        worktree_path = Path(json.loads(state.read_text(encoding='utf-8'))['worktrees'][0]['path'])
+
+        code, out, err = self._capture(cli.main, ['merge', '--state', str(state)])
+        self.assertEqual(code, 0, out + err)
+        dry = json.loads(out)
+        self.assertFalse(dry['approved'])
+        self.assertFalse(dry['applied'])
+        self.assertFalse((repo / 'step-s1.txt').exists())
+        self.assertEqual(self._head(repo), base)
+        self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
+
+        code, out, err = self._capture(cli.main, ['merge', '--state', str(state), '--approve'])
+        self.assertEqual(code, 0, out + err)
+        applied = json.loads(out)
+        self.assertTrue(applied['approved'])
+        self.assertTrue(applied['applied'])
+        self.assertEqual((repo / 'step-s1.txt').read_text(encoding='utf-8'), 's1\n')
+        self.assertEqual(self._head(repo), base)
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        self.assertEqual(saved['merged_steps'], ['s1'])
+
+        code, out, err = self._capture(cli.main, ['clean', '--state', str(state)])
+        self.assertEqual(code, 0, out + err)
+        cdry = json.loads(out)
+        self.assertFalse(cdry['approved'])
+        self.assertFalse(cdry['cleaned'])
+        self.assertTrue(worktree_path.exists())
+
+        code, out, err = self._capture(cli.main, ['clean', '--state', str(state), '--approve'])
+        self.assertEqual(code, 0, out + err)
+        cleaned = json.loads(out)
+        self.assertTrue(cleaned['cleaned'])
+        self.assertEqual(cleaned['cleaned_steps'], ['s1'])
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn('liteorche/rcli/s1', self._git(repo, 'branch', '--list').stdout)
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        self.assertEqual(saved['cleaned_steps'], ['s1'])
+
+    def test_cli_clean_rejects_unmerged_worktree(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'changed\n'}})
+        state_path = self.root / 'manual_state.json'
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        code, out, err = self._capture(cli.main, ['clean', '--state', str(state_path), '--approve'])
+        self.assertEqual(code, 2)
+        self.assertIn('Unmerged', err)
+        self.assertTrue(Path(state['worktrees'][0]['path']).exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
