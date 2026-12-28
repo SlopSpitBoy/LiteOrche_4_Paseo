@@ -171,7 +171,7 @@ class AgyRuntimeTests(unittest.TestCase):
             self.assertEqual(data['adapter'], 'liteorche.providers.agy:AgyAdapter')
             self.assertFalse(data['live_permission'])
             self.assertEqual(data['spec']['read_only'], False)
-            self.assertEqual(data['cmd'][data['cmd'].index('--mode') + 1], 'accept-edits')
+            self.assertEqual(data['cmd'][data['cmd'].index('--mode') + 1], 'auto')
             self.assertEqual(data['cmd'][data['cmd'].index('--model') + 1],
                              'gemini-4-neon-medium')
             self.assertNotIn('--dangerously-skip-permissions', data['cmd'])
@@ -205,9 +205,9 @@ class AgyRuntimeTests(unittest.TestCase):
         with patch('liteorche.runtime.resolve_safe_executable', return_value=sys.executable):
             spec = dict(provider='agy', cwd=str(self.root))
             cases = ((dict(spec, read_only=True), None, {}, True),
-                     (spec, None, {}, True),
-                     (spec, 'previous', {}, True),
-                     (spec, None, dict(mode='auto', allow_dangerous=True), False))
+                     (spec, None, dict(mode='accept-edits'), True),
+                     (spec, 'previous', dict(mode='accept-edits'), True),
+                     (spec, None, {}, False))
             for case, session, extra, expected in cases:
                 with self.subTest(session=session, extra=extra, spec=case):
                     cmd = prepare_launch(self.store, 'a', 'task', case, session,
@@ -222,8 +222,7 @@ class AgyRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ProfileError, 'Conflicting agy model/thinking'):
                 prepare_launch(self.store, 'a', 'task', spec,
                                profile=self.profile(model='gemini-4-neon-medium'))
-            for args in (['--mode', 'auto'], ['--mode=auto'], ['-mode=auto'],
-                         ['-mode', 'auto'], ['--dangerously-skip-permissions'],
+            for args in (['--dangerously-skip-permissions'],
                          ['-dangerously-skip-permissions'],
                          ['--dangerously-skip-permissions=true'],
                          ['-dangerously-skip-permissions=true']):
@@ -240,11 +239,7 @@ class AgyRuntimeTests(unittest.TestCase):
                         ProfileError, 'Unsafe profile argument'):
                     prepare_launch(self.store, 'a', 'task', spec,
                                    profile=self.profile(args=args))
-            with self.assertRaisesRegex(ProfileError, 'Dangerous permission mode'):
-                prepare_launch(self.store, 'a', 'task', spec,
-                               profile=self.profile(mode='auto'))
-            data = prepare_launch(self.store, 'a', 'task', spec,
-                                  profile=self.profile(mode='auto', allow_dangerous=True))
+            data = prepare_launch(self.store, 'a', 'task', spec, profile=self.profile())
             self.assertEqual(data['cmd'][data['cmd'].index('--mode') + 1], 'auto')
             for args in (['--dangerously-skip-permissions'], ['-dangerously-skip-permissions'],
                          ['--mode=auto'], ['-mode', 'auto']):

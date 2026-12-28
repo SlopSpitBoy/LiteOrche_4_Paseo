@@ -128,8 +128,6 @@ def _agy_validate_args(args, allow_dangerous):
                 i += 1
             if value not in _AGY_MODES:
                 raise ProfileError('Unsupported agy mode: ' + str(value))
-            if value == 'auto' and not allow_dangerous:
-                raise ProfileError('Dangerous permission mode requires global opt-in')
             continue
         if name in _AGY_SAFE_BOOL_OPTIONS:
             if sep and value.lower() not in ('true', 'false', '1', '0'):
@@ -246,9 +244,9 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         options['approval_mode'] = mode or profile.get('approval_mode')
         options['sandbox'] = profile.get('sandbox')
     elif provider == 'agy':
-        requested = mode or profile.get('mode') or 'accept-edits'
+        requested = mode or profile.get('mode') or 'auto'
         if requested == 'default':
-            requested = 'accept-edits'
+            requested = 'auto'
         if requested not in _AGY_MODES:
             raise ProfileError('Unsupported agy mode: ' + str(requested))
         options['mode'] = requested
@@ -260,8 +258,7 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     if not profile.get('allow_dangerous') and (
             options.get('sandbox') == 'danger-full-access'
             or options.get('approval_mode') == 'yolo'
-            or options.get('permission_mode') == 'bypassPermissions'
-            or (provider == 'agy' and options.get('mode') == 'auto')):
+            or options.get('permission_mode') == 'bypassPermissions'):
         raise ProfileError('Dangerous permission mode requires global opt-in')
     if provider == 'agy' and options['mode'] != 'auto':
         # Headless agy denies shell commands, and any denial fails the whole worker.
