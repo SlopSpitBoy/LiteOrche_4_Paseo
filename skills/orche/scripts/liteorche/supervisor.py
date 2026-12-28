@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 
 try:
     from .platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
-                                  resolve_safe_executable, terminate_process_tree)
+                                  redact_literal as _redact, resolve_safe_executable,
+                                  secret_values as _secret_values, terminate_process_tree)
     from .runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                           WAITING_INPUT, WorkerStore)
@@ -31,7 +32,8 @@ try:
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from liteorche.platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
-                                           resolve_safe_executable, terminate_process_tree)
+                                           redact_literal as _redact, resolve_safe_executable,
+                                           secret_values as _secret_values, terminate_process_tree)
     from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                                    WAITING_INPUT, WorkerStore)
@@ -96,55 +98,10 @@ def _terminate_saved_child(state, allow_live_pgid_fallback=False):
         pass
 
 
-_SECRET_KEY_SEGMENTS = frozenset((
-    'KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'PASS', 'PAT', 'JWT',
-    'AUTH', 'CREDENTIAL', 'CREDENTIALS', 'PRIVATE', 'COOKIE', 'BEARER'))
-_SECRET_KEY_SUFFIXES = ('KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD')
-_NON_SECRET_KEY_SUFFIXES = (
-    '_MODE', '_TYPE', '_METHOD', '_ENABLED', '_HOST', '_URL', '_PORT',
-    '_DIR', '_PATH')
-_SECRET_MIN_LENGTH = 4
 _PROTOCOL_KEEP_KEYS = {
     'SESSION_STARTED': frozenset(('session_id',)),
     'PERMISSION_REQUEST': frozenset(('request_id', 'raw_request_id', 'req_id')),
 }
-
-
-def _secret_values(profile_env):
-    values = set()
-    for key, value in (profile_env or {}).items():
-        text = str(value)
-        if len(text) < _SECRET_MIN_LENGTH:
-            continue
-        normalized = str(key).upper().replace('-', '_')
-        if normalized.endswith(_NON_SECRET_KEY_SUFFIXES):
-            continue
-        segments = set(normalized.split('_'))
-        if any(segment in _SECRET_KEY_SEGMENTS or segment.endswith(_SECRET_KEY_SUFFIXES)
-               for segment in segments):
-            values.add(text)
-    return sorted(values, key=len, reverse=True)
-
-
-def _redact(value, secrets, keep_keys=()):
-    if not secrets:
-        return value
-    tokens = sorted(set(secrets) | {'[REDACTED]'}, key=len, reverse=True)
-    pattern = re.compile('|'.join(re.escape(token) for token in tokens))
-
-    def scrub(item):
-        if isinstance(item, str):
-            return pattern.sub('[REDACTED]', item)
-        if isinstance(item, dict):
-            return {key: scrub(val) for key, val in item.items()}
-        if isinstance(item, list):
-            return [scrub(val) for val in item]
-        return item
-
-    if isinstance(value, dict):
-        return {key: (item if key in keep_keys else scrub(item))
-                for key, item in value.items()}
-    return scrub(value)
 
 
 def _now():
@@ -287,7 +244,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                         append_event({
                             'type': 'ERROR',
                             'data': {'reason': 'parse_line_failed', 'message': str(exc),
-                                     'line': line[:500]},
+                                     'line': _redact(line, secrets)[:500]},
                             'ts': _now(),
                         })
                         continue
@@ -399,12 +356,14 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 return
             sync_shared()
             state['status'] = WAITING_PERMISSION
+            state['permission_request_id'] = req_id
             state['updated_at'] = _now()
             if persist()['status'] != WAITING_PERMISSION:
                 return
 
             deadline = time.monotonic() + max(0.0, float(permission_timeout))
             response = None
+            expiry_tries = 0
             while True:
                 if completed.is_set() or store.read_state().get('status') in TERMINAL_STATES:
                     return
@@ -417,7 +376,20 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 if proc.poll() is not None:
                     break
                 if time.monotonic() >= deadline:
-                    break
+                    # False: an answer beat the expiry; the next pass consumes it.
+                    try:
+                        if store.expire_permission(req_id):
+                            break
+                    except (OSError, ValueError):
+                        pass
+                    expiry_tries += 1
+                    if expiry_tries >= 5:
+                        # Unwritable storage: an answer published after this check is lost.
+                        try:
+                            response = store.published_response(req_id)
+                        except (OSError, ValueError):
+                            pass
+                        break
                 time.sleep(max(0.01, poll_interval))
 
             if response is not None:
@@ -581,16 +553,24 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 def launch_detached_supervisor(python_exe, supervisor_script_or_module, config_path,
                                store, ready_timeout=10.0, env=None):
     """Launch a detached supervisor process and wait until it becomes ready."""
-    with open(config_path, encoding='utf-8') as stream:
-        attempt_id = json.load(stream)['attempt_id']
-    target = str(supervisor_script_or_module)
-    if Path(target).is_absolute():
-        args = [python_exe, target, str(config_path)]
-    else:
-        args = [python_exe, '-m', target, str(config_path)]
-    proc = detached_popen(args, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          env=clean_env(overrides=env))
+    try:
+        with open(config_path, encoding='utf-8') as stream:
+            attempt_id = json.load(stream)['attempt_id']
+        target = str(supervisor_script_or_module)
+        if Path(target).is_absolute():
+            args = [python_exe, target, str(config_path)]
+        else:
+            args = [python_exe, '-m', target, str(config_path)]
+    except Exception as exc:
+        exc.not_started = True
+        raise
+    try:
+        proc = detached_popen(args, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env=clean_env(overrides=env))
+    except Exception as exc:  # Popen rejects these before spawning.
+        exc.not_started = True
+        raise
     deadline = time.monotonic() + ready_timeout
     while True:
         state = store.read_state()

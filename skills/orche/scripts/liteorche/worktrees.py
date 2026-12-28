@@ -111,6 +111,11 @@ def validate_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
                 or not isinstance(value, str) or '\0' in value or key.upper() in _BLOCKED
                 or key.upper().startswith(('GIT_', 'LD_', 'DYLD_', 'PYTHON', 'LITEORCHE_', 'SUDO_'))):
             raise WorktreeError(f'Unsafe environment key or value: {key!r}')
+        try:
+            key.encode('utf-8')
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            raise WorktreeError(f'Unsafe environment key or value: {key!r}')
         env[key] = value
     return env
 
@@ -328,7 +333,11 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
                 and current['predicted_tree_sha'] != prediction['predicted_tree_sha']):
             drift.append('predicted_tree_sha')
         result = {'approved': approve, 'applied': False, 'drift': drift,
-                  'plan': plan, 'has_conflicts': conflicts}
+                  'plan': plan,
+                  'has_conflicts': conflicts if approve else bool(current.get('has_conflicts')),
+                  'conflicts': list(current.get('conflicts') or []),
+                  '_fresh_has_conflicts': bool(current.get('has_conflicts')),
+                  '_combined_has_conflicts': conflicts}
         if not approve:
             return result
         dirty = (_git(repo_root, 'diff', '--quiet', '--', allowed=(0, 1)).returncode
@@ -336,7 +345,11 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
         if not state.get('merged_steps'):
             dirty = dirty or _text(repo_root, 'status', '--porcelain', '-uall')
         if drift or conflicts or dirty:
-            raise WorktreeError('Drift, conflicts or dirty main worktree; predict and approve again')
+            exc = WorktreeError('Drift, conflicts or dirty main worktree; predict and approve again')
+            exc.drift = list(drift)
+            exc.conflicts = list(current.get('conflicts') or [])
+            exc.dirty = bool(dirty)
+            raise exc
         trees = ([current['predicted_tree_sha']] if current['predicted_tree_sha'] else
                  [record['tree_sha'] for record in current['worktrees'].values()])
         env = _objects(repo_root, directory)

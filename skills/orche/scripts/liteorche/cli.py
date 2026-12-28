@@ -1,16 +1,19 @@
 """Command-line interface for the standalone coordinator."""
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import secrets
 import sys
 import tempfile
 
-from . import orchestration as engine, profiles, runtime as rt, usage
+from . import api, orchestration as engine, profiles, runtime as rt, usage
+from .api import build_ask_prompt, parse_iso_utc
 from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
 from .platform_compat import resolve_safe_executable
@@ -104,45 +107,57 @@ def cmd_send(args):
     engine.send(args.agent_id, args.brief_file.read_text(encoding='utf-8'))
 
 
+def print_inspection(result):
+    result = result.shown or result
+    ctx = result['context_tokens']
+    print('status:', result['status'], 'ctx:', 'unknown' if ctx is None else ctx,
+          'idle_sec:', result['idle_sec'])
+    if result.text_pending:
+        print(engine.cap_output(engine.format_permission(result.text_pending)))
+
+
+def text_call(func, *args, **kwargs):
+    """Call an api function, still showing the status line it read before failing."""
+    try:
+        return func(*args, **kwargs)
+    except Exception as exc:
+        if getattr(exc, 'inspection', None):
+            print_inspection(exc.inspection)
+        raise
+
+
+def wait_code(result):
+    if result['timed_out']:
+        return 124
+    return 0 if result['status'] == rt.COMPLETED else 1
+
+
 def cmd_inspect(args):
-    store = engine.lookup(args.agent_id)
-    state = engine.current(store, {})
-    tokens = state.get('usage') or {}
-    ctx = sum(tokens.get(k) or 0 for k in ('input_tokens', 'cached_tokens', 'output_tokens'))
-    updated = state.get('updated_at')
-    now = datetime.datetime.now(datetime.timezone.utc)
-    idle = int((now - parse_iso_utc(updated)).total_seconds()) if updated else 9999
-    print('status:', state['status'], 'ctx:', ctx if tokens else 'unknown', 'idle_sec:', idle)
-    if state['status'] in engine.INPUT:
-        print(engine.cap_output(engine.permission_summary(store, state)))
+    print_inspection(text_call(api.inspect, args.agent_id, redact_output=False))
 
 
 def cmd_wait(args):
-    store = engine.lookup(args.agent_id)
     try:
-        result = wait_worker(store, args.timeout)
-    except TimeoutError:
-        cmd_inspect(args)
-        return 124
-    if result['status'] != rt.COMPLETED:
-        cmd_inspect(args)
-        return 1
+        result = text_call(api.wait, args.agent_id, args.timeout, waiter=wait_worker,
+                           redact_output=False)
+    except api.LiteOrcheError as exc:
+        if exc.result is not None:
+            print_inspection(exc.result)
+            return exc.exit_code
+        raise
+    code = wait_code(result)
+    if code:
+        print_inspection(result)
+        return code
 
 
 def cmd_approve(args):
-    engine.approve(engine.lookup(args.agent_id), args.attempt_id, args.request_id,
-                   args.decision, args.sandbox, out=sys.stdout)
+    api.approve(args.agent_id, args.attempt_id, args.request_id,
+                args.decision, args.sandbox, out=sys.stdout, redact_output=False)
 
 
 def cmd_cancel(args):
-    store = engine.lookup(args.agent_id)
-    with engine.acquire_lock(store.worker_dir / 'dispatch.lock'):
-        state = store.read_state()
-        if state['status'] == rt.RETRY_WITH_APPROVAL:
-            store.write_state(dict(state, status=rt.CANCELLED))
-        else:
-            cancel_worker(store)
-        print(store.read_state()['status'])
+    print(api.cancel(args.agent_id, canceller=cancel_worker)['status'])
 
 
 def cmd_archive(args):
@@ -173,29 +188,40 @@ def cmd_cleanup(args):
     print('ARCHIVED:', count, 'SKIPPED_NON_IDLE:', ', '.join(skipped) or 'none')
 
 
-def cmd_ask(args):
+def ask_worker(args, redact_output=True):
     question = read_question(args.question)
     if not question.strip():
         raise ValueError('empty question')
-    worker = engine.dispatch(args.run_id, dict(vars(args), read_only=True),
-                             build_ask_prompt(question), {}, lambda: None)
-    args.agent_id = worker
-    rc = cmd_wait(args)
+    return api.ask(question, provider=args.provider,
+                   run_id=args.run_id, thinking=args.thinking, cwd=args.cwd,
+                   timeout=args.timeout, waiter=wait_worker, redact_output=redact_output)
+
+
+def cmd_ask(args):
+    try:
+        result = text_call(ask_worker, args, redact_output=False)
+    except api.LiteOrcheError as exc:
+        if exc.result is None:
+            raise
+        if exc.code == 'empty_reply':
+            print('ask: empty reply', file=sys.stderr)
+            return exc.exit_code
+        if not isinstance(exc.result, api.Inspection):
+            raise
+        print_inspection(exc.result)
+        if 'worker_id' in exc.result:
+            print('WORKER:', exc.result['worker_id'], file=sys.stderr)
+        return exc.exit_code
+    rc = wait_code(result)
     if rc:
-        print('WORKER:', worker, file=sys.stderr)
+        print_inspection(result)
+        print('WORKER:', result['worker_id'], file=sys.stderr)
         return rc
-    reply = engine.extract_reply(worker)
-    engine.archive_quietly(worker)
+    reply = result['reply']
     if not reply.strip():
         print('ask: empty reply', file=sys.stderr)
         return 1
     print(cap_ask_output(reply))
-
-
-def parse_iso_utc(ts):
-    s = ts.replace("Z", "+00:00")
-    s = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
-    return datetime.datetime.fromisoformat(s)
 
 
 PEEK_MAX_LINES = 200
@@ -268,18 +294,6 @@ def read_question(value):
     return value
 
 
-def build_ask_prompt(question):
-    return (
-        "You are a read-only investigator. Do NOT edit, create, or delete any files.\n"
-        f"Question: {question.strip()}\n\n"
-        "Rules:\n"
-        "- Inspect files directly as needed. Never modify the repository.\n"
-        "- Support every factual claim with file:line evidence.\n"
-        "- Keep the answer concise (<= 15 lines).\n"
-        "- End with exactly one line: Unverified: <items you could not verify, or none>\n"
-    )
-
-
 def cap_ask_output(text, limit=ASK_LIMIT):
     data = text.encode("utf-8")
     if len(data) <= limit:
@@ -309,12 +323,207 @@ def cap_ask_output(text, limit=ASK_LIMIT):
     return data[:budget].decode("utf-8", "ignore") + tail
 
 
+def error_info(code, message):
+    return {'code': code, 'message': message}
+
+
+def wait_outcome(result):
+    code = wait_code(result)
+    if not code:
+        return 0, result, None
+    if result['timed_out']:
+        error = error_info('timeout', 'Timed out waiting for worker')
+    elif result['status'] in (rt.FAILED, rt.CANCELLED, rt.CRASHED):
+        error = error_info('worker_failed', 'Worker ended with status ' + result['status'])
+    elif result['pending']:
+        error = error_info('waiting_for_approval', 'Worker is waiting for approval')
+    # approval_submitted: a response is recorded or consumed.
+    # approval_unavailable: nothing to approve now, and no response is known.
+    elif result.submitted:
+        error = error_info('approval_submitted',
+                           'Approval response already submitted; wait again for the worker')
+    else:
+        error = error_info('approval_unavailable',
+                           'No approval request is available; wait again for the worker')
+    return code, result, error
+
+
+def json_ask(args):
+    result = ask_worker(args)
+    if not wait_code(result) and not result['reply'].strip():
+        return 1, result, error_info('empty_reply', 'ask: empty reply')
+    return wait_outcome(result)
+
+
+def json_inspect(args):
+    return 0, api.inspect(args.agent_id), None
+
+
+def json_wait(args):
+    return wait_outcome(api.wait(args.agent_id, args.timeout, waiter=wait_worker))
+
+
+def json_approve(args):
+    return 0, api.approve(args.agent_id, args.attempt_id, args.request_id,
+                          args.decision, args.sandbox), None
+
+
+def json_cancel(args):
+    return 0, api.cancel(args.agent_id, canceller=cancel_worker), None
+
+
+def json_reply(args):
+    result = api.reply(args.agent_id, args.tail, args.expect, args.kind)
+    if result['valid'] is False:
+        message = f"reply validation failed ({result['reason']})."
+        return 2, result, error_info('reply_invalid', message)
+    return 0, result, None
+
+
+def json_run(args):
+    return 0, api.run(args.plan, args.state, args.run_id, dry_run=args.dry_run,
+                      notify_agent=args.notify_agent, out=sys.stderr,
+                      _validate_run_id=False), None
+
+
+def json_run_parallel(args):
+    return 0, api.run_parallel(args.plan, args.state, args.run_id, args.max_parallel,
+                               args.timeout, dry_run=args.dry_run, out=sys.stderr,
+                               _validate_run_id=False), None
+
+
+def json_merge(args):
+    result = api.merge(args.state, approve=args.approve, commit=args.commit,
+                       step_ids=args.step)
+    if isinstance(result, dict) and result.get('ok') is False:
+        return 1, result, error_info('failed', result.get('error') or 'merge failed')
+    return 0, result, None
+
+
+def json_clean(args):
+    result = api.clean(args.state, approve=args.approve, force=args.force,
+                       step_ids=args.step)
+    if isinstance(result, dict) and result.get('ok') is False:
+        return 1, result, error_info('failed', result.get('error') or 'clean failed')
+    return 0, result, None
+
+
+HANDLED_ERRORS = (GitError, OSError, ValueError, KeyError, TypeError, profiles.ProfileError)
+
+
+def classify(exc):
+    """Map an exception to (exit_code, error_code), shared by text and JSON output."""
+    return api.classify_error(exc)
+
+
+def json_safe(value):
+    """Replace lone surrogates and non-finite numbers so any strict parser accepts them."""
+    if isinstance(value, str):
+        return value.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
+    if isinstance(value, dict):
+        return {json_safe(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def emit_json(command, exit_code, result=None, error=None):
+    envelope = dict(schema_version=1, ok=exit_code == 0, command=command,
+                    exit_code=exit_code, result=result, error=error)
+    # ASCII-only output survives any console encoding.
+    sys.stdout.write(json.dumps(json_safe(envelope), ensure_ascii=True, allow_nan=False) + '\n')
+
+
+class _Recorder:
+    def __init__(self, stream):
+        self.stream = stream
+        self.parts = []
+
+    def write(self, text):
+        self.parts.append(text)
+        return self.stream.write(text)
+
+    def flush(self):
+        self.stream.flush()
+
+
+def run_json(command, handler):
+    """Run handler and write exactly one JSON object to stdout.
+
+    handler returns (exit_code, result, error), or a plain exit code. It may also
+    raise or call sys.exit. Anything it prints goes to stderr.
+    """
+    stderr = sys.stderr
+    recorder = _Recorder(stderr)
+    result = error = None
+    try:
+        with redirect_stdout(stderr), redirect_stderr(recorder):
+            outcome = handler()
+        if isinstance(outcome, tuple):
+            exit_code, result, error = outcome
+        else:
+            exit_code = outcome or 0
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code, int):
+            exit_code = exc.code or 0
+        else:
+            exit_code = 1
+            recorder.write(f'{exc.code}\n')
+    except Exception as exc:
+        exit_code, name = classify(exc)
+        message = str(exc) or type(exc).__name__
+        result = getattr(exc, 'result', None)
+        error = error_info(name, message)
+        stderr.write(f'{command}: {message}\n')
+    if exit_code and error is None:
+        name = {2: 'invalid_request', 124: 'timeout'}.get(exit_code, 'failed')
+        message = ''.join(recorder.parts).strip() or f'{command} exited with {exit_code}'
+        error = error_info(name, message)
+    emit_json(command, exit_code, result, error)
+    return exit_code
+
+
+class _Parser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        # --json is exact only, so a mistyped option cannot start a command.
+        return [match for match in super()._get_option_tuples(option_string)
+                if match[1] != '--json']
+
+    def error(self, message):
+        try:
+            super().error(message)
+        except SystemExit as exc:
+            exc.message = message
+            raise
+
+
+def add_json(parser, handler):
+    # Hidden so that help and usage text stay unchanged without --json.
+    parser.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
+    parser.set_defaults(json_func=handler)
+
+
+def json_command(argv, commands):
+    """The subcommand of a rejected command line that asked for JSON, else None."""
+    command = next((token for token in argv if not token.startswith('-')), None)
+    if command not in commands:
+        return None
+    for token in argv:
+        if token == '--':
+            break
+        if token.split('=', 1)[0] == '--json':
+            return command
+    return None
+
+
 def cmd_run_id(_args):
     print(f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}")
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Standalone LiteOrche coordinator.")
+    parser = _Parser(description="Standalone LiteOrche coordinator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
@@ -338,10 +547,12 @@ def main(argv=None):
     approve.add_argument('--sandbox', choices=('read-only', 'workspace-write'),
                          help='Codex sandbox for one retry only, not a single-command grant')
     approve.set_defaults(func=cmd_approve)
+    add_json(approve, json_approve)
 
     cancel = sub.add_parser('cancel')
     cancel.add_argument('agent_id')
     cancel.set_defaults(func=cmd_cancel)
+    add_json(cancel, json_cancel)
 
     sub.add_parser("run-id").set_defaults(func=cmd_run_id)
 
@@ -362,10 +573,12 @@ def main(argv=None):
     wait.add_argument("agent_id")
     wait.add_argument("--timeout", type=int, default=540)
     wait.set_defaults(func=cmd_wait)
+    add_json(wait, json_wait)
 
     p_ins = sub.add_parser("inspect")
     p_ins.add_argument("agent_id")
     p_ins.set_defaults(func=cmd_inspect)
+    add_json(p_ins, json_inspect)
 
     p_rep = sub.add_parser("reply")
     p_rep.add_argument("agent_id")
@@ -373,6 +586,7 @@ def main(argv=None):
     p_rep.add_argument("--expect", default="")
     p_rep.add_argument("--kind", choices=["impl", "review"], default="")
     p_rep.set_defaults(func=engine.cmd_reply)
+    add_json(p_rep, json_reply)
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("snap_file")
@@ -420,6 +634,7 @@ def main(argv=None):
     p_ask.add_argument("--timeout", type=int, default=180)
     p_ask.add_argument("--question", required=True)
     p_ask.set_defaults(func=cmd_ask)
+    add_json(p_ask, json_ask)
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--plan", type=Path, required=True)
@@ -428,6 +643,7 @@ def main(argv=None):
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--notify-agent")
     p_run.set_defaults(func=engine.cmd_run)
+    add_json(p_run, json_run)
 
     p_rp = sub.add_parser("run-parallel")
     p_rp.add_argument("--plan", type=Path, required=True,
@@ -438,6 +654,7 @@ def main(argv=None):
     p_rp.add_argument("--timeout", type=int)
     p_rp.add_argument("--dry-run", action="store_true")
     p_rp.set_defaults(func=engine.cmd_run_parallel)
+    add_json(p_rp, json_run_parallel)
 
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("--state", type=Path, required=True)
@@ -445,6 +662,7 @@ def main(argv=None):
     p_merge.add_argument("--commit", action="store_true")
     p_merge.add_argument("--step", action="append")
     p_merge.set_defaults(func=engine.cmd_merge)
+    add_json(p_merge, json_merge)
 
     p_clean = sub.add_parser("clean")
     p_clean.add_argument("--state", type=Path, required=True)
@@ -452,16 +670,29 @@ def main(argv=None):
     p_clean.add_argument("--force", action="store_true")
     p_clean.add_argument("--step", action="append")
     p_clean.set_defaults(func=engine.cmd_clean)
+    add_json(p_clean, json_clean)
 
-    args = parser.parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        commands = {name for name, child in sub.choices.items()
+                    if child.get_default('json_func')}
+        message = getattr(exc, 'message', None)
+        command = json_command(argv, commands)
+        if message is None or command is None:
+            raise
+        emit_json(command, 2, error=error_info('usage', message))
+        return 2
+    if getattr(args, 'json', False):
+        return run_json(args.cmd, lambda: args.json_func(args))
     try:
         return args.func(args) or 0
-    except GitError as exc:
-        sys.stderr.write(f'{exc}\n')
-        return 1
-    except TimeoutError as exc:
-        print(f'{args.cmd}: {exc}', file=sys.stderr)
-        return 124
-    except (OSError, ValueError, KeyError, TypeError, profiles.ProfileError) as exc:
-        print(f'{args.cmd}: {exc}', file=sys.stderr)
-        return 2
+    except api.LiteOrcheError as exc:
+        prefix = '' if exc.code == 'git_error' else f'{args.cmd}: '
+        print(f'{prefix}{exc.message}', file=sys.stderr)
+        return exc.exit_code
+    except HANDLED_ERRORS as exc:
+        prefix = '' if isinstance(exc, GitError) else f'{args.cmd}: '
+        print(f'{prefix}{exc}', file=sys.stderr)
+        return classify(exc)[0]

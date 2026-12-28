@@ -1,8 +1,11 @@
 """Portable worker locks, file updates and detached processes."""
 
+import bisect
 import errno
+import functools
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -79,6 +82,52 @@ def atomic_write_json(path, data):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def env_value(env, key, default=None):
+    """Read one environment variable; names ignore case only on Windows."""
+    if env is None:
+        env = os.environ
+    if key in env:
+        return env[key]
+    if os.name != 'nt':
+        return default
+    folded = str(key).casefold()
+    for name, value in env.items():
+        if str(name).casefold() == folded:
+            return value
+    return default
+
+
+def user_home(env=None):
+    """Return the user's home directory, honoring an explicit environment overlay."""
+    environ = os.environ if env is None else env
+    platform_keys = ('USERPROFILE', 'HOME') if os.name == 'nt' else ('HOME', 'USERPROFILE')
+    if env is not None:
+        overridden = []
+        for key in ('HOME', 'USERPROFILE'):
+            value = env_value(environ, key)
+            old = env_value(os.environ, key)
+            if value and value != old:
+                overridden.append((key, value))
+        if len(overridden) == 1:
+            return overridden[0][1]
+    for key in platform_keys:
+        value = env_value(environ, key)
+        if value:
+            return value
+    return None
+
+
+def expand_user(path, env=None):
+    """Expand a leading ~ using the environment overlay instead of os.environ."""
+    text = os.fspath(path)
+    if text == '~' or text.startswith(('~/', '~\\')):
+        home = user_home(env)
+        if home:
+            rest = text[2:]
+            return os.path.join(os.fspath(home), rest) if rest else os.fspath(home)
+    return os.path.expanduser(text)
+
+
 def merge_env(base=None, overrides=None, *, case_insensitive=None, strip_git=False):
     """Return a new environment dict; never mutates the parent environment.
 
@@ -113,7 +162,7 @@ def clean_env(overrides=None, *, base=None, case_insensitive=None):
     return merge_env(base, overrides, case_insensitive=case_insensitive, strip_git=True)
 
 
-def resolve_safe_executable(executable, cwd=None):
+def resolve_safe_executable(executable, cwd=None, env=None):
     """Only search absolute PATH entries, never the caller or target cwd."""
     name = os.fspath(executable)
     if not Path(name).is_absolute():
@@ -122,8 +171,11 @@ def resolve_safe_executable(executable, cwd=None):
         excluded = {Path.cwd().resolve()}
         if cwd is not None:
             excluded.add(Path(cwd).resolve())
-        for folder in os.get_exec_path():
-            if not Path(folder).is_absolute():
+        path_value = env_value(env, 'PATH')
+        folders = (path_value.split(os.pathsep) if path_value is not None
+                   else os.defpath.split(os.pathsep))
+        for folder in folders:
+            if not folder or not Path(folder).is_absolute():
                 continue
             folder_resolved = Path(folder).resolve()
             if folder_resolved in excluded:
@@ -169,7 +221,10 @@ def run_process_group(cmd, *, cwd, timeout, env=None, combine_output=False):
     if isinstance(cmd, list):
         if not cmd:
             raise ValueError('Expected a non-empty command')
-        cmd = [resolve_safe_executable(cmd[0], cwd=cwd), *cmd[1:]]
+        if env is not None:
+            cmd = [resolve_safe_executable(cmd[0], cwd=cwd, env=env), *cmd[1:]]
+        else:
+            cmd = [resolve_safe_executable(cmd[0], cwd=cwd), *cmd[1:]]
     options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt'
                else dict(start_new_session=True))
     with subprocess.Popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str),
@@ -241,3 +296,387 @@ def terminate_process_tree(pid):
                 except ProcessLookupError:
                     return
         raise
+
+
+_SECRET_KEY_SEGMENTS = frozenset((
+    'KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'PASS', 'PAT', 'JWT',
+    'AUTH', 'CREDENTIAL', 'CREDENTIALS', 'PRIVATE', 'COOKIE', 'BEARER'))
+_SECRET_KEY_SUFFIXES = ('KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD')
+_NON_SECRET_KEY_SUFFIXES = (
+    '_MODE', '_TYPE', '_METHOD', '_ENABLED', '_HOST', '_URL', '_PORT',
+    '_DIR', '_PATH')
+_SECRET_MIN_LENGTH = 4
+
+
+
+def secret_values(env):
+    values = set()
+    for key, value in (env or {}).items():
+        text = str(value)
+        if len(text) < _SECRET_MIN_LENGTH:
+            continue
+        normalized = str(key).upper().replace('-', '_')
+        if normalized.endswith(_NON_SECRET_KEY_SUFFIXES):
+            continue
+        segments = set(normalized.split('_'))
+        if any(segment in _SECRET_KEY_SEGMENTS or segment.endswith(_SECRET_KEY_SUFFIXES)
+               for segment in segments):
+            values.add(text)
+    return sorted(values, key=len, reverse=True)
+
+
+_SPECIAL_RE = re.compile(r'[\\\r\n]')
+_HEX_CHARS = frozenset('0123456789abcdefABCDEF')
+
+
+def _is_incomplete_tail(text, index, length):
+    if index >= length:
+        return True
+    if text[index] != '\\':
+        return False
+    end = index
+    while end < length and text[end] == '\\':
+        end += 1
+    if end >= length:
+        return True
+    nxt = text[end]
+    if nxt == 'u':
+        remaining = length - end - 1
+        if remaining < 4:
+            return all(text[k] in _HEX_CHARS
+                       for k in range(end + 1, length))
+    elif nxt == 'x':
+        remaining = length - end - 1
+        if remaining < 2:
+            return all(text[k] in _HEX_CHARS
+                       for k in range(end + 1, length))
+    return False
+
+
+def _canonicalize(text, decode=True, incomplete_tail=False):
+    """Return (canonical_text, segments) for one normalized view.
+
+    With ``decode`` the view decodes escapes and drops other backslash runs.
+    Without it every backslash is dropped and the following letters are kept.
+    ``incomplete_tail`` ignores a cut escape at the very end for trailing
+    fragments; it must be off for secrets and full matching.
+    Segments map canonical slices back to original spans. A segment is
+    (canon_start, canon_end, orig_start, orig_end, linear). ``None`` means
+    the canonical text is identical to the original text.
+    """
+    if _SPECIAL_RE.search(text) is None:
+        return text, None
+    pieces = []
+    segments = []
+    canon_len = 0
+    last_break = False
+    pos = 0
+    length = len(text)
+
+    def emit_linear(start, end):
+        nonlocal canon_len, last_break
+        if start >= end:
+            return
+        pieces.append(text[start:end])
+        segments.append((canon_len, canon_len + end - start, start, end, True))
+        canon_len += end - start
+        last_break = False
+
+    def emit_special(char, orig_start, orig_end):
+        nonlocal canon_len, last_break
+        if char in '\r\n':
+            char = '\n'
+            if last_break:
+                c0, c1, o0, _old_end, linear = segments[-1]
+                segments[-1] = (c0, c1, o0, orig_end, linear)
+                return
+            last_break = True
+        else:
+            last_break = False
+        pieces.append(char)
+        segments.append((canon_len, canon_len + 1, orig_start, orig_end, False))
+        canon_len += 1
+
+    while pos < length:
+        match = _SPECIAL_RE.search(text, pos)
+        if match is None:
+            emit_linear(pos, length)
+            break
+        index = match.start()
+        if index > pos:
+            emit_linear(pos, index)
+        char = text[index]
+        if char in '\r\n':
+            end = index + 1
+            while end < length and text[end] in '\r\n':
+                end += 1
+            emit_special('\n', index, end)
+            pos = end
+            continue
+        # char is a backslash: consume the whole run first.
+        end = index
+        while end < length and text[end] == '\\':
+            end += 1
+        if not decode:
+            pos = end
+            continue
+        if end >= length:
+            # Lone trailing backslash run: ignored for comparison.
+            pos = length
+            break
+        nxt = text[end]
+        esc = nxt
+        if esc in 'nr':
+            emit_special('\n', index, end + 1)
+            pos = end + 1
+            continue
+        if esc == 't':
+            emit_special('\t', index, end + 1)
+            pos = end + 1
+            continue
+        if esc == 'u':
+            hexpart = text[end + 1:end + 5]
+            if len(hexpart) == 4 and all(c in _HEX_CHARS for c in hexpart):
+                codepoint = int(hexpart, 16)
+                escape_end = end + 5
+                combined = False
+                if 0xD800 <= codepoint <= 0xDBFF:
+                    second = escape_end
+                    while second < length and text[second] == '\\':
+                        second += 1
+                    if (second > escape_end and second + 5 <= length
+                            and text[second] == 'u'):
+                        low_hex = text[second + 1:second + 5]
+                        if (len(low_hex) == 4
+                                and all(c in _HEX_CHARS for c in low_hex)):
+                            low = int(low_hex, 16)
+                            if 0xDC00 <= low <= 0xDFFF:
+                                codepoint = (0x10000
+                                             + ((codepoint - 0xD800) << 10)
+                                             + (low - 0xDC00))
+                                escape_end = second + 5
+                                combined = True
+                    if (incomplete_tail and not combined
+                            and _is_incomplete_tail(text, escape_end, length)):
+                        # Cut between surrogate halves: incomplete escape.
+                        pos = length
+                        break
+                emit_special(chr(codepoint), index, escape_end)
+                pos = escape_end
+                continue
+            if incomplete_tail:
+                remaining = length - end - 1
+                if remaining < 4 and all(text[k] in _HEX_CHARS
+                                         for k in range(end + 1, length)):
+                    # Incomplete trailing \u escape: ignore for comparison.
+                    pos = length
+                    break
+        elif esc == 'x':
+            hexpart = text[end + 1:end + 3]
+            if len(hexpart) == 2 and all(c in _HEX_CHARS for c in hexpart):
+                emit_special(chr(int(hexpart, 16)), index, end + 3)
+                pos = end + 3
+                continue
+            if incomplete_tail:
+                remaining = length - end - 1
+                if remaining < 2 and all(text[k] in _HEX_CHARS
+                                         for k in range(end + 1, length)):
+                    # Incomplete trailing \x escape: ignore for comparison.
+                    pos = length
+                    break
+        # Any other backslash run is dropped; the next character is copied.
+        pos = end
+    return ''.join(pieces), segments
+
+
+def _segment_index(ends, index):
+    return bisect.bisect_right(ends, index)
+
+
+def _orig_start(segments, ends, index):
+    if segments is None:
+        return index
+    c0, _c1, o0, _o1, linear = segments[_segment_index(ends, index)]
+    return o0 + index - c0 if linear else o0
+
+
+def _orig_end(segments, ends, index):
+    if segments is None:
+        return index + 1
+    c0, _c1, o0, o1, linear = segments[_segment_index(ends, index)]
+    return o0 + index - c0 + 1 if linear else o1
+
+
+def _full_ranges(view, segments, secrets):
+    ends = None
+    if segments is not None:
+        ends = [segment[1] for segment in segments]
+    ranges = []
+    for secret in secrets:
+        search_from = 0
+        while True:
+            found = view.find(secret, search_from)
+            if found < 0:
+                break
+            ranges.append((_orig_start(segments, ends, found),
+                           _orig_end(segments, ends,
+                                     found + len(secret) - 1)))
+            search_from = found + 1
+    return ranges
+
+
+def _trailing_range(text, view, segments, secrets):
+    if not secrets:
+        return None
+    ends = None
+    if segments is not None:
+        ends = [segment[1] for segment in segments]
+    max_length = len(secrets[0])
+    tail_length = min(len(view), max_length)
+    if tail_length < _SECRET_MIN_LENGTH:
+        return None
+    tail_start = len(view) - tail_length
+    tail = view[tail_start:]
+    best_index = None
+    for secret in secrets:
+        limit = min(len(secret), tail_length)
+        for size in range(limit, _SECRET_MIN_LENGTH - 1, -1):
+            if tail.endswith(secret[:size]):
+                candidate = tail_start + tail_length - size
+                if best_index is None or candidate < best_index:
+                    best_index = candidate
+                break
+    if best_index is None:
+        return None
+    return (_orig_start(segments, ends, best_index), len(text))
+
+
+@functools.lru_cache(maxsize=32)
+def _literal_pattern(secrets):
+    tokens = sorted(set(secrets) | {'[REDACTED]'}, key=len, reverse=True)
+    return re.compile('|'.join(re.escape(token) for token in tokens))
+
+
+def redact_literal(value, secrets, keep_keys=()):
+    """Baseline literal redaction used for data saved by the supervisor."""
+    if not secrets:
+        return value
+    secrets_key = tuple(sorted(set(secrets)))
+    pattern = _literal_pattern(secrets_key)
+
+    def scrub(item):
+        if isinstance(item, str):
+            return pattern.sub('[REDACTED]', item)
+        if isinstance(item, dict):
+            return {key: scrub(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [scrub(val) for val in item]
+        return item
+
+    if isinstance(value, dict):
+        return {key: (item if key in keep_keys else scrub(item))
+                for key, item in value.items()}
+    return scrub(value)
+
+
+@functools.lru_cache(maxsize=32)
+def _secret_views(secrets):
+    literal = []
+    decoded = []
+    free = []
+    seen_literal = set()
+    seen_decoded = set()
+    seen_free = set()
+    for raw in secrets:
+        core = raw.strip('\r\n')
+        if len(core.strip()) < _SECRET_MIN_LENGTH:
+            continue
+        if core not in seen_literal:
+            seen_literal.add(core)
+            literal.append(core)
+        decoded_form, _segments = _canonicalize(core)
+        decoded_form = decoded_form.strip('\r\n')
+        if (len(decoded_form.strip()) >= _SECRET_MIN_LENGTH
+                and decoded_form not in seen_decoded):
+            seen_decoded.add(decoded_form)
+            decoded.append(decoded_form)
+        free_form, _segments = _canonicalize(core, decode=False)
+        free_form = free_form.strip('\r\n')
+        if (len(free_form.strip()) >= _SECRET_MIN_LENGTH
+                and free_form not in seen_free):
+            seen_free.add(free_form)
+            free.append(free_form)
+    literal.sort(key=len, reverse=True)
+    decoded.sort(key=len, reverse=True)
+    free.sort(key=len, reverse=True)
+    return tuple(literal), tuple(decoded), tuple(free)
+
+
+def _redact_text(text, views, mask_trailing):
+    literal, decoded, free = views
+    ranges = []
+    if literal:
+        ranges.extend(_full_ranges(text, None, literal))
+        if mask_trailing:
+            found = _trailing_range(text, text, None, literal)
+            if found is not None:
+                ranges.append(found)
+    if decoded:
+        view, segments = _canonicalize(text)
+        ranges.extend(_full_ranges(view, segments, decoded))
+        if mask_trailing:
+            cut_view, cut_segments = _canonicalize(
+                text, incomplete_tail=True)
+            found = _trailing_range(text, cut_view, cut_segments, decoded)
+            if found is not None:
+                ranges.append(found)
+    if free:
+        view, segments = _canonicalize(text, decode=False)
+        ranges.extend(_full_ranges(view, segments, free))
+        if mask_trailing:
+            found = _trailing_range(text, view, segments, free)
+            if found is not None:
+                ranges.append(found)
+    if not ranges:
+        return text
+    ranges.sort()
+    merged = []
+    for start, end in ranges:
+        if merged and start < merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    parts = []
+    last = 0
+    for start, end in merged:
+        if start > last:
+            parts.append(text[last:start])
+        parts.append('[REDACTED]')
+        last = end
+    if last < len(text):
+        parts.append(text[last:])
+    return ''.join(parts)
+
+
+def redact(value, secrets, keep_keys=(), mask_trailing=False):
+    if not secrets:
+        return value
+    key = tuple(sorted(set(secrets)))
+    views = _secret_views(key)
+
+    def scrub(item):
+        if isinstance(item, str):
+            if not any(views):
+                return item
+            return _redact_text(item, views, mask_trailing)
+        if isinstance(item, dict):
+            return {key: scrub(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [scrub(val) for val in item]
+        return item
+
+    if isinstance(value, dict):
+        return {key: (item if key in keep_keys else scrub(item))
+                for key, item in value.items()}
+    return scrub(value)

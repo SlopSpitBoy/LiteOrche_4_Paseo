@@ -20,10 +20,11 @@ from .git_checks import (GitError, check_files, cmd_check_files, cmd_snapshot,
 from .parallel_run import (ParallelRun, _load_parallel_state, _parallel_lock,
                            cmd_clean, cmd_merge, cmd_run_parallel)
 from .platform_compat import (acquire_lock, atomic_write_json, clean_env, is_locked,
-                              resolve_safe_executable, run_process_group)
+                              merge_env, resolve_safe_executable, run_process_group)
 from .profiles import ProfileError, resolve_profile
 from .runtime import ADAPTERS
-from .supervisor import _terminate_saved_child, cancel_worker, launch_detached_supervisor, wait_worker
+from .supervisor import (_request_id, _terminate_saved_child, cancel_worker,
+                         launch_detached_supervisor, wait_worker)
 
 try:
     from . import worktrees
@@ -51,15 +52,16 @@ def _emit(out, text):
         out.write(text + "\n")
 
 
-def lookup(worker_id, run_id=None):
+def lookup(worker_id, run_id=None, *, home=None, env=None):
     if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', worker_id):
         raise ValueError('Invalid worker ID')
     if not run_id:
-        matches = list((rt.runtime_root() / 'runs').glob('*/workers/' + worker_id + '/state.json'))
+        matches = list((rt.runtime_root(home=home, env=env) / 'runs').glob(
+            '*/workers/' + worker_id + '/state.json'))
         if len(matches) != 1:
             raise ValueError('Unknown or ambiguous worker: ' + worker_id)
         run_id = matches[0].parents[2].name
-    store = rt.WorkerStore(None, run_id, worker_id)
+    store = rt.WorkerStore(None, run_id, worker_id, home=home, env=env)
     if not store.state_path.exists():
         raise ValueError('Worker not found in run: ' + worker_id)
     return store
@@ -69,10 +71,32 @@ def config(store, attempt):
     return json.loads((store.worker_dir / ('launch-' + rt._component(attempt) + '.json')).read_text(encoding='utf-8'))
 
 
+def profile_home_for(home=None, env=None, saved=None):
+    """Profile home precedence: explicit home, saved launch home, then env."""
+    if home is not None:
+        return str(rt.runtime_root(home=home))
+    if saved is not None:
+        return saved
+    if env is not None:
+        root = rt.runtime_root(env=env)
+        return str(root) if root != rt.runtime_root() else None
+    return None
+
+
+def launch_env(explicit, runtime_env):
+    """The one environment a launch resolves in: explicit values over the caller's.
+
+    Executables and profiles are looked up here exactly as the supervisor, which
+    receives the explicit values over os.environ, will look them up.
+    """
+    return runtime_env if explicit is None else merge_env(runtime_env, explicit)
+
+
 def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sandbox=None,
-                   *, previous=None):
+                   *, previous=None, home=None, env=None, profile_home=None):
     cwd = str(Path(spec.get('cwd') or '.').resolve(strict=True))
-    profile = resolve_profile(spec['provider'], project_dir=cwd)
+    profile_home = profile_home_for(home, env, profile_home)
+    profile = resolve_profile(spec['provider'], home=profile_home, project_dir=cwd)
     if previous is not None:
         old_cwd = previous.get('cwd') or previous['spec']['cwd']
         if os.path.normcase(cwd) != os.path.normcase(old_cwd):
@@ -82,7 +106,8 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         if (profile.get('model') != previous.get('model') or
                 spec.get('model', profile.get('model')) != previous.get('model')):
             raise ValueError('Cannot reuse session: model mismatch')
-    return rt.prepare_launch(store, attempt, prompt, spec, session, retry_of, sandbox, profile=profile)
+    return rt.prepare_launch(store, attempt, prompt, spec, session, retry_of, sandbox,
+                             profile=profile, profile_home=profile_home, home=home, env=env)
 
 
 def start(store, data, env=None):
@@ -93,17 +118,25 @@ def start(store, data, env=None):
     if env is not None:
         data['env'] = env
     # The previous supervisor may still be flushing its usage record.
-    with acquire_lock(store.lock_path, blocking=True):
-        atomic_write_json(path, data)
+    try:
+        with acquire_lock(store.lock_path, blocking=True):
+            atomic_write_json(path, data)
+    except Exception as exc:
+        exc.not_started = True
+        raise
     script = str(Path(__file__).with_name('supervisor.py').resolve())
     launch_detached_supervisor(sys.executable, script, path, store, env=env)
     if store.read_state().get('attempt_id') != attempt:
-        raise ValueError('Supervisor failed to start: ' + store.worker_id)
+        # The launcher only returns without this attempt's state once the process exited.
+        error = ValueError('Supervisor failed to start: ' + store.worker_id)
+        error.not_started = True
+        raise error
 
 
-def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=None, env=None):
+def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=None, env=None,
+             home=None, runtime_env=None):
     worker = reuse or 'w' + secrets.token_hex(12)
-    store = rt.WorkerStore(None, run_id, worker)
+    store = rt.WorkerStore(None, run_id, worker, home=home, env=runtime_env)
     with acquire_lock(store.worker_dir / 'dispatch.lock'):
         session = previous = None
         if reuse:
@@ -116,12 +149,18 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
             if inherited and (spec.get('read_only') is False or
                               spec.get('mode') not in (None, 'read-only', 'readonly', 'read_only', 'plan')):
                 raise ValueError('Cannot elevate a read-only session')
-            env = previous.get('env')
+            previous_env = previous.get('env')
+            if previous_env is not None or env is not None:
+                env = merge_env(previous_env if previous_env is not None else {}, env)
             spec = {**previous['spec'], **spec, 'read_only': bool(inherited or rt.is_read_only(spec))}
         attempt = secrets.token_hex(12)
-        data = prepare_launch(store, attempt, prompt, spec, session, previous=previous)
+        data = prepare_launch(store, attempt, prompt, spec, session, previous=previous,
+                              home=home, env=launch_env(env, runtime_env),
+                              profile_home=previous.get('profile_home') if previous else None)
         if phase:
             row.update(phase=phase, labels={'orche_run': run_id, 'orche_step': spec['step_id']})
+            row[phase + '_worker_id'] = worker
+            row[phase + '_attempt_id'] = attempt
         row.update(worker_id=worker, attempt_id=attempt, status='launching', error='',
                    read_only=data['spec']['read_only'])
         row[key] = worker
@@ -132,14 +171,15 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
     return worker
 
 
-def send(worker, prompt):
-    store = lookup(worker)
-    dispatch(store.run_id, {}, prompt, {}, lambda: None, reuse=worker)
+def send(worker, prompt, *, home=None, env=None, overlay=None):
+    store = lookup(worker, home=home, env=env)
+    dispatch(store.run_id, {}, prompt, {}, lambda: None, reuse=worker,
+             env=overlay, home=home, runtime_env=env)
 
 
-def recover(run_id, row):
+def recover(run_id, row, *, home=None, env=None):
     worker = row.get('worker_id') or row['agent_id']
-    store = rt.WorkerStore(None, run_id, worker)
+    store = rt.WorkerStore(None, run_id, worker, home=home, env=env)
     if row.get('status') == 'launching':
         # The coordinator can exit between spawning and the first supervisor write.
         deadline = time.monotonic() + 10
@@ -166,7 +206,9 @@ def current(store, row):
             cursor = config(store, cursor).get('retry_of')
         if cursor != expected:
             raise ValueError('Missing or unrelated worker attempt; refusing to relaunch')
-        row['attempt_id'] = actual
+        for key, value in list(row.items()):
+            if key.endswith('attempt_id') and value == expected:
+                row[key] = actual
     if 'read_only' in state:
         row['read_only'] = state['read_only']
     status = store.check_liveness()
@@ -181,14 +223,32 @@ def current(store, row):
     return state
 
 
+def current_request_path(store, state):
+    """The mailbox file of the live request being waited on, if it can be told."""
+    directory = store.control_dir / rt._component(state['attempt_id'])
+    current_id = state.get('permission_request_id')
+    if current_id:
+        try:
+            return directory / ('perm-' + rt._component(current_id) + '.req.json')
+        except (ValueError, TypeError):
+            return None
+    # State written by an older supervisor: only its newest request counts.
+    try:
+        return max(directory.glob('perm-*.req.json'),
+                   key=lambda p: p.stat().st_mtime_ns, default=None)
+    except OSError:
+        return None  # A file vanished, so the newest one is unknown.
+
+
 def request(store, state):
     attempt = state['attempt_id']
     if state['status'] == rt.WAITING_PERMISSION:
-        for path in (store.control_dir / rt._component(attempt)).glob('perm-*.req.json'):
-            record = json.loads(path.read_text(encoding='utf-8'))
-            if not record['consumed'] and record['attempt_id'] == attempt:
-                return record['req_id'], record['data']
+        path = current_request_path(store, state)
+        record = rt.read_record(path) if path else None
+        if record and not record['consumed'] and record['attempt_id'] == attempt:
+            return record['req_id'], record['data']
         return '', {}
+    unhandled = None
     for event in reversed(store.read_events()):
         if event.get('ts', '') < state.get('started_at', ''):
             break
@@ -199,19 +259,146 @@ def request(store, state):
             denial = data['permission_denials'][0]
             return str(denial.get('tool_use_id') or attempt), denial
         if event['type'] == 'PERMISSION_REQUEST':
-            return str(data.get('request_id') or attempt), data
-    return attempt, state.get('permission_request', {})
+            found = str(data.get('request_id') or attempt), data
+            record = live_record(store, attempt, _request_id(data))
+            if record is None:
+                unhandled = unhandled or found
+            elif not record:
+                return '', {}  # Unreadable: do not fall back to an older request.
+            elif record.get('decision') == 'deny':
+                return found
+    return unhandled or (attempt, state.get('permission_request', {}))
 
 
-def permission_summary(store, state):
+def live_record(store, attempt, req):
+    """The mailbox record of a live request: None if absent, {} if unreadable."""
+    if req is None:
+        return None
+    try:
+        path = store._paths(dict(attempt_id=attempt, req_id=str(req)))[0]
+    except ValueError:
+        return None  # Not a usable request ID, so nothing was recorded.
+    record = rt.read_record(path)
+    return record if record is not None else {} if path.exists() else None
+
+
+def pending_permission(store, state):
     req, data = request(store, state)
     track = 'live_permission' if state['status'] == rt.WAITING_PERMISSION else 'retry_with_approval'
     scope = data.get('approval_scope') or state.get('approval_scope', 'command')
-    return (f"WAITING_INPUT {store.worker_id} {track} --attempt-id {state['attempt_id']} "
-            f"--request-id {req} scope={scope} {json.dumps(data, ensure_ascii=False)}")
+    return dict(worker_id=store.worker_id, attempt_id=state['attempt_id'], request_id=req,
+                track=track, scope=scope, request=data)
 
 
-def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None):
+def retry_started(store, attempt):
+    """Whether a retry receipt exists and records a launched retry."""
+    try:
+        return (store.control_dir / ('retry-' + str(attempt))).stat().st_size > 0
+    except OSError:
+        return False
+
+
+def answered(store, pending):
+    """Whether approve can no longer act on this pending request."""
+    attempt, req = pending['attempt_id'], pending['request_id']
+    if not req:
+        return True
+    if pending['track'] != 'live_permission':
+        return retry_started(store, attempt)
+    record, response = store._paths(dict(attempt_id=attempt, req_id=req))
+    # The supervisor marks the record consumed before removing the response.
+    if response.exists():
+        return True
+    saved = rt.read_record(record)
+    return saved is None or saved['consumed'] or saved.get('expired', False)
+
+
+def submitted(store, state):
+    """Whether a response is really on record, not merely nothing to offer."""
+    attempt = state['attempt_id']
+    if state['status'] != rt.WAITING_PERMISSION:
+        return retry_started(store, attempt)
+    record = current_request_path(store, state)
+    if not record:
+        return False
+    response = record.with_name(record.name[:-len('.req.json')] + '.res.json')
+    if response.exists():
+        return True
+    saved = rt.read_record(record)
+    return bool(saved and saved['consumed'])
+
+
+def format_permission(pending, scrub=None):
+    # Secrets are hidden while the request is still data, before JSON escapes them.
+    data = pending['request'] if scrub is None else scrub(pending['request'])
+    return (f"WAITING_INPUT {pending['worker_id']} {pending['track']} "
+            f"--attempt-id {pending['attempt_id']} --request-id {pending['request_id']} "
+            f"scope={pending['scope']} {json.dumps(data, ensure_ascii=False)}")
+
+
+def permission_summary(store, state, scrub=None):
+    return format_permission(pending_permission(store, state), scrub)
+
+
+def wait_response_taken(store, attempt, req):
+    """Bounded wait until the supervisor takes the response or moves on."""
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        latest = store.read_state()
+        if (latest['attempt_id'] != attempt or latest['status'] != rt.WAITING_PERMISSION
+                or request(store, latest)[0] not in ('', req)):
+            break
+        time.sleep(.05)
+
+
+def same_original_request(first, second):
+    """Type-exact equality of tool and input; a redacted request proves nothing."""
+    if not first.get('tool_name') or 'tool_input' not in first or 'tool_input' not in second:
+        return False
+    if any('[REDACTED]' in json.dumps(item) for item in (first, second)):
+        return False
+    left, right = (json.dumps([item.get('tool_name'), item['tool_input']], sort_keys=True)
+                   for item in (first, second))
+    return left == right
+
+
+def _validate_approval_env(env):
+    if env is None:
+        return
+    if not isinstance(env, dict):
+        raise ValueError('env must be an object of strings')
+    for key, value in env.items():
+        if not isinstance(key, str) or not key or '=' in key or '\0' in key:
+            raise ValueError('invalid env variable name: %r' % (key,))
+        if not isinstance(value, str) or '\0' in value:
+            raise ValueError('env value of %s must be a string without NUL' % key)
+        try:
+            key.encode('utf-8')
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            raise ValueError('env variable %s must be UTF-8 encodable' % key)
+
+
+def _write_retry_receipt(path, text):
+    with path.open('x', encoding='utf-8') as receipt:
+        receipt.write(text)
+        receipt.flush()
+
+
+def _remove_receipt(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None, env=None,
+            home=None, runtime_env=None, scrub=None):
+    # Checked first: an unknown value must not consume or reserve the request.
+    if decision not in ('allow', 'deny'):
+        raise ValueError("decision must be 'allow' or 'deny'")
+    if sandbox not in (None, 'read-only', 'workspace-write'):
+        raise ValueError("sandbox must be 'read-only' or 'workspace-write'")
     with acquire_lock(store.worker_dir / 'dispatch.lock'):
         state = current(store, {})
         if state['status'] not in INPUT or state['attempt_id'] != attempt:
@@ -230,7 +417,8 @@ def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None)
         if not live and not caps.supports_retry_approval:
             raise ValueError('Provider does not support retry approval')
         if live:
-            store.write_permission_response(req, decision, attempt_id=attempt)
+            store.write_permission_response(req, decision, attempt_id=attempt,
+                                            reject_expired=True)
         else:
             session = state.get('session_id')
             if not session:
@@ -244,23 +432,37 @@ def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None)
                       + decision + '. Do not repeat denied actions. Request: ' + json.dumps(data))
             new = secrets.token_hex(12)
             spec = dict(previous['spec'], read_only=read_only)
+            _validate_approval_env(env)
+            retry_env = previous.get('env')
+            if retry_env is not None or env is not None:
+                retry_env = merge_env(retry_env if retry_env is not None else {}, env)
+            _validate_approval_env(retry_env)
             launch = prepare_launch(store, new, prompt, spec, session, attempt, sandbox,
-                                    previous=previous)
+                                    previous=previous, profile_home=previous.get('profile_home'),
+                                    home=home, env=launch_env(retry_env, runtime_env))
             # Reserve the decision before spawning; an interrupted retry is never replayed.
-            with (store.control_dir / ('retry-' + attempt)).open('x', encoding='utf-8') as receipt:
-                receipt.write(new)
-            start(store, launch, env=previous.get('env'))
+            reservation = store.control_dir / ('retry-' + attempt)
+            if reservation.exists() and not retry_started(store, attempt):
+                _remove_receipt(reservation)
+            try:
+                _write_retry_receipt(reservation, new)
+            except FileExistsError:
+                raise
+            except Exception:
+                _remove_receipt(reservation)
+                raise
+            try:
+                start(store, launch, env=retry_env)
+            except Exception as exc:
+                # Release it only when the retry certainly never ran.
+                if getattr(exc, 'not_started', False):
+                    _remove_receipt(reservation)
+                raise
             if codex or decision != 'allow':
                 return
 
     if live:
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            latest = store.read_state()
-            if (latest['attempt_id'] != attempt or latest['status'] != rt.WAITING_PERMISSION
-                    or request(store, latest)[0] not in ('', req)):
-                break
-            time.sleep(.05)
+        wait_response_taken(store, attempt, req)
         return
 
     # Only the matching grant is eligible during this bounded wait.
@@ -277,15 +479,20 @@ def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None)
         if latest['status'] != rt.WAITING_PERMISSION or latest['attempt_id'] != new:
             return
         rid, next_data = request(store, latest)
-        if (rid and data.get('tool_name') and data['tool_name'] == next_data.get('tool_name')
-                and data.get('tool_input') == next_data.get('tool_input')):
-            store.write_permission_response(rid, 'allow', attempt_id=new)
-        else:
-            _emit(sink, permission_summary(store, latest))
+        if rid and same_original_request(data, next_data):
+            try:
+                store.write_permission_response(rid, 'allow', attempt_id=new,
+                                                reject_expired=True)
+            except (ValueError, FileExistsError):
+                pass  # Closed or answered first; the retry itself was still started.
+            else:
+                wait_response_taken(store, new, rid)
+        elif rid:
+            _emit(sink, permission_summary(store, latest, scrub))
 
 
-def extract_reply(agent_id, tail=60):
-    store = lookup(agent_id)
+def extract_reply(agent_id, tail=60, *, home=None, env=None):
+    store = lookup(agent_id, home=home, env=env)
     state = store.read_state()
     if state.get('last_message'):
         return state['last_message']
@@ -301,9 +508,9 @@ def archived(store):
     return (store.worker_dir / 'archived.json').exists()
 
 
-def archive_quietly(agent_id):
+def archive_quietly(agent_id, *, home=None, env=None):
     try:
-        store = lookup(agent_id)
+        store = lookup(agent_id, home=home, env=env)
         with acquire_lock(store.worker_dir / 'dispatch.lock'):
             if store.read_state()['status'] != rt.COMPLETED:
                 return False, 'worker not idle'
@@ -350,7 +557,7 @@ def clean_lines(text):
     return [ln.replace("*", "").replace("`", "") for ln in text.splitlines()]
 
 
-def matches_expected(text, step_id, kind=""):
+def matches_expected(text, step_id, kind="", scrub=None):
     if not text:
         return False, "empty reply (no assistant message after last user message)"
     lines = clean_lines(text)
@@ -367,6 +574,11 @@ def matches_expected(text, step_id, kind=""):
         return False, "expected exactly one status line"
     status = statuses[0].rstrip(".").strip()
     if status not in allowed:
+        if scrub:  # Quote a reply with secrets hidden before it is normalized.
+            masked = scrub(text)
+            quoted = [m.group(1).lower() for ln in clean_lines(masked)
+                      if (m := STATUS_LINE_RE.match(ln))]
+            status = quoted[0].rstrip(".").strip() if len(quoted) == 1 else "[REDACTED]"
         return False, f"invalid status '{status}'"
     if kind == "impl":
         checks = values(VERIFY_LINE_RE)
@@ -380,18 +592,25 @@ def matches_expected(text, step_id, kind=""):
     return True, ""
 
 
+def reply_result(agent_id, tail=20, expect='', kind='', *, home=None, env=None, scrub=None):
+    """Return (text, valid, reason), widening the tail once when validation fails."""
+    text = extract_reply(agent_id, tail, home=home, env=env)
+    ok, reason = True, ''
+    if expect:
+        ok, reason = matches_expected(text, expect, kind, scrub)
+        if not ok and tail < 60:
+            text = extract_reply(agent_id, 60, home=home, env=env)
+            ok, reason = matches_expected(text, expect, kind, scrub)
+    return text, ok, reason
+
+
 def cmd_reply(args):
-    text = extract_reply(args.agent_id, args.tail)
-    if args.expect:
-        ok, reason = matches_expected(text, args.expect, args.kind)
-        if not ok and args.tail < 60:
-            text = extract_reply(args.agent_id, 60)
-            ok, reason = matches_expected(text, args.expect, args.kind)
-        if not ok:
-            if text:
-                sys.stdout.write(text + "\n")
-            sys.stderr.write(f"reply validation failed ({reason}).\n")
-            sys.exit(2)
+    text, ok, reason = reply_result(args.agent_id, args.tail, args.expect, args.kind)
+    if not ok:
+        if text:
+            sys.stdout.write(text + "\n")
+        sys.stderr.write(f"reply validation failed ({reason}).\n")
+        sys.exit(2)
     sys.stdout.write(text + "\n")
 
 
@@ -648,18 +867,34 @@ def is_test_path(path):
 
 
 class Run:
-    def __init__(self, plan_path, state_path, run_id=None):
-        self.plan_path = Path(plan_path).resolve()
+    def __init__(self, plan_path, state_path, run_id=None, *, home=None, env=None,
+                 process_env=None):
+        self.home = home
+        self.env = env
+        self.process_env = process_env
+        # Identity unless the caller's output must hide secrets; applied before shortening.
+        self.scrub = lambda text, mask_trailing=False, reason=False: text
+        self.reason_scrub = lambda sid, row, value: value
         self.state_path = Path(state_path).resolve()
-        try:
-            raw = self.plan_path.read_bytes()
-        except OSError as exc:
-            raise ValueError(f"cannot read plan: {exc}")
+        if isinstance(plan_path, dict):
+            self.plan_path = None
+            try:
+                raw = json.dumps(plan_path, ensure_ascii=False, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid plan JSON: {exc}")
+            plan = plan_path
+        else:
+            self.plan_path = Path(plan_path).resolve()
+            try:
+                raw = self.plan_path.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"cannot read plan: {exc}")
+            try:
+                plan = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid plan JSON: {exc}")
         self.plan_digest = hashlib.sha256(raw).hexdigest()
-        try:
-            plan = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid plan JSON: {exc}")
         if not isinstance(plan, dict):
             raise ValueError("plan must be a JSON object")
         cwd = plan.get("cwd")
@@ -740,7 +975,6 @@ class Run:
                     raise ValueError(f"step {sid}: {exc}")
             step["env"] = env
             self.steps.append(step)
-
         if self.state_path.exists():
             try:
                 self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -782,11 +1016,19 @@ class Run:
                 "stop_reason": "",
             }
         self._saved_state_hash = None
+        self.last_output = ""
+        self.failure_detail = ""
+        self.full_errors = {}
+        self.verify_outputs = {}
 
     @staticmethod
     def _new_row():
         return {
             "status": "pending", "phase": "impl", "agent_id": "", "labels": {},
+            "impl_worker_id": "", "impl_attempt_id": "",
+            "review_worker_id": "", "review_attempt_id": "",
+            "fix_worker_id": "", "fix_attempt_id": "",
+            "rereview_worker_id": "", "rereview_attempt_id": "",
             "changed": [], "fix_changed": [], "tests_changed": [], "check_rc": None, "verify_rc": None,
             "review_status": "", "review_agent_id": "", "review_done": False,
             "review_reply": "", "fix_agent_id": "", "fix_done": False,
@@ -815,7 +1057,7 @@ class Run:
                 f"yes ({step['review_provider']})" if step["review"] else "no",
                 "yes" if step["checkpoint"] else "no",
             ]))
-        text = cap_output("\n".join(lines), OUTPUT_LIMIT)
+        text = cap_output(self.scrub("\n".join(lines)), OUTPUT_LIMIT)
         sink = out if out is not None else emit
         if sink is not None:
             _emit(sink, text)
@@ -845,6 +1087,27 @@ class Run:
         atomic_write(path, text + "\n")
         return path
 
+    def _rt_kwargs(self):
+        opts = {}
+        if self.home is not None:
+            opts['home'] = self.home
+        if self.env is not None:
+            opts['env'] = self.env
+        return opts
+
+    def _dispatch_kwargs(self):
+        opts = {}
+        if self.home is not None:
+            opts['home'] = self.home
+        if self.env is not None:
+            opts['runtime_env'] = self.env
+        return opts
+
+    def _child_env(self, step_env=None):
+        if self.process_env is None:
+            return step_env
+        return merge_env(self.process_env, step_env)
+
     def start_worker_phase(self, step, row, phase, tag, title, provider, brief, kind,
                            mode=None, thinking=None, reuse=None):
         spec = dict(step_id=tag, title=title, provider=provider, cwd=str(self.cwd), kind=kind,
@@ -852,7 +1115,7 @@ class Run:
         prompt = self.write_brief(tag, brief, kind).read_text(encoding='utf-8')
         key = 'agent_id' if phase == 'impl' else phase + '_agent_id'
         return dispatch(self.run_id, spec, prompt, row, self.save, reuse, key, phase,
-                        env=step.get("env"))
+                        env=self._child_env(step.get("env")), **self._dispatch_kwargs())
 
     def review_brief(self, step, row, prior_findings=""):
         sid = step["step_id"]
@@ -873,7 +1136,10 @@ class Run:
             ])
         if head:
             lines.append(f"Base commit (HEAD): {head}")
-        reviewer = resolve_profile(step['review_provider'], project_dir=str(self.cwd))
+        reviewer = resolve_profile(
+            step['review_provider'],
+            home=profile_home_for(self.home, self.env),
+            project_dir=str(self.cwd))
         if reviewer['provider'] in ('pi', 'claude'):
             lines.append('Read the changed files directly. Shell commands are unavailable.')
         else:
@@ -884,7 +1150,7 @@ class Run:
         return "\n".join(lines)
 
     def wait_worker(self, row, tag, timeout):
-        store = recover(self.run_id, row)
+        store = recover(self.run_id, row, **self._rt_kwargs())
         state = current(store, row)
         if state['status'] not in rt.TERMINAL_STATES and state['status'] not in INPUT:
             try:
@@ -894,7 +1160,7 @@ class Run:
             state = current(store, row)
         self.save()
         if state['status'] in INPUT:
-            raise RunError(permission_summary(store, state), status='NEEDS_INPUT')
+            raise RunError(permission_summary(store, state, self.scrub), status='NEEDS_INPUT')
         if state['status'] != rt.COMPLETED:
             raise RunError(f"{tag} worker status: {state['status']}")
 
@@ -905,19 +1171,21 @@ class Run:
             return row.get("review_reply", ""), row.get("review_status") == "needs-fix"
         agent_id = row['review_agent_id']
         self.wait_worker(row, rev_id, step['timeout'])
-        reply = extract_reply(agent_id, 60)
-        ok, reason = matches_expected(reply, rev_id, "review")
+        reply = extract_reply(agent_id, 60, **self._rt_kwargs())
+        ok, reason = matches_expected(reply, rev_id, "review", self.scrub)
         if not ok:
             raise RunError(f"{sid} invalid review reply: {reason}")
         status_line = next(
             (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
         token = status_line.lower().rstrip(".").strip()
         if token in ("pass", "통과"):
-            row.update(review_status="pass", review_reply=reply, review_done=True)
+            row.update(review_status="pass", review_reply=reply,
+                       review_done=True)
             self.save()
-            archive_quietly(agent_id)
+            archive_quietly(agent_id, **self._rt_kwargs())
         elif token in ("needs-fix", "수정필요"):
-            row.update(review_status="needs-fix", review_reply=reply, review_done=True)
+            row.update(review_status="needs-fix", review_reply=reply,
+                       review_done=True)
             self.save()
         else:
             raise RunError(f"{sid} review status: {status_line.strip()}")
@@ -948,7 +1216,7 @@ class Run:
         reuse = None
         if prev and not fresh:
             try:
-                store = lookup(prev, self.run_id)
+                store = lookup(prev, self.run_id, **self._rt_kwargs())
                 state = store.read_state()
                 if state.get('session_id') and state['status'] == rt.COMPLETED and not archived(store):
                     reuse = prev
@@ -969,26 +1237,28 @@ class Run:
             self.wait_worker(row, rev2_id, step['timeout'])
         except RunError as exc:
             if (exc.status or exc.code == 124 or agent_id != row['review_agent_id']
-                    or lookup(agent_id).read_state()['status'] != rt.FAILED):
+                    or lookup(agent_id, **self._rt_kwargs()).read_state()['status'] != rt.FAILED):
                 raise
             self.check_review_files(step, row)
             self.start_rereview(step, row, fresh=True)
             return self.run_rereview(step, row)
-        reply = extract_reply(agent_id)
-        ok, reason = matches_expected(reply, rev2_id, "review")
+        reply = extract_reply(agent_id, **self._rt_kwargs())
+        ok, reason = matches_expected(reply, rev2_id, "review", self.scrub)
         if not ok:
             raise RunError(f"{sid} invalid re-review reply: {reason}")
         status_line = next(
             (m[1] for line in clean_lines(reply) if (m := STATUS_LINE_RE.match(line))), "")
         token = status_line.lower().rstrip(".").strip()
         if token in ("pass", "통과"):
-            row.update(review_status="pass", rereview_reply=reply, rereview_done=True)
+            row.update(review_status="pass", rereview_reply=reply,
+                       rereview_done=True)
         elif token in ("needs-fix", "수정필요"):
-            row.update(review_status="needs-fix", rereview_reply=reply, rereview_done=True)
+            row.update(review_status="needs-fix", rereview_reply=reply,
+                       rereview_done=True)
         else:
             raise RunError(f"{sid} re-review status: {status_line.strip()}")
         self.save()
-        archive_quietly(agent_id)
+        archive_quietly(agent_id, **self._rt_kwargs())
         return reply, row["review_status"] == "needs-fix"
 
     def fix_brief(self, step, review_reply):
@@ -1007,8 +1277,8 @@ class Run:
             return
         agent_id = row['fix_agent_id']
         self.wait_worker(row, fix_id, step['timeout'])
-        reply = extract_reply(agent_id, 60)
-        ok, reason = matches_expected(reply, fix_id, "impl")
+        reply = extract_reply(agent_id, 60, **self._rt_kwargs())
+        ok, reason = matches_expected(reply, fix_id, "impl", self.scrub)
         if not ok:
             raise RunError(f"{sid} invalid fix reply: {reason}")
         status_line = next(
@@ -1020,7 +1290,7 @@ class Run:
         self.check_fix_files(step, row)
         row["fix_done"] = True
         self.save()
-        archive_quietly(agent_id)
+        archive_quietly(agent_id, **self._rt_kwargs())
 
     def _cwd_git_root(self):
         res = git("rev-parse", "--show-toplevel", check=False, cwd=self.cwd)
@@ -1128,7 +1398,9 @@ class Run:
         if step["verify_cmd"] is None:
             return
         rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"],
-                                env=step.get("env"))
+                                env=self._child_env(step.get("env")))
+        self.verify_outputs[sid] = output
+        output = self.scrub(output)
         row["verify_rc"] = rc
         self.save()
         if rc != 0:
@@ -1141,7 +1413,7 @@ class Run:
         row["status"] = "DONE"
         self.save()
         if row["agent_id"]:
-            ok, error = archive_quietly(row["agent_id"])
+            ok, error = archive_quietly(row["agent_id"], **self._rt_kwargs())
             row["archived"] = ok
             if not ok:
                 row["archive_error"] = error
@@ -1167,8 +1439,8 @@ class Run:
                                         step['brief'], 'impl', step.get('mode'), step.get('thinking'))
             row['agent_id'] = row.get('worker_id') or row['agent_id']
             self.wait_worker(row, sid, step['timeout'])
-            reply = extract_reply(row["agent_id"], 60)
-            ok, reason = matches_expected(reply, sid, "impl")
+            reply = extract_reply(row["agent_id"], 60, **self._rt_kwargs())
+            ok, reason = matches_expected(reply, sid, "impl", self.scrub)
             if not ok:
                 raise RunError(f"{sid} invalid worker reply: {reason}")
             status_line = next(
@@ -1219,7 +1491,7 @@ class Run:
             self.check_review_files(step, row)
             self.check_step_files(step, row)
             if needs_fix:
-                detail = "\n".join(reply.splitlines()[:8])[:800].strip()
+                detail = "\n".join(self.scrub(reply).splitlines()[:8])[:800].strip()
                 msg = f"{sid} re-review still needs-fix"
                 raise RunError(f"{msg}\n{detail}" if detail else msg)
             self.finish_step(step, row)
@@ -1251,9 +1523,9 @@ class Run:
         self.save()
         text = f"[Orche run {self.run_id}] {reason}\n{summary}"
         try:
-            send(agent_id, text)
+            send(agent_id, text, overlay=self.process_env, **self._rt_kwargs())
         except (ValueError, OSError, ProfileError) as exc:
-            self.state['notify_error'] = str(exc)
+            self.state['notify_error'] = self.scrub(str(exc))
             self.save()
 
     def execute(self, notify_agent=None, *, out=None, emit=None):
@@ -1272,46 +1544,61 @@ class Run:
             try:
                 self.run_step(step, row)
             except RunError as exc:
+                detail = str(exc)
+                self.failure_detail = detail
+                self.full_errors[sid] = detail
+                shown = self.scrub(detail, reason=True)
                 if exc.status == "NEEDS_INPUT":
                     row["status"] = "NEEDS_INPUT"
                     stop_reason = "needs_input"
-                    lines.append(f"{sid} NEEDS_INPUT: {exc}")
+                    lines.append(f"{sid} NEEDS_INPUT: {shown}")
                 elif exc.code == 124:
                     stop_reason = "timeout"
-                    lines.append(f"{sid} FAILED: {exc}")
+                    lines.append(f"{sid} FAILED: {shown}")
                 else:
                     row["status"] = "FAILED"
                     stop_reason = "failed"
-                    lines.append(f"{sid} FAILED: {exc}")
+                    lines.append(f"{sid} FAILED: {shown}")
                     if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
-                        archive_quietly(row["review_agent_id"])
-                row["error"] = str(exc)[:300]
+                        archive_quietly(row["review_agent_id"], **self._rt_kwargs())
+                row["error"] = shown[:300]
                 self.save()
                 rc = exc.code
                 break
             except (TimeoutError, ProfileError) as exc:
                 # Preserve the last recoverable phase, including an uncertain launch.
+                detail = str(exc)
+                self.failure_detail = detail
+                self.full_errors[sid] = detail
+                shown = self.scrub(detail, reason=True)
                 rc = 124 if isinstance(exc, TimeoutError) else 1
                 stop_reason = 'timeout' if rc == 124 else 'failed'
-                row['error'] = str(exc)[:300]
-                lines.append(f"{sid} {row['status']}: {exc}")
+                row['error'] = shown[:300]
+                lines.append(f"{sid} {row['status']}: {shown}")
                 break
             except GitError as exc:
+                detail = str(exc)
+                self.failure_detail = detail
+                self.full_errors[sid] = detail
                 row["status"] = "FAILED"
-                row["error"] = str(exc)[:300]
+                row["error"] = self.scrub(detail, reason=True)[:300]
                 self.state["finished"] = False
                 self.state["stop_reason"] = "failed"
                 self.save()
                 if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
-                    archive_quietly(row["review_agent_id"])
+                    archive_quietly(row["review_agent_id"], **self._rt_kwargs())
                 raise
             except (OSError, ValueError, KeyError, TypeError) as exc:
+                detail = str(exc)
+                self.failure_detail = detail
+                self.full_errors[sid] = detail
+                shown = self.scrub(detail, reason=True)
                 row["status"] = "FAILED"
-                row["error"] = str(exc)[:300]
+                row["error"] = shown[:300]
                 self.save()
                 if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
-                    archive_quietly(row["review_agent_id"])
-                lines.append(f"{sid} FAILED: {exc}")
+                    archive_quietly(row["review_agent_id"], **self._rt_kwargs())
+                lines.append(f"{sid} FAILED: {shown}")
                 rc = 1
                 stop_reason = "failed"
                 break
@@ -1338,8 +1625,10 @@ class Run:
             lines.append(f"CHECKPOINT: {checkpoint_hit}")
         if all_done and rc == 0:
             lines.append("ALL_DONE")
+        output = "\n".join(lines)
+        self.last_output = output
         output = cap_output(
-            "\n".join(lines), OUTPUT_LIMIT,
+            self.scrub(output), OUTPUT_LIMIT,
             self.state_path.with_name(self.state_path.name + ".log"))
         if notify_agent:
             self.notify(notify_agent, output, stop_reason)
@@ -1349,20 +1638,22 @@ class Run:
 
 
 def cmd_run(args):
+    from . import api
     try:
         if args.dry_run:
-            text = Run(args.plan, args.state, args.run_id).dry_run()
-            if isinstance(text, str):
-                sys.stdout.write(text + "\n")
+            api.run(args.plan, args.state, args.run_id, dry_run=True, out=sys.stdout,
+                    redact_output=False, _validate_run_id=False)
             return
-        lock_key = "run-" + hashlib.sha256(str(args.state.resolve()).encode()).hexdigest()
-        with file_lock(lock_key):
-            run = Run(args.plan, args.state, args.run_id)
-            rc = run.execute(args.notify_agent, out=sys.stdout)
-    except GitError as exc:
-        sys.stderr.write(f"{exc}\n")
-        sys.exit(1)
-    except (OSError, ValueError, KeyError, TypeError, ProfileError) as exc:
-        sys.stderr.write(f"run: {exc}\n")
-        sys.exit(2)
-    sys.exit(rc)
+        api.run(args.plan, args.state, args.run_id,
+                notify_agent=args.notify_agent, out=sys.stdout,
+                redact_output=False, _validate_run_id=False)
+    except api.LiteOrcheError as exc:
+        if exc.code in ('run_error', 'timeout', 'waiting_for_approval', 'approval_submitted',
+                        'approval_unavailable') and exc.result is not None:
+            sys.exit(exc.exit_code)
+        if exc.code == 'git_error':
+            sys.stderr.write(f"{exc.message}\n")
+        else:
+            sys.stderr.write(f"run: {exc.message}\n")
+        sys.exit(exc.exit_code)
+    sys.exit(0)

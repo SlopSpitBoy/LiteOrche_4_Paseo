@@ -204,6 +204,49 @@ Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `env`. Plan op
 - `peek FILE [--start 1] [--lines 200]` returns numbered UTF-8 text. `ask --run-id RUN_ID --provider PROFILE --question TEXT` accepts `@file`, `--cwd`, `--thinking`, `--timeout` (180 seconds). It requests `file:line` evidence and an `Unverified:` line.
 - Low-level: `launch --run-id RUN_ID --title TITLE --provider PROFILE --brief-file FILE`, `send ID --brief-file FILE`, `wait ID [--timeout 540]`, `snapshot FILE`, `check-files --snapshot FILE --allow PATH... [--require-change] [--no-commit]`. See each command's `--help` for options.
 
+### JSON output
+
+Add `--json` to `ask`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply` or `cancel`. stdout is always exactly one JSON object (plus newline); progress and errors for humans go to stderr. Exit codes match the text commands (`0` success, `1` failed/input needed, `2` invalid request, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout). The envelope has `schema_version` (1), `ok`, `command`, `exit_code`, `result` and `error` (`null` or `{code, message}`).
+
+```bash
+python3 "$H" inspect "$ID" --json
+# {"schema_version": 1, "ok": true, "command": "inspect", "exit_code": 0,
+#  "result": {"worker_id": "w...", "status": "COMPLETED", ...}, "error": null}
+```
+
+JSON results are not truncated at 3 KB. Secret values from step environments and the API `env` overlay, including those saved with a worker by earlier calls, are redacted in JSON/API results, error messages and `--json` stderr, before any shortening; identifiers and paths are left intact. State, event and launch files keep the original data, and output without `--json` is not additionally redacted. Values are masked in literal, JSON and repr form (any nesting depth, quote style or line-break spelling) by comparing literal, decoded and backslash-free views; secrets shorter than 4 characters after outer line breaks and surrounding whitespace are removed are not masked, secrets that shrink below 4 characters in a normalized view are matched only literally, and values a worker transforms otherwise (for example base64, encryption, splitting) cannot be recognized. When a run stops for input but the request is already answered or closed, `error.code` is `approval_submitted` or `approval_unavailable` instead of `waiting_for_approval`.
+
+### Python API
+
+`import liteorche` exposes `ask`, `run`, `run_parallel`, `wait`, `inspect`, `reply`, `approve`, `cancel`, `merge` and `clean`. Each call returns the same dict as the matching `--json` command's `result` and raises `LiteOrcheError` (or a subclass) on failure with `code`, `message`, `exit_code` and `result`. `run`/`run_parallel` accept a plan path or dict plus a state path; `ask` generates and returns `run_id` when omitted; all calls accept `home` and `env` (and `ask` accepts `cwd`) for explicit isolation without changing global state, and path arguments accept `str` or `Path`. `env` is merged over the current environment at execution time for locating state and profiles (`LITEORCHE_HOME`, or `HOME`/`USERPROFILE` for the default location), provider lookup by `PATH` in both parent and supervisor, and worker/verify/setup commands, without mutating `os.environ` (the engine's own Git checks always use the current process environment); launch records store only the passed overlay values, and an explicit `home` wins over both and is passed to children as `LITEORCHE_HOME`. A relative `home` or `LITEORCHE_HOME` in `env` is resolved against the caller's current directory; `env` names and values must be strings. The API is safe to call from threads for different workers.
+
+A skill install does not put the package on Python's import path: add the installed `skills/orche/scripts` folder to `sys.path` (first lines below) or `PYTHONPATH`, or install it with `pip install .` from a repository checkout.
+
+```python
+import sys
+from pathlib import Path
+
+# Not needed after `pip install .`
+sys.path.insert(0, str(Path.home() / ".agents/skills/orche/scripts"))
+
+import liteorche
+from liteorche.api import LiteOrcheError
+
+try:
+    result = liteorche.ask("Where is the CLI entry point?", provider="codex",
+                           cwd=".")  # the repository to inspect
+except LiteOrcheError as exc:
+    if exc.code == "waiting_for_approval":
+        pending = exc.result["pending"]
+        liteorche.approve(pending["worker_id"], pending["attempt_id"],
+                          pending["request_id"], "deny")
+        liteorche.wait(pending["worker_id"])
+        result = liteorche.reply(pending["worker_id"])
+    else:
+        raise
+print(result["reply"])
+```
+
 ## Folder Structure
 
 - `skills/orche/SKILL.md` — The orchestration skill instructions

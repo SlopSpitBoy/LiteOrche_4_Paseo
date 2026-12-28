@@ -19,6 +19,8 @@ import json
 import os
 from pathlib import Path
 
+from .platform_compat import env_value, expand_user
+
 HOME_ENV = "LITEORCHE_HOME"
 GLOBAL_FILENAME = "profiles.json"
 LOCAL_FILENAME = ".liteorche.json"
@@ -115,10 +117,11 @@ class ProfileSecurityError(ProfileError):
 
 def default_home():
     """Return the liteorche state home (``LITEORCHE_HOME`` or ``~/.liteorche``)."""
-    env = os.environ.get(HOME_ENV)
+    env = env_value(os.environ, HOME_ENV)
     if env:
-        return Path(env).expanduser()
-    return Path.home() / ".liteorche"
+        return Path(expand_user(env, os.environ))
+    home = expand_user('~', os.environ)
+    return Path(home) / ".liteorche"
 
 
 def _resolve_home(home):
@@ -460,7 +463,7 @@ AUTH_HINTS = {
 
 def auth_hint(provider, env=None):
     keys, filename = AUTH_HINTS[provider]
-    if any((env or {}).get(key) or os.environ.get(key) for key in keys):
+    if any(env_value(env or {}, key) or env_value(os.environ, key) for key in keys):
         return 'environment present'
     if (Path.home() / filename).is_file():
         return 'credentials file present'

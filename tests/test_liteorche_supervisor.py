@@ -575,6 +575,29 @@ print(json.dumps({'kind': 'completed'}), flush=True)
         self.assertEqual(final['last_message'],
                          'a=[REDACTED] b=[REDACTED] c=maxvalue d=bypassvalue e=nodevalue')
 
+    def test_pem_key_ending_newline_keeps_id_line_in_saved_data(self):
+        key = ('-----BEGIN PRIVATE KEY-----\n'
+               'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n'
+               '-----END PRIVATE KEY-----\n')
+        script = self._write('pem_key.py', '''
+import json, os, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'message',
+                  'text': os.environ['API_KEY'] + '\\nID: S1\\nStatus: done'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'pem-key', poll_interval=0.02,
+                               profile_env={'API_KEY': key})
+        self.assertEqual(final['status'], COMPLETED)
+        self.assertEqual(final['last_message'], '[REDACTED]\nID: S1\nStatus: done')
+        events = [e['data']['text'] for e in self.store.read_events()
+                  if e['type'] == 'MESSAGE']
+        self.assertEqual(events, ['[REDACTED]\nID: S1\nStatus: done'])
+        saved = self.store.events_path.read_text(encoding='utf-8')
+        self.assertNotIn('BEGIN PRIVATE KEY', saved)
+        self.assertNotIn('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC', saved)
+
     def test_single_pass_redaction_does_not_corrupt_short_secret(self):
         script = self._write('short_secret.py', '''
 import json, sys

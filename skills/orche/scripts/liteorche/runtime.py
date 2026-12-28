@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import re
 
-from .platform_compat import acquire_lock, atomic_write_json, resolve_safe_executable
+from .platform_compat import (acquire_lock, atomic_write_json, env_value, expand_user,
+                              resolve_safe_executable)
 from .profiles import ProfileError, resolve_profile
 from .providers import ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
 
@@ -25,13 +26,32 @@ CRASHED = 'CRASHED'
 TERMINAL_STATES = frozenset((COMPLETED, FAILED, CANCELLED, CRASHED, RETRY_WITH_APPROVAL))
 
 
+class ScopedHome:
+    """Internal carrier for a home path plus an explicit environment mapping."""
+
+    def __init__(self, home=None, env=None):
+        self.home = home
+        self.env = env
+
+
 def runtime_root(root=None, *, home=None, env=None):
     if root is None:
+        if isinstance(home, ScopedHome):
+            if env is None:
+                env = home.env
+            home = home.home
         environ = os.environ if env is None else env
-        root = environ.get('LITEORCHE_HOME')
-        if not root:
-            root = os.path.join(os.fspath(home), '.liteorche') if home is not None else '~/.liteorche'
-    return Path(root).expanduser()
+        if home is not None:
+            root = os.path.join(expand_user(home, environ), '.liteorche')
+        else:
+            configured = env_value(environ, 'LITEORCHE_HOME')
+            if configured:
+                root = configured
+            else:
+                user_home = expand_user('~', environ)
+                root = os.path.join(user_home, '.liteorche')
+        return Path(expand_user(root, environ))
+    return Path(expand_user(root, os.environ if env is None else env))
 
 
 def is_read_only(spec):
@@ -122,7 +142,7 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         cmd = adapter.build_launch_cmd(prompt, **options)
     exe = profile.get('executable') or cmd[0]
     try:
-        cmd[0] = resolve_safe_executable(exe, cwd=cwd)
+        cmd[0] = resolve_safe_executable(exe, cwd=cwd, env=env)
     except TypeError:
         # Compatibility with single-arg mocks of resolve_safe_executable.
         cmd[0] = resolve_safe_executable(exe)
@@ -151,6 +171,20 @@ def _component(value):
 def _read_json(path):
     with path.open(encoding='utf-8') as stream:
         return json.load(stream)
+
+
+def read_record(path):
+    """A request record, or None if it is missing, unreadable or malformed."""
+    try:
+        record = _read_json(path)
+    except (OSError, ValueError):
+        return None
+    valid = (isinstance(record, dict) and 'attempt_id' in record
+             and isinstance(record.get('consumed'), bool) and isinstance(record.get('data'), dict)
+             and all(isinstance(record.get(key), str) for key in ('run_id', 'worker_id', 'req_id'))
+             # Paths are built from the expected ID, so this also rejects another request's.
+             and path.name == 'perm-' + record['req_id'] + '.req.json')
+    return record if valid else None
 
 
 class WorkerStore:
@@ -267,17 +301,42 @@ class WorkerStore:
             atomic_write_json(req, dict(binding, data=data, consumed=False,
                                         raw_request_id=data.get('raw_request_id', req_id)))
 
-    def write_permission_response(self, req_id, decision, updated_input=None, *, attempt_id):
+    def write_permission_response(self, req_id, decision, updated_input=None, *, attempt_id,
+                                  reject_expired=False):
         with acquire_lock(self._control_lock, blocking=True):
             binding = self._binding(req_id)
             if attempt_id != binding['attempt_id']:
                 raise ValueError('Permission attempt mismatch')
             req, res = self._paths(binding)
-            request = _read_json(req)
+            request = read_record(req)
+            if request is None:
+                raise ValueError('Permission request is no longer pending')
             self._validate(request, binding)
             if request['consumed'] or res.exists():
                 raise FileExistsError('Permission already answered')
+            if reject_expired and request.get('expired'):
+                raise ValueError('Permission request expired')
             atomic_write_json(res, dict(binding, decision=decision, updated_input=updated_input))
+
+    def expire_permission(self, req_id):
+        """Close an unanswered request. False means an answer was published first."""
+        with acquire_lock(self._control_lock, blocking=True):
+            binding = self._binding(req_id)
+            req, res = self._paths(binding)
+            if res.exists():
+                return False
+            request = _read_json(req)
+            self._validate(request, binding)
+            atomic_write_json(req, dict(request, expired=True, decision='deny'))
+            return True
+
+    def published_response(self, req_id):
+        """Read a published answer without recording anything. Raises if there is none."""
+        with acquire_lock(self._control_lock, blocking=True):
+            binding = self._binding(req_id)
+            response = _read_json(self._paths(binding)[1])
+            self._validate(response, binding)
+            return response
 
     def consume_permission_response(self, req_id):
         with acquire_lock(self._control_lock, blocking=True):
@@ -292,6 +351,7 @@ class WorkerStore:
             response = _read_json(res)
             self._validate(response, binding)
             # Mark first so a crash during cleanup cannot replay an approval.
-            atomic_write_json(req, dict(request, consumed=True))
+            atomic_write_json(req, dict(request, consumed=True,
+                                        decision=response.get('decision')))
             res.unlink()
             return response

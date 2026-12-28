@@ -7,31 +7,49 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
 
 from . import runtime as rt
 from .git_checks import GitError
-from .platform_compat import atomic_write_json, is_locked
+from .platform_compat import (atomic_write_json, clean_env, env_value, is_locked, merge_env,
+                              run_process_group)
 from .profiles import ProfileError
 
 
 class ParallelRun:
-    def __init__(self, plan_path, state_path, run_id=None, max_parallel=None, timeout=None):
-        self.plan_path = Path(plan_path).resolve()
+    def __init__(self, plan_path, state_path, run_id=None, max_parallel=None, timeout=None,
+                 *, home=None, env=None, process_env=None):
+        self.home = home
+        self.env = env
+        self.process_env = process_env
+        # Identity unless the caller's output must hide secrets; applied before shortening.
+        self.scrub = lambda text, mask_trailing=False, reason=False: text
+        self.reason_scrub = lambda sid, row, value: value
         self.state_path = Path(state_path).resolve()
-        try:
-            raw = self.plan_path.read_bytes()
-        except OSError as exc:
-            raise orch.RunError(f"cannot read plan: {exc}", code=2)
-        self.plan_digest = hashlib.sha256(raw).hexdigest()
-        try:
-            plan = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise orch.RunError(f"invalid plan JSON: {exc}", code=2)
+        if isinstance(plan_path, dict):
+            self.plan_path = None
+            plan = plan_path
+            try:
+                raw = json.dumps(plan, ensure_ascii=False, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+            except (TypeError, ValueError) as exc:
+                raise orch.RunError(f"invalid plan JSON: {exc}", code=2)
+        else:
+            self.plan_path = Path(plan_path).resolve()
+            try:
+                raw = self.plan_path.read_bytes()
+            except OSError as exc:
+                raise orch.RunError(f"cannot read plan: {exc}", code=2)
+            try:
+                plan = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise orch.RunError(f"invalid plan JSON: {exc}", code=2)
         if not isinstance(plan, dict):
             raise orch.RunError("plan must be a JSON object", code=2)
+        self.plan_digest = hashlib.sha256(raw).hexdigest()
 
         cwd = plan.get("cwd")
         if not isinstance(cwd, str) or not cwd.strip():
@@ -53,7 +71,14 @@ class ParallelRun:
         if not isinstance(self.branch_prefix, str) or not self.branch_prefix.strip():
             raise orch.RunError("branch_prefix must be a non-empty string", code=2)
         wt_root = plan.get("worktree_root")
-        self.worktree_root = Path(wt_root).resolve() if wt_root else None
+        if wt_root:
+            self.worktree_root = Path(wt_root).resolve()
+        elif home is not None:
+            self.worktree_root = rt.runtime_root(home=home, env=env).resolve() / "worktrees"
+        elif env is not None and env_value(env, "LITEORCHE_HOME"):
+            self.worktree_root = rt.runtime_root(env=env).resolve() / "worktrees"
+        else:
+            self.worktree_root = None
 
         self.default_timeout = timeout
         if timeout is not None and (not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0):
@@ -102,8 +127,14 @@ class ParallelRun:
                     raise orch.RunError(f"step {sid}: setup_cmd must be a string or list", code=2)
             step["setup_cmd"] = setup_cmd
             env = step.get("env")
-            if env is not None and not isinstance(env, dict):
-                raise orch.RunError(f"step {sid}: env must be an object", code=2)
+            if env is not None:
+                if not isinstance(env, dict):
+                    raise orch.RunError(f"step {sid}: env must be an object", code=2)
+                for key, value in env.items():
+                    if not isinstance(value, str):
+                        raise orch.RunError(
+                            f"step {sid}: Unsafe environment key or value: {key!r}",
+                            code=2)
             step["env"] = env
             if "no_commit" in step:
                 if not isinstance(step["no_commit"], bool):
@@ -111,7 +142,6 @@ class ParallelRun:
             else:
                 step["no_commit"] = True
             self.steps.append(step)
-
         if self.state_path.exists():
             try:
                 self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -138,6 +168,9 @@ class ParallelRun:
             self.state.setdefault("cleaned_steps", [])
             for step in self.steps:
                 self.state["steps"].setdefault(step["step_id"], self._new_row())
+            for row in self.state["steps"].values():
+                for key, value in self._new_row().items():
+                    row.setdefault(key, value)
         else:
             self.run_id = run_id or f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}"
             self.base_sha = orch.git_head(cwd=self.repo_root)
@@ -156,6 +189,10 @@ class ParallelRun:
                 "merged_steps": [],
                 "cleaned_steps": [],
             }
+        self._step_errors = {}
+        self._step_changes = {}
+        self.last_output = ""
+        self.failure_detail = ""
 
     @staticmethod
     def _new_row():
@@ -164,6 +201,8 @@ class ParallelRun:
             "agent_id": "",
             "worker_id": "",
             "attempt_id": "",
+            "impl_worker_id": "",
+            "impl_attempt_id": "",
             "worktree_path": "",
             "branch": "",
             "setup_done": False,
@@ -171,6 +210,45 @@ class ParallelRun:
             "archived": False,
             "error": "",
         }
+
+    def _rt_kwargs(self):
+        opts = {}
+        if self.home is not None:
+            opts['home'] = self.home
+        if self.env is not None:
+            opts['env'] = self.env
+        return opts
+
+    def _dispatch_kwargs(self):
+        opts = {}
+        if self.home is not None:
+            opts['home'] = self.home
+        if self.env is not None:
+            opts['runtime_env'] = self.env
+        return opts
+
+    def _child_env(self, step_env=None):
+        if self.process_env is None:
+            return step_env
+        return merge_env(self.process_env, step_env)
+
+    def _run_setup(self, wt, wt_info, setup_cmd, env, timeout):
+        if self.process_env is None:
+            return wt.run_setup(wt_info, setup_cmd, env=env, timeout=timeout)
+        injected = wt.build_worktree_env(wt_info)
+        extra = {key: value for key, value in (env or {}).items() if key not in injected}
+        overrides = merge_env(self.process_env, wt.build_worktree_env(wt_info, extra))
+        variables = clean_env(overrides=overrides)
+        try:
+            result = run_process_group(setup_cmd, cwd=wt_info['path'], env=variables,
+                                       timeout=timeout, combine_output=True)
+        except subprocess.TimeoutExpired as exc:
+            raise wt.WorktreeError(f'Setup timed out after {timeout}s') from exc
+        except (OSError, ValueError) as exc:
+            raise wt.WorktreeError(f'Setup failed: {exc}') from exc
+        if result.returncode:
+            raise wt.WorktreeError(f'Setup failed ({result.returncode}): {result.stdout}')
+        return {'ran': True, 'returncode': 0, 'output': result.stdout}
 
     def save(self):
         orch.atomic_write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=2))
@@ -199,7 +277,7 @@ class ParallelRun:
                 self._planned_branch(step["step_id"]),
                 setup or "-",
             ]))
-        text = orch.cap_output("\n".join(lines), orch.OUTPUT_LIMIT)
+        text = orch.cap_output(self.scrub("\n".join(lines)), orch.OUTPUT_LIMIT)
         sink = out if out is not None else emit
         if sink is not None:
             orch._emit(sink, text)
@@ -233,6 +311,9 @@ class ParallelRun:
         try:
             wt_info = self._worktree_for(sid)
             if wt_info is None:
+                core_home = (rt.ScopedHome(self.home, self.env)
+                             if self.process_env is not None and self.env is not None
+                             else self.home)
                 wt_info = wt.create_worktree(
                     self.repo_root,
                     self.run_id,
@@ -240,6 +321,7 @@ class ParallelRun:
                     self.base_sha,
                     worktree_root=self.worktree_root,
                     branch_prefix=self.branch_prefix,
+                    home=core_home,
                 )
                 self.state["worktrees"].append(wt_info)
                 row["worktree_path"] = str(wt_info.get("path", ""))
@@ -247,14 +329,16 @@ class ParallelRun:
                 self.save()
             env = wt.build_worktree_env(wt_info, step.get("env"))
             if step.get("setup_cmd") is not None and not row.get("setup_done"):
-                setup_res = wt.run_setup(
-                    wt_info, step["setup_cmd"], env=env, timeout=step["timeout"]
+                setup_res = self._run_setup(
+                    wt, wt_info, step["setup_cmd"], env, step["timeout"]
                 )
                 if isinstance(setup_res, dict) and (
                     setup_res.get("ok") is False or setup_res.get("returncode", 0) != 0
                 ):
                     msg = setup_res.get("error") or setup_res.get("stderr") or "setup_cmd failed"
-                    row.update(status="FAILED", error=str(msg)[:300])
+                    msg = str(msg)
+                    self._step_errors[sid] = msg
+                    row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
                     self.save()
                     return
                 row["setup_done"] = True
@@ -269,56 +353,72 @@ class ParallelRun:
                 thinking=step.get("thinking"),
             )
             prompt = self._write_brief(sid, step["brief"]).read_text(encoding="utf-8")
-            orch.dispatch(self.run_id, spec, prompt, row, self.save, key="agent_id", phase="impl", env=env)
+            orch.dispatch(self.run_id, spec, prompt, row, self.save, key="agent_id",
+                          phase="impl", env=self._child_env(env), **self._dispatch_kwargs())
         except GitError as exc:
-            row.update(status="FAILED", error=str(exc)[:300])
+            msg = str(exc)
+            self._step_errors[sid] = msg
+            row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
             self.save()
             raise
         except (wt.WorktreeError, ProfileError, OSError, ValueError,
                 KeyError, TypeError) as exc:
-            row.update(status="FAILED", error=str(exc)[:300])
+            msg = str(exc)
+            self._step_errors[sid] = msg
+            row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
             self.save()
 
     def _observe_step(self, step, row):
         sid = step["step_id"]
         try:
-            store = orch.recover(self.run_id, row)
+            store = orch.recover(self.run_id, row, **self._rt_kwargs())
             state = orch.current(store, row)
         except (OSError, ValueError, KeyError) as exc:
-            row.update(status="FAILED", error=str(exc)[:300])
+            msg = str(exc)
+            self._step_errors[sid] = msg
+            row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
             self.save()
             return
         status = state["status"]
         if status in orch.INPUT:
-            row.update(status="NEEDS_INPUT", error=orch.permission_summary(store, state))
+            row.update(status="NEEDS_INPUT", error=orch.permission_summary(store, state, self.scrub))
             self.save()
         elif status == rt.COMPLETED:
             agent_id = row.get("agent_id") or row.get("worker_id")
-            text = orch.extract_reply(agent_id, 60)
-            row["reply_summary"] = "\n".join(text.splitlines()[:8])[:800]
-            ok, reason = orch.matches_expected(text, sid, "impl")
+            text = orch.extract_reply(agent_id, 60, **self._rt_kwargs())
+            row["reply_summary"] = "\n".join(self.scrub(text, reason=True).splitlines()[:8])[:800]
+            ok, reason = orch.matches_expected(text, sid, "impl", self.scrub)
             if ok:
                 token = next(
                     (m[1] for line in orch.clean_lines(text) if (m := orch.STATUS_LINE_RE.match(line))), ""
                 ).lower().rstrip(".").strip()
                 if token in ("완료", "done"):
                     try:
-                        _, rc, error = orch.check_files(
+                        changed, rc, error = orch.check_files(
                             {'git': True, 'head': self.base_sha}, step['allow'],
-                            step['no_commit'], False, cwd=row['worktree_path'],
-                            env=step.get('env'))
+                            step['no_commit'], False, cwd=row['worktree_path'])
                     except GitError as exc:
-                        row.update(status='FAILED', error=str(exc)[:300])
+                        msg = str(exc)
+                        self._step_errors[sid] = msg
+                        row.update(status='FAILED', error=self.scrub(msg, reason=True)[:300])
                         self.save()
                         raise
-                    row.update(status='FAILED' if rc else 'DONE', error=error)
-                    row["archived"], _ = orch.archive_quietly(agent_id)
+                    self._step_changes[sid] = list(changed)
+                    error = str(error or '')
+                    if error:
+                        self._step_errors[sid] = error
+                    row.update(status='FAILED' if rc else 'DONE', error=self.scrub(error))
+                    row["archived"], _ = orch.archive_quietly(agent_id, **self._rt_kwargs())
                 else:
-                    row.update(status="FAILED", error=token or "blocked")
+                    token = token or "blocked"
+                    self._step_errors[sid] = token
+                    row.update(status="FAILED", error=self.scrub(token, reason=True))
             else:
-                row.update(status="FAILED", error=reason[:300])
+                self._step_errors[sid] = reason
+                row.update(status="FAILED", error=self.scrub(reason, reason=True)[:300])
             self.save()
         elif status in rt.TERMINAL_STATES:
+            self._step_errors[sid] = status
             row.update(status="FAILED", error=status)
             self.save()
         elif row['status'] == 'NEEDS_INPUT':
@@ -329,7 +429,7 @@ class ParallelRun:
         if not row.get('worker_id'):
             return True
         try:
-            store = orch.recover(self.run_id, row)
+            store = orch.recover(self.run_id, row, **self._rt_kwargs())
             deadline = time.monotonic() + 3
             while is_locked(store.lock_path) and time.monotonic() < deadline:
                 time.sleep(.05)
@@ -372,11 +472,13 @@ class ParallelRun:
                 self._observe_step(step, row)
                 if row['status'] in ('launching', 'RUNNING') and time.time() >= row['started_at_epoch'] + step['timeout']:
                     timed_out = True
-                    orch.cancel_worker(orch.recover(self.run_id, row))
+                    orch.cancel_worker(orch.recover(self.run_id, row, **self._rt_kwargs()))
                     if not self._stopped(row):
+                        self.failure_detail = 'Timeout; worker stop not confirmed'
                         row['error'] = 'Timeout; worker stop not confirmed'
                         self.save()
                         return 124
+                    self._step_errors[sid] = 'Timeout'
                     row.update(status='FAILED', error='Timeout')
                     self.save()
                 if row['status'] not in live:
@@ -409,7 +511,9 @@ class ParallelRun:
                         paths = (set(snapshot_info['changed_files'])
                                  | orch.staged_entries(cwd=root).keys())
                     except GitError as exc:
-                        rows[sid].update(status='FAILED', error=str(exc)[:300])
+                        msg = str(exc)
+                        self._step_errors[sid] = msg
+                        rows[sid].update(status='FAILED', error=self.scrub(msg, reason=True)[:300])
                         self.save()
                         raise
                     outside = sorted(p for p in paths if os.path.normpath(p) not in allowed)
@@ -419,11 +523,14 @@ class ParallelRun:
                     prediction['worktrees'].update({sid: saved[sid] for sid in merged})
                     del self.state['merged_snapshots']
                 self.state['prediction'] = prediction
-            except GitError:
+            except GitError as exc:
+                self.failure_detail = str(exc)
                 self.save()
                 raise
             except Exception as exc:
-                self.state['prediction'] = {'error': str(exc)[:300] or type(exc).__name__}
+                msg = str(exc)
+                self.failure_detail = msg or type(exc).__name__
+                self.state['prediction'] = {'error': self.scrub(msg, reason=True)[:300] or type(exc).__name__}
         elif not active:
             self.state['prediction'] = {'error': 'Worker stop not confirmed'}
 
@@ -440,7 +547,10 @@ class ParallelRun:
             if row.get("branch"):
                 parts.append(row["branch"])
             if row.get("error"):
-                parts.append(row["error"])
+                reason = row["error"]
+                if sid not in self._step_errors:
+                    reason = self.reason_scrub(sid, row, reason)
+                parts.append(self.scrub(reason, mask_trailing=True, reason=True))
             lines.append(" ".join(parts))
             if row['status'] == 'FAILED' and row.get('worktree_path'):
                 lines.append(f"Inspect failed worktree: {row['worktree_path']}. "
@@ -450,7 +560,8 @@ class ParallelRun:
         pred = self.state.get("prediction")
         if isinstance(pred, dict):
             if pred.get("error"):
-                lines.append(f"PREDICTION: error ({pred['error']})")
+                lines.append(f"PREDICTION: error "
+                             f"({self.scrub(pred['error'], mask_trailing=True)})")
             elif pred.get("conflicts"):
                 lines.append(f"PREDICTION: {len(pred['conflicts'])} conflict(s)")
             else:
@@ -458,8 +569,12 @@ class ParallelRun:
 
         lines.append(f"NEXT: merge --state {self.state_path} --approve [--commit] [--step <id>]")
         lines.append(f"      clean --state {self.state_path} --approve [--force] [--step <id>]")
+        output = "\n".join(lines)
+        self.last_output = output
+        if timed_out and not self.failure_detail:
+            self.failure_detail = 'Timeout'
         text = orch.cap_output(
-            "\n".join(lines), orch.OUTPUT_LIMIT,
+            self.scrub(output), orch.OUTPUT_LIMIT,
             self.state_path.with_name(self.state_path.name + ".log"),
         )
         sink = out if out is not None else emit
@@ -486,81 +601,62 @@ def _load_parallel_state(state_path):
 
 
 def _parallel_lock(path):
-    return orch.file_lock('run-parallel-' + hashlib.sha256(str(path.resolve()).encode()).hexdigest())
+    return orch.file_lock('run-parallel-' + hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest())
 
 
 def cmd_run_parallel(args):
+    from . import api
     try:
         if args.dry_run:
-            text = ParallelRun(args.plan, args.state, args.run_id,
-                               args.max_parallel, args.timeout).dry_run()
-            if isinstance(text, str):
-                sys.stdout.write(text + "\n")
+            api.run_parallel(args.plan, args.state, args.run_id, args.max_parallel,
+                             args.timeout, dry_run=True, out=sys.stdout,
+                             redact_output=False, _validate_run_id=False)
             return
-        with _parallel_lock(args.state):
-            run = ParallelRun(args.plan, args.state, args.run_id, args.max_parallel, args.timeout)
-            rc = run.execute(args.timeout, out=sys.stdout)
-    except orch.RunError as exc:
-        sys.stderr.write(f"run-parallel: {exc}\n")
-        sys.exit(exc.code)
-    except GitError as exc:
-        sys.stderr.write(f"{exc}\n")
-        sys.exit(1)
-    except (OSError, ValueError, KeyError, TypeError, ProfileError) as exc:
-        sys.stderr.write(f"run-parallel: {exc}\n")
-        sys.exit(2)
-    sys.exit(rc)
+        api.run_parallel(args.plan, args.state, args.run_id, args.max_parallel,
+                         args.timeout, out=sys.stdout, redact_output=False,
+                         _validate_run_id=False)
+    except api.LiteOrcheError as exc:
+        if exc.code in ('run_error', 'timeout', 'waiting_for_approval', 'approval_submitted',
+                        'approval_unavailable') and exc.result is not None:
+            sys.exit(exc.exit_code)
+        if exc.code == 'git_error':
+            sys.stderr.write(f"{exc.message}\n")
+        else:
+            sys.stderr.write(f"run-parallel: {exc.message}\n")
+        sys.exit(exc.exit_code)
+    sys.exit(0)
 
 
 def cmd_merge(args):
+    from . import api
     try:
-        wt = orch._require_worktrees()
-        with _parallel_lock(args.state):
-            state_path, state = _load_parallel_state(args.state)
-            result = wt.merge_worktrees(
-                Path(state['repo_root']), state, approve=args.approve, commit=args.commit,
-                step_ids=args.step, save=lambda: atomic_write_json(state_path, state),
-            )
-            if result.get('merged_steps'):
-                orch.atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2))
+        result = api.merge(args.state, approve=args.approve, commit=args.commit,
+                           step_ids=args.step, legacy=True)
         sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
-    except orch.RunError as exc:
-        sys.stderr.write(f"merge: {exc}\n")
-        sys.exit(exc.code)
-    except GitError as exc:
-        sys.stderr.write(f"{exc}\n")
-        sys.exit(1)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-        sys.stderr.write(f"merge: {exc}\n")
-        sys.exit(2)
+    except api.LiteOrcheError as exc:
+        if exc.code == 'git_error':
+            sys.stderr.write(f"{exc.message}\n")
+        else:
+            sys.stderr.write(f"merge: {exc.message}\n")
+        sys.exit(exc.exit_code)
 
 
 def cmd_clean(args):
+    from . import api
     try:
-        wt = orch._require_worktrees()
-        with _parallel_lock(args.state):
-            state_path, state = _load_parallel_state(args.state)
-            result = wt.clean_worktrees(
-                Path(state['repo_root']), state, approve=args.approve, force=args.force,
-                step_ids=args.step, save=lambda: atomic_write_json(state_path, state),
-            )
-            if result.get('cleaned'):
-                state['last_clean'] = result
-                orch.atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2))
+        result = api.clean(args.state, approve=args.approve, force=args.force,
+                           step_ids=args.step, legacy=True)
         sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
-    except orch.RunError as exc:
-        sys.stderr.write(f"clean: {exc}\n")
-        sys.exit(exc.code)
-    except GitError as exc:
-        sys.stderr.write(f"{exc}\n")
-        sys.exit(1)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-        sys.stderr.write(f"clean: {exc}\n")
-        sys.exit(2)
+    except api.LiteOrcheError as exc:
+        if exc.code == 'git_error':
+            sys.stderr.write(f"{exc.message}\n")
+        else:
+            sys.stderr.write(f"clean: {exc.message}\n")
+        sys.exit(exc.exit_code)
 
 
 # Import after definitions because orchestration re-exports this module's commands.
