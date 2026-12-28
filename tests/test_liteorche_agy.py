@@ -201,6 +201,21 @@ class AgyRuntimeTests(unittest.TestCase):
                     prepare_launch(self.store, 'a', 'task', spec,
                                    profile=self.profile(args=args, allow_dangerous=True))
 
+    def test_shell_commands_are_discouraged(self):
+        with patch('liteorche.runtime.resolve_safe_executable', return_value=sys.executable):
+            spec = dict(provider='agy', cwd=str(self.root))
+            cases = ((dict(spec, read_only=True), None, {}, True),
+                     (spec, None, {}, True),
+                     (spec, 'previous', {}, True),
+                     (spec, None, dict(mode='auto', allow_dangerous=True), False))
+            for case, session, extra, expected in cases:
+                with self.subTest(session=session, extra=extra, spec=case):
+                    cmd = prepare_launch(self.store, 'a', 'task', case, session,
+                                         profile=self.profile(**extra))['cmd']
+                    prompt = cmd[cmd.index('--print') + 1]
+                    self.assertEqual('Do not run any shell' in prompt, expected)
+                    self.assertTrue(prompt.endswith('task'))
+
     def test_unsafe_args_and_dangerous_modes_rejected(self):
         with patch('liteorche.runtime.resolve_safe_executable', return_value=sys.executable):
             spec = dict(provider='agy', cwd=str(self.root), thinking='high')

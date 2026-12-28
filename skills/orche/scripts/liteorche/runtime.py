@@ -66,6 +66,14 @@ _AGY_SAFE_VALUE_OPTIONS = frozenset(('model', 'effort', 'print-timeout', 'log-fi
 _AGY_SAFE_BOOL_OPTIONS = frozenset(('disable-slash-commands', 'no-server', 'sandbox'))
 
 
+_AGY_NO_SHELL_NOTE = (
+    'Do not run any shell or terminal command: it will be denied and fail this task. '
+    'Use only the file tools. Skip any check that needs a command and say it was not run.\n\n')
+_AGY_WRITE_CHECK_NOTE = (
+    'If the reply format asks for verification, verify by reading the changed files: '
+    'report pass when they are correct, and state in Checks that no command was run.\n\n')
+
+
 def _agy_arg_modes(args):
     modes = []
     i = 0
@@ -255,6 +263,12 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
             or options.get('permission_mode') == 'bypassPermissions'
             or (provider == 'agy' and options.get('mode') == 'auto')):
         raise ProfileError('Dangerous permission mode requires global opt-in')
+    if provider == 'agy' and options['mode'] != 'auto':
+        # Headless agy denies shell commands, and any denial fails the whole worker.
+        note = _AGY_NO_SHELL_NOTE
+        if options['mode'] == 'accept-edits':
+            note += _AGY_WRITE_CHECK_NOTE
+        prompt = note + prompt
     try:
         if session:
             if not adapter.capabilities.supports_resume:
