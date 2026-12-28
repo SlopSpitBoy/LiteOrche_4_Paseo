@@ -205,13 +205,20 @@ def _predict(root, base_sha, worktrees, directory, fallback):
     env = _objects(root, directory)
     snapshots = {}
     conflicts = []
+    failed_steps = {}
     for item in worktrees:
         step, path = item['step_id'], Path(item['path'])
-        if step in snapshots or _common(path) != common:
-            raise WorktreeError(f'Duplicate step or unrelated repository: {step}')
-        tree = snapshot_worktree_tree(path, temp_dir=directory)
-        names = _text(root, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z',
-                      base, tree, '--', env=env).split('\0')[:-1]
+        if step in snapshots or step in failed_steps:
+            raise WorktreeError(f'Duplicate step: {step}')
+        try:
+            if _common(path) != common:
+                raise WorktreeError(f'Unrelated repository: {step}')
+            tree = snapshot_worktree_tree(path, temp_dir=directory)
+            names = _text(root, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z',
+                          base, tree, '--', env=env).split('\0')[:-1]
+        except (WorktreeError, OSError) as exc:
+            failed_steps[step] = str(exc) or type(exc).__name__
+            continue
         snapshots[step] = {'tree_sha': tree, 'changed_files': names,
                            'branch': item['branch'], 'path': str(path)}
 
@@ -246,10 +253,13 @@ def _predict(root, base_sha, worktrees, directory, fallback):
                     conflicts.append({'steps': [*previous, step], 'files': files,
                                       'detail': 'Combined three-way merge conflict.'})
         previous[step] = right
-    return {'method': 'fallback_overlap' if fallback else 'merge-tree', 'base_sha': base_sha,
-            'has_conflicts': bool(conflicts), 'conflicts': conflicts,
-            'predicted_tree_sha': merged, 'worktrees': snapshots,
-            'warning': 'Only changed path overlap was checked.' if fallback else ''}
+    result = {'method': 'fallback_overlap' if fallback else 'merge-tree', 'base_sha': base_sha,
+              'has_conflicts': bool(conflicts), 'conflicts': conflicts,
+              'predicted_tree_sha': merged, 'worktrees': snapshots,
+              'warning': 'Only changed path overlap was checked.' if fallback else ''}
+    if failed_steps:
+        result['failed'] = failed_steps
+    return result
 
 
 def predict_conflicts(repo_root: Path, base_sha: str, worktrees: list[dict], *,
@@ -260,9 +270,18 @@ def predict_conflicts(repo_root: Path, base_sha: str, worktrees: list[dict], *,
 
 def _selection(state, step_ids, *, merging=False):
     prediction = state.get('prediction') or state
-    records = prediction.get('worktrees') or state.get('worktrees', {})
+    records = prediction.get('worktrees') or {}
     if isinstance(records, list):
         records = {item['step_id']: item for item in records}
+    else:
+        records = dict(records)
+    if not merging:
+        extra = state.get('worktrees') or []
+        if isinstance(extra, list):
+            for item in extra:
+                sid = item.get('step_id')
+                if sid and sid not in records:
+                    records[sid] = dict(item)
     excluded = set(state.get('cleaned_steps', []))
     if merging:
         excluded.update(state.get('merged_steps', []))
@@ -323,6 +342,8 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
         for item in plan:
             _check_target(repo_root, item)
         current = _predict(repo_root, base, plan, directory, prediction.get('method') == 'fallback_overlap')
+        if current.get('failed'):
+            raise WorktreeError('Worktree snapshot failed: ' + ', '.join(sorted(current['failed'])))
         for item in plan:
             step = item['step_id']
             if current['worktrees'][step]['tree_sha'] != item.get('tree_sha'):

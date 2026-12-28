@@ -15,7 +15,7 @@ import time
 from . import runtime as rt
 from .git_checks import GitError
 from .platform_compat import (atomic_write_json, clean_env, env_value, is_locked, merge_env,
-                              run_process_group)
+                              redact, run_process_group, secret_values)
 from .profiles import ProfileError
 
 
@@ -126,6 +126,20 @@ class ParallelRun:
                 else:
                     raise orch.RunError(f"step {sid}: setup_cmd must be a string or list", code=2)
             step["setup_cmd"] = setup_cmd
+            verify_cmd = step.get("verify_cmd")
+            if verify_cmd is not None:
+                if isinstance(verify_cmd, str):
+                    if not verify_cmd.strip():
+                        raise orch.RunError(
+                            f"step {sid}: verify_cmd must not be empty", code=2)
+                elif isinstance(verify_cmd, list) and verify_cmd and all(
+                    isinstance(x, str) and x for x in verify_cmd
+                ):
+                    pass
+                else:
+                    raise orch.RunError(
+                        f"step {sid}: verify_cmd must be a string or list", code=2)
+            step["verify_cmd"] = verify_cmd
             env = step.get("env")
             if env is not None:
                 if not isinstance(env, dict):
@@ -207,6 +221,9 @@ class ParallelRun:
             "branch": "",
             "setup_done": False,
             "reply_summary": "",
+            "verify_rc": None,
+            "verify_output": "",
+            "verify_started": False,
             "archived": False,
             "error": "",
         }
@@ -262,7 +279,7 @@ class ParallelRun:
         lines = [
             f"PARALLEL RUN: {self.run_id} | repo: {self.repo_root} | "
             f"base_sha: {self.base_sha[:12]} | max_parallel: {self.max_parallel}",
-            "STEP | PROFILE | BRANCH | SETUP",
+            "STEP | PROFILE | BRANCH | SETUP | VERIFY",
         ]
         for step in self.steps:
             profile = step["provider"]
@@ -271,11 +288,15 @@ class ParallelRun:
             setup = step.get("setup_cmd")
             if isinstance(setup, list):
                 setup = " ".join(setup)
+            verify = step.get("verify_cmd")
+            if isinstance(verify, list):
+                verify = " ".join(verify)
             lines.append(" | ".join([
                 step["step_id"],
                 profile,
                 self._planned_branch(step["step_id"]),
                 setup or "-",
+                verify or "-",
             ]))
         text = orch.cap_output(self.scrub("\n".join(lines)), orch.OUTPUT_LIMIT)
         sink = out if out is not None else emit
@@ -368,6 +389,141 @@ class ParallelRun:
             row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
             self.save()
 
+    def _verify_secrets(self, step):
+        forms = set()
+        for env in (step.get('env'), self.process_env, self.env, os.environ):
+            if not isinstance(env, dict) and not hasattr(env, 'items'):
+                continue
+            for value in secret_values(env):
+                core = value.strip('\r\n')
+                if len(core.strip()) < 4:
+                    continue
+                forms.add(core)
+                stripped = core.strip()
+                if len(stripped) >= 4:
+                    forms.add(stripped)
+        forms.discard('')
+        return sorted(forms, key=len, reverse=True)
+
+    def _redact_verify_text(self, step, text, mask_trailing=False):
+        if text is None:
+            return ''
+        text = self.scrub(text, mask_trailing=mask_trailing)
+        secrets = self._verify_secrets(step)
+        if secrets:
+            text = redact(text, secrets, mask_trailing=mask_trailing)
+        return text
+
+    def _worktree_fingerprint(self, root):
+        snap = orch.snapshot(cwd=root)
+        raw = json.dumps(snap, ensure_ascii=False, sort_keys=True,
+                         separators=(',', ':')).encode('utf-8')
+        return hashlib.sha256(raw).hexdigest()
+
+    def _verify_step(self, step, row):
+        sid = step["step_id"]
+        if row.get("verify_rc") is not None:
+            self._after_verify(step, row, row.get('agent_id') or row.get('worker_id'))
+            return row.get("verify_rc")
+        if row.get("verify_started"):
+            msg = f"{sid} verify_cmd interrupted; refusing to rerun"
+            self._step_errors[sid] = msg
+            row.update(status='FAILED', error=self.scrub(msg, reason=True)[:300])
+            self.save()
+            return None
+        row["verify_started"] = True
+        row["status"] = "VERIFYING"
+        self.save()
+        wt_info = self._worktree_for(sid)
+        if wt_info is None:
+            wt_info = {'step_id': sid, 'path': row.get('worktree_path', ''),
+                       'branch': row.get('branch', ''), 'base_sha': self.base_sha}
+        wt_mod = orch._require_worktrees()
+        try:
+            env = wt_mod.build_worktree_env(wt_info, step.get('env'))
+        except wt_mod.WorktreeError as exc:
+            return self._finish_verify(step, row, 127, str(exc), wt_info.get('path', ''))
+        if self.process_env is not None:
+            env = merge_env(self.process_env, env)
+        cwd = row.get("worktree_path") or wt_info.get("path", "")
+        rc, output = orch.run_verify(step["verify_cmd"], cwd, step['timeout'], env=env)
+        return self._finish_verify(step, row, rc, output, cwd)
+
+    def _finish_verify(self, step, row, rc, output, cwd=''):
+        sid = step["step_id"]
+        output = self._redact_verify_text(step, output)
+        row["verify_rc"] = rc
+        row["verify_output"] = output
+        failed = rc != 0
+        if failed:
+            msg = f"{sid} verify_cmd failed (rc {rc}): {output[:200]}"
+            self._step_errors[sid] = msg
+            row.update(status='FAILED',
+                       error=self._redact_verify_text(step, msg, mask_trailing=True))
+        else:
+            try:
+                row["verify_sha256"] = self._worktree_fingerprint(
+                    cwd or row.get('worktree_path', ''))
+            except (GitError, OSError) as exc:
+                failed = True
+                msg = f"{sid} cannot fingerprint verified worktree: {exc}"
+                self._step_errors[sid] = msg
+                row.update(status='FAILED',
+                           error=self._redact_verify_text(step, msg, mask_trailing=True))
+        self.save()
+        self._after_verify(step, row, row.get('agent_id') or row.get('worker_id'),
+                           verify_failed=failed)
+        return rc
+
+    def _after_verify(self, step, row, agent_id, verify_failed=None):
+        sid = step["step_id"]
+        verify_cmd = step.get("verify_cmd")
+        if verify_failed is None:
+            verify_failed = row.get("verify_rc") != 0
+            if verify_failed:
+                msg = (row.get("error")
+                       or f"{sid} verify_cmd failed (rc {row['verify_rc']})")
+                self._step_errors[sid] = msg
+                row.update(status='FAILED', error=self.scrub(msg))
+        failed = verify_failed
+        if verify_cmd is not None:
+            try:
+                changed, rc, error = orch.check_files(
+                    {'git': True, 'head': self.base_sha}, step['allow'],
+                    step['no_commit'], False, cwd=row['worktree_path'])
+            except GitError as exc:
+                msg = str(exc)
+                self._step_errors[sid] = msg
+                row.update(status='FAILED',
+                           error=self.scrub(msg, reason=True)[:300])
+                self.save()
+                return
+            self._step_changes[sid] = list(changed)
+            error = str(error or '')
+            if rc:
+                failed = True
+                if error:
+                    self._step_errors[sid] = error
+                row.update(status='FAILED', error=self.scrub(error))
+            if not failed and row.get("verify_rc") == 0:
+                stored = row.get("verify_sha256")
+                if stored:
+                    try:
+                        current = self._worktree_fingerprint(row['worktree_path'])
+                    except (GitError, OSError) as exc:
+                        current = None
+                        msg = f"{sid} cannot fingerprint worktree: {exc}"
+                    else:
+                        msg = f"{sid} worktree content changed after verification"
+                    if current != stored:
+                        failed = True
+                        self._step_errors[sid] = msg
+                        row.update(status='FAILED', error=self.scrub(msg))
+        if not failed:
+            row.update(status='DONE', error='')
+            row["archived"], _ = orch.archive_quietly(agent_id, **self._rt_kwargs())
+        self.save()
+
     def _observe_step(self, step, row):
         sid = step["step_id"]
         try:
@@ -402,13 +558,29 @@ class ParallelRun:
                         self._step_errors[sid] = msg
                         row.update(status='FAILED', error=self.scrub(msg, reason=True)[:300])
                         self.save()
-                        raise
+                        return
                     self._step_changes[sid] = list(changed)
                     error = str(error or '')
-                    if error:
-                        self._step_errors[sid] = error
-                    row.update(status='FAILED' if rc else 'DONE', error=self.scrub(error))
-                    row["archived"], _ = orch.archive_quietly(agent_id, **self._rt_kwargs())
+                    if rc:
+                        if error:
+                            self._step_errors[sid] = error
+                        row.update(status='FAILED', error=self.scrub(error))
+                    else:
+                        verify_cmd = step.get("verify_cmd")
+                        if verify_cmd is None:
+                            row.update(status='DONE', error='')
+                            row["archived"], _ = orch.archive_quietly(
+                                agent_id, **self._rt_kwargs())
+                        elif row.get("verify_rc") is not None:
+                            self._after_verify(step, row, agent_id)
+                            return
+                        elif row.get("verify_started"):
+                            msg = f"{sid} verify_cmd interrupted; refusing to rerun"
+                            self._step_errors[sid] = msg
+                            row.update(status='FAILED',
+                                       error=self.scrub(msg, reason=True)[:300])
+                        else:
+                            row.update(status="VERIFY_PENDING", error="")
                 else:
                     token = token or "blocked"
                     self._step_errors[sid] = token
@@ -438,6 +610,22 @@ class ParallelRun:
             return status in rt.TERMINAL_STATES and not is_locked(store.lock_path)
         except (OSError, ValueError, KeyError):
             return False
+
+    def _fail_step(self, sid, message):
+        msg = str(message)
+        self._step_errors[sid] = msg
+        self.state['steps'][sid].update(
+            status='FAILED', error=self.scrub(msg, reason=True)[:300])
+        self.save()
+
+    def _check_worktree_git(self, item):
+        root = item.get('path')
+        if not root or not Path(root).is_dir():
+            raise GitError(f"worktree missing: {root}")
+        orch.git_root(cwd=root)
+        if not orch.git_head(cwd=root):
+            raise GitError(f"cannot resolve git HEAD: {root}")
+        orch.staged_entries(cwd=root)
 
     def execute(self, timeout=None, *, out=None, emit=None):
         wt = orch._require_worktrees()
@@ -470,7 +658,8 @@ class ParallelRun:
                 step = by_id[sid]
                 row.setdefault('started_at_epoch', time.time())
                 self._observe_step(step, row)
-                if row['status'] in ('launching', 'RUNNING') and time.time() >= row['started_at_epoch'] + step['timeout']:
+                if (row['status'] in ('launching', 'RUNNING') and
+                        time.time() >= row['started_at_epoch'] + step['timeout']):
                     timed_out = True
                     orch.cancel_worker(orch.recover(self.run_id, row, **self._rt_kwargs()))
                     if not self._stopped(row):
@@ -490,12 +679,51 @@ class ParallelRun:
             time.sleep(.15)
 
         if not active and all(self._stopped(row) for row in rows.values()):
+            for step in self.steps:
+                row = rows[step['step_id']]
+                if (row['status'] == 'DONE' and step.get('verify_cmd') is not None
+                        and row.get('verify_rc') is None):
+                    # Older states could mark a step DONE without running verify_cmd.
+                    row['status'] = 'VERIFY_PENDING'
+                    self.save()
+                elif (row['status'] == 'DONE' and step.get('verify_cmd') is not None
+                        and not row.get('verify_sha256')):
+                    msg = f"{step['step_id']} verify_cmd result has no fingerprint"
+                    self._step_errors[step['step_id']] = msg
+                    row.update(status='FAILED',
+                               error=self.scrub(msg, reason=True)[:300])
+                    self.save()
+            for step in self.steps:
+                row = rows[step['step_id']]
+                if row['status'] not in ('VERIFY_PENDING', 'VERIFYING'):
+                    continue
+                rc = self._verify_step(step, row)
+                if rc == 124:
+                    timed_out = True
+
+        if not active and all(self._stopped(row) for row in rows.values()):
             try:
                 excluded = set(self.state.get('cleaned_steps', [])) | set(merged)
                 remaining = [item for item in self.state['worktrees']
                              if item['step_id'] not in excluded]
-                prediction = wt.predict_conflicts(self.repo_root, self.base_sha, remaining)
+                valid = []
+                for item in remaining:
+                    try:
+                        self._check_worktree_git(item)
+                    except (GitError, OSError) as exc:
+                        self._fail_step(item['step_id'], exc)
+                        continue
+                    valid.append(item)
+                prediction = wt.predict_conflicts(self.repo_root, self.base_sha, valid)
+                failed_snapshots = prediction.pop('failed', None) or {}
+                for sid, message in failed_snapshots.items():
+                    if sid in rows:
+                        self._fail_step(sid, message)
+                if failed_snapshots:
+                    valid = [item for item in valid
+                             if item['step_id'] not in failed_snapshots]
                 # A completed worktree may have changed while another step awaited input.
+                removed = False
                 for sid, snapshot_info in prediction['worktrees'].items():
                     if rows[sid]['status'] != 'DONE':
                         continue
@@ -506,19 +734,29 @@ class ParallelRun:
                             if head != self.base_sha:
                                 rows[sid].update(status='FAILED', error='UNEXPECTED_COMMIT')
                                 continue
+                        stored = rows[sid].get('verify_sha256')
+                        if stored and self._worktree_fingerprint(root) != stored:
+                            msg = f"{sid} worktree content changed after verification"
+                            self._step_errors[sid] = msg
+                            rows[sid].update(status='FAILED', error=msg)
+                            valid = [item for item in valid
+                                     if item['step_id'] != sid]
+                            removed = True
+                            continue
                         allowed = {os.path.relpath(os.path.join(root, p), root)
                                    for p in by_id[sid]['allow']}
                         paths = (set(snapshot_info['changed_files'])
                                  | orch.staged_entries(cwd=root).keys())
-                    except GitError as exc:
-                        msg = str(exc)
-                        self._step_errors[sid] = msg
-                        rows[sid].update(status='FAILED', error=self.scrub(msg, reason=True)[:300])
-                        self.save()
-                        raise
+                    except (GitError, OSError) as exc:
+                        self._fail_step(sid, exc)
+                        valid = [item for item in valid if item['step_id'] != sid]
+                        removed = True
+                        continue
                     outside = sorted(p for p in paths if os.path.normpath(p) not in allowed)
                     if outside:
                         rows[sid].update(status='FAILED', error='UNEXPECTED: ' + ', '.join(outside))
+                if removed:
+                    prediction = wt.predict_conflicts(self.repo_root, self.base_sha, valid)
                 if merged:
                     prediction['worktrees'].update({sid: saved[sid] for sid in merged})
                     del self.state['merged_snapshots']

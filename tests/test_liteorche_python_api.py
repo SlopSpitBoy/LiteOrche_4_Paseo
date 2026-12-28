@@ -28,7 +28,7 @@ try:
 finally:
     sys.path.pop(0)
 
-EXPECTED = {'ask', 'run', 'run_parallel', 'wait', 'inspect', 'reply',
+EXPECTED = {'ask', 'debate', 'run', 'run_parallel', 'wait', 'inspect', 'reply',
             'approve', 'cancel', 'merge', 'clean'}
 
 

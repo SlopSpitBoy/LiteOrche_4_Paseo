@@ -72,7 +72,7 @@ LOCAL_PROFILE_ALLOWED = frozenset(
 # Permission modes considered safe for a globally defined profile selected by a
 # project-local default. Anything else (e.g. bypass, dangerously-skip) is denied.
 SAFE_PERMISSION_MODES = frozenset(
-    {"default", "plan", "safe", "ask", "readonly", "read-only"}
+    {"default", "plan", "safe", "ask", "readonly", "read-only", "accept-edits"}
 )
 SAFE_SANDBOX_MODES = frozenset(
     {"read-only", "workspace-write", "sandbox-exec", "docker", "podman", "true"}
@@ -83,7 +83,7 @@ SAFE_APPROVAL_MODES = frozenset(
 
 # Built-in provider names that project-local config may not introduce as new
 # profile names (otherwise ``--provider <name>`` could be intercepted locally).
-BUILTIN_PROVIDERS = frozenset({"claude", "codex", "pi", "gemini"})
+BUILTIN_PROVIDERS = frozenset({"claude", "codex", "pi", "gemini", "agy"})
 
 DEFAULT_PROFILE = {
     "provider": "claude",
@@ -458,6 +458,7 @@ AUTH_HINTS = {
     'codex': (('OPENAI_API_KEY', 'CODEX_API_KEY'), '.codex/auth.json'),
     'pi': (('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'), '.pi/agent/auth.json'),
     'gemini': (('GEMINI_API_KEY', 'GOOGLE_API_KEY'), '.gemini/oauth_creds.json'),
+    'agy': (('GEMINI_API_KEY', 'GOOGLE_API_KEY'), '.gemini/oauth_creds.json'),
 }
 
 

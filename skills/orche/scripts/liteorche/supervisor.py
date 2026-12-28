@@ -155,6 +155,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             'started_at': started_at,
             'updated_at': started_at,
             'cwd': str(cwd) if cwd is not None else None,
+            'provider': provider_name or getattr(adapter, 'name', ''),
             'session_id': None,
             'last_message': None,
             'usage': None,
@@ -167,6 +168,9 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             return store.update_state(lambda current: state if
                                       current.get('attempt_id') == attempt_id else None)
 
+        capabilities = adapter.capabilities
+        live_mode = bool(not read_only and live_permission and capabilities.supports_live_permission)
+        prompt_via_stdin = getattr(adapter, 'prompt_via_stdin', True)
         popen_kwargs = detached_popen_kwargs()
         popen_kwargs.setdefault('close_fds', True)
         popen_kwargs['env'] = clean_env(overrides=overrides)
@@ -174,7 +178,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd) if cwd is not None else None,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.PIPE if (prompt_via_stdin or live_mode) else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -196,8 +200,6 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         if running['status'] != RUNNING:
             return running
 
-        capabilities = adapter.capabilities
-        live_mode = bool(not read_only and live_permission and capabilities.supports_live_permission)
         completion = {}
         completed = threading.Event()
         approval_scope = getattr(capabilities, 'approval_scope', 'none')
@@ -274,6 +276,11 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                                 shared['usage'] = dict(data)
                         elif etype == COMPLETED:
                             completion.update(data)
+                            if getattr(adapter, 'result_overrides_message', False):
+                                result_text = data.get('result')
+                                if isinstance(result_text, str) and result_text:
+                                    with shared_lock:
+                                        shared['last_message'] = result_text
                             completed.set()
                         elif etype == 'PERMISSION_REQUEST':
                             perm_queue.put((dict(event_dict, data=data), raw_data))
@@ -297,6 +304,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                     pass
 
         def close_stdin():
+            if proc.stdin is None:
+                return
             try:
                 proc.stdin.close()
             except (OSError, ValueError):
@@ -307,7 +316,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         stdout_thread.start()
         stderr_thread.start()
 
-        if prompt is not None:
+        if prompt is not None and prompt_via_stdin:
             formatter = getattr(adapter, 'format_user_message', None) if live_mode else None
             send_stdin(formatter(str(prompt)) if formatter else str(prompt))
         if not live_mode:
@@ -469,6 +478,16 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 handle_permission(*event_dict)
 
         ended_at = _now()
+        if getattr(adapter, 'requires_completion_event', False) and not completed.is_set():
+            append_event({
+                'type': 'ERROR',
+                'data': {
+                    'reason': 'missing_result',
+                    'message': 'provider ended without a valid final result event',
+                },
+                'ts': _now(),
+            })
+            completion['is_error'] = True
         sync_shared()
         if not read_only and (retry_with_approval or completion.get('permission_denials')):
             final_status = RETRY_WITH_APPROVAL

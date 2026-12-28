@@ -2,7 +2,7 @@
 
 A lightweight, token-frugal, multi-provider orchestration skill kit for coding-agent CLIs — Python 3.9+ standard library only, zero MCP overhead, zero parent-chat context bleed, and `.md`-driven worker handoffs.
 
-LiteOrche directly orchestrates the `claude`, `codex`, `pi`, and `gemini` CLIs with its own standalone engine (`skills/orche/scripts/orche_helper.py`). No external orchestration daemon or third-party CLI wrapper is required.
+LiteOrche directly orchestrates the `claude`, `codex`, `pi`, `gemini`, and `agy` CLIs with its own standalone engine (`skills/orche/scripts/orche_helper.py`). No external orchestration daemon or third-party CLI wrapper is required.
 
 ## Why This Exists
 
@@ -15,10 +15,10 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 `orche` fixes all four:
 - **MCP off, CLI on:** A single Python helper (`orche_helper.py`) launches and supervises provider CLIs directly from the terminal only when invoked (`/orche`).
 - **`.md`-driven execution:** The coordinator writes exact step specs in `workflow/PLAN.md` and tracks progress in `workflow/BOARD.md` (<= 20 lines). Workers start in a clean room, read ONLY their step and listed files, and return a 5–8 line summary.
-- **Cross-provider tiering:** Mix Claude, Codex, pi, and Gemini profiles under one coordinator — always picking the lowest tier that fits, with cross-family code review.
+- **Cross-provider tiering:** Mix Claude, Codex, pi, Gemini, and Antigravity (`agy`) profiles under one coordinator — always picking the lowest tier that fits, with cross-family code review.
 - **Smart cache TTL & worker rotation:** Reuses the same worker session across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies file scope and every reply strictly via `orche_helper.py`.
 - **Resumable batches & autonomous plan runs:** `run-batch` dispatches 1–3 workers, waits, validates replies, checks files and archives finished workers (`DONE` prints 1 line). `run` executes a sequential `plan.json` end-to-end with `--dry-run` approval tables, direct engine verification (`verify_cmd`), test-file change flagging, optional cross-review + 1x auto-fix, `checkpoint` pauses, label-based deduplicated resume, and 1-shot completion notifications.
-- **Multi-worktree parallel runs:** `run-parallel` runs independent steps concurrently in isolated Git worktrees, validates changed files against `allow`, predicts conflicts with `git merge-tree` (falling back to changed-path overlap on older Git), and exposes approval-gated `merge` and `clean`.
+- **Multi-worktree parallel runs:** `run-parallel` runs independent steps concurrently in isolated Git worktrees, validates changed files against `allow`, runs per-step `verify_cmd` directly in each worktree, predicts conflicts with `git merge-tree` (falling back to changed-path overlap on older Git), and exposes approval-gated `merge` and `clean`.
 - **Profiles & usage ledger:** Profiles live in `~/.liteorche/` (overridable via `LITEORCHE_HOME`), with project-local `.liteorche.json` limited to safe scalar overrides. Every worker records a usage ledger entry, and `usage` summarizes the ledger and runs optional user-global external `usage_probes`.
 - **Two-track approvals:** Live permission requests and retry-with-approval requests are both handled explicitly via `approve` and `reply`, never silently auto-approved.
 - **Coordinator context diet (`ask`, `peek`, 3 KB cap):** `peek` bounds direct reads to 200 lines / 8 KB, `ask` delegates read-only codebase lookups to a fresh worker (requiring `file:line` evidence + `Unverified:` within a 2 KB cap), and helper outputs are hard-capped at 3 KB with overflow saved to temp logs.
@@ -31,8 +31,9 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 | `codex` | Yes | No | Yes | Yes | Sandbox-scope approval via `--sandbox` on retry |
 | `pi` | Yes | No | No | Yes | Print-mode JSON; prompt over stdin |
 | `gemini` | Yes | No | No | Yes | Not measured against a local CLI; adapter follows the documented stream-json contract |
+| `agy` | Yes | No | No | Yes | Antigravity CLI 1.6.4 stream-json; prompt via `--print` only (stdin unused); read-only sessions refused (`--mode plan` is not enforced); denials fail (no exact per-action retry grant) |
 
-`ask` and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`); unsafe profile arguments are rejected. `gemini` cannot enforce read-only mode and is blocked for read-only sessions. Reviewers read changed files directly.
+`ask`, `debate`, and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`). `gemini` and `agy` cannot enforce read-only mode and are blocked for read-only sessions (`ask`, `debate`, `review`, and `doctor --smoke`); `agy --mode plan` does not override user allow rules and no verified session-wide deny settings exist. Implementation workers use `agy --mode accept-edits` by default; `--mode auto` and `--dangerously-skip-permissions` require explicit `allow_dangerous` opt-in, and only allowlisted `agy` profile arguments are accepted. Reviewers read changed files directly.
 
 ## Quick Setup (1 Minute)
 
@@ -54,7 +55,7 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
      ln -sfn ~/.agents/skills/orche ~/.claude/skills/orche
      ln -sfn ~/.agents/skills/handoff-orche ~/.claude/skills/handoff-orche
      ```
-   - Make sure at least one supported CLI works in your terminal (`claude --version`, `codex --version`, `pi --version`, or `gemini --version`).
+   - Make sure at least one supported CLI works in your terminal (`claude --version`, `codex --version`, `pi --version`, `gemini --version`, or `agy --version`).
 
    - **Optional packaged CLI:** from a repository checkout you can install the CLI with `pip install .` (or `pip install -e .` for an editable install) and then run `liteorche ...` directly, e.g. `liteorche doctor`. The no-install `python3 "$H" ...` path keeps working unchanged.
 
@@ -68,7 +69,7 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
    ```
    `init` searches absolute PATH directories other than the current directory without running any CLI. It creates `~/.liteorche/profiles.json` (or `$LITEORCHE_HOME/profiles.json`) only if absent. Each detected CLI gets a same-name profile with just `provider`; `MODEL` = `default` leaves model selection to the CLI. `omp` is not a built-in provider. If none are detected, install a supported CLI and add an entry such as `"pi": {"provider": "pi"}` inside the empty `profiles` object. Repeating `init` never updates an existing file.
 
-   `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini) cannot run it.
+   `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini and `agy`) cannot run it.
 
    **Optional workflow:** `init --workflow` creates missing `workflow/PLAN.md`, `BOARD.md` and `NOTES.md` starters without replacing existing files. Add `--dry-run` to preview. For full templates see [templates/](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/tree/main/templates) in the repository or extracted kit, not the installed skill folder. Put the plan and board in `workflow/branches/<branch-with-slashes-replaced-by-dashes>/` for feature branches.
 
@@ -138,6 +139,7 @@ First, ask your coordinator (a top-tier session) to write the steps into `workfl
 - `approve` — answer a live or retry permission request (`--attempt-id`, `--request-id`, `--decision allow|deny`, optional `--sandbox`)
 - `inspect` / `reply` / `cancel` — check worker status, read and validate replies, cancel a worker
 - `ask` — one read-only investigator worker (archived immediately, 2 KB output cap)
+- `debate` — two-round read-only debate with 2–3 participants (anonymous A/B/C answers, 2 KB per-answer cap)
 - `peek` — bounded line-numbered file view (max 200 lines / 8 KB)
 - `archive` / `cleanup` — release idle workers or clean up a run's workers
 - `launch` / `send` / `wait` / `snapshot` / `check-files` / `lock` — low-level primitives
@@ -192,7 +194,7 @@ Preview `run --plan PLAN --state STATE --dry-run`; after approval omit `--dry-ru
 ]}
 ```
 
-Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `env`. Plan options: `max_parallel` (3), `branch_prefix` (`liteorche`), `worktree_root`. No `depends_on`. After approval omit `--dry-run`; optional flags: `--run-id`, `--max-parallel`, `--timeout`. Resolve `NEEDS_INPUT` before resuming with the same state. Conflict prediction uses `git merge-tree` or changed-path overlap.
+Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `verify_cmd` (same string/argv rules and step timeout as `run`), `env`. Plan options: `max_parallel` (3), `branch_prefix` (`liteorche`), `worktree_root`. No `depends_on`. After a worker succeeds, the engine runs `verify_cmd` in that worktree (process-group cleanup, env overlay, secret masking), then rechecks files; a failed or timed-out verification fails only that step and keeps it out of `merge`. Verify results are saved in state and shown by `--dry-run`, `--json`, and the Python API (`verify_rc`, `verify_outcome`, `verify_output`). Resume never relaunches completed workers. After approval omit `--dry-run`; optional flags: `--run-id`, `--max-parallel`, `--timeout`. Resolve `NEEDS_INPUT` before resuming with the same state. Conflict prediction uses `git merge-tree` or changed-path overlap.
 
 - `merge --state STATE` previews drift/conflicts; `--approve` applies, `--commit` also commits. Resolve drift, conflicts or a dirty main tree first.
 - `clean --state STATE` previews removal of worktrees and branches; `--approve` applies. `--force` can discard unmerged or dirty work and requires separate explicit permission. Both commands accept repeatable `--step ID`.
@@ -202,11 +204,12 @@ Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `env`. Plan op
 - `inspect ID` shows status, context, idle seconds and pending requests. For `live_permission` or `retry_with_approval`, confirm the exact scope first. Use `approve ID --attempt-id ATTEMPT --request-id REQUEST --decision allow|deny`. Codex retry allowance requires `--sandbox read-only|workspace-write` for one retry, not one command.
 - `reply ID --expect STEP_ID --kind impl|review` validates the response. `cancel ID` stops a worker. `archive RUN_ID ID` releases a finished worker; `cleanup RUN_ID` skips non-idle workers.
 - `peek FILE [--start 1] [--lines 200]` returns numbered UTF-8 text. `ask --run-id RUN_ID --provider PROFILE --question TEXT` accepts `@file`, `--cwd`, `--thinking`, `--timeout` (180 seconds). It requests `file:line` evidence and an `Unverified:` line.
+- `debate --run-id RUN_ID --participants PROFILE1,PROFILE2[,PROFILE3] --question TEXT` accepts `@file`, `--cwd`, `--thinking`, `--timeout` (one shared timeout, 180 seconds default). All participants run read-only in parallel for two rounds. Round 1 answers independently; round 2 receives the other answers anonymously as A/B/C (reusing the round-1 session when possible, otherwise a fresh run with the question, own round-1 answer and anonymous answers). Each round needs 2 successes; timeout or interruption cancels and cleans up all workers. Results contain `rounds` answers by label and a separate `labels` map from label to profile; there is no automatic judge, vote or summary. Identity hiding is best-effort: prompts forbid revealing identities and participant names, providers and models are substituted before forwarding, but complete anonymity cannot be guaranteed.
 - Low-level: `launch --run-id RUN_ID --title TITLE --provider PROFILE --brief-file FILE`, `send ID --brief-file FILE`, `wait ID [--timeout 540]`, `snapshot FILE`, `check-files --snapshot FILE --allow PATH... [--require-change] [--no-commit]`. See each command's `--help` for options.
 
 ### JSON output
 
-Add `--json` to `ask`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply` or `cancel`. stdout is always exactly one JSON object (plus newline); progress and errors for humans go to stderr. Exit codes match the text commands (`0` success, `1` failed/input needed, `2` invalid request, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout). The envelope has `schema_version` (1), `ok`, `command`, `exit_code`, `result` and `error` (`null` or `{code, message}`).
+Add `--json` to `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply` or `cancel`. stdout is always exactly one JSON object (plus newline); progress and errors for humans go to stderr. Exit codes match the text commands (`0` success, `1` failed/input needed, `2` invalid request, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout). The envelope has `schema_version` (1), `ok`, `command`, `exit_code`, `result` and `error` (`null` or `{code, message}`).
 
 ```bash
 python3 "$H" inspect "$ID" --json
@@ -218,7 +221,7 @@ JSON results are not truncated at 3 KB. Secret values from step environments and
 
 ### Python API
 
-`import liteorche` exposes `ask`, `run`, `run_parallel`, `wait`, `inspect`, `reply`, `approve`, `cancel`, `merge` and `clean`. Each call returns the same dict as the matching `--json` command's `result` and raises `LiteOrcheError` (or a subclass) on failure with `code`, `message`, `exit_code` and `result`. `run`/`run_parallel` accept a plan path or dict plus a state path; `ask` generates and returns `run_id` when omitted; all calls accept `home` and `env` (and `ask` accepts `cwd`) for explicit isolation without changing global state, and path arguments accept `str` or `Path`. `env` is merged over the current environment at execution time for locating state and profiles (`LITEORCHE_HOME`, or `HOME`/`USERPROFILE` for the default location), provider lookup by `PATH` in both parent and supervisor, and worker/verify/setup commands, without mutating `os.environ` (the engine's own Git checks always use the current process environment); launch records store only the passed overlay values, and an explicit `home` wins over both and is passed to children as `LITEORCHE_HOME`. A relative `home` or `LITEORCHE_HOME` in `env` is resolved against the caller's current directory; `env` names and values must be strings. The API is safe to call from threads for different workers.
+`import liteorche` exposes `ask`, `debate`, `run`, `run_parallel`, `wait`, `inspect`, `reply`, `approve`, `cancel`, `merge` and `clean`. `debate(question, participants, ...)` accepts 2–3 profile or provider strings and returns the same two-round result as the CLI (`rounds` with anonymous label answers and a separate `labels` map); it enforces read-only mode for every participant and rejects unsupported providers before launching. Each call returns the same dict as the matching `--json` command's `result` and raises `LiteOrcheError` (or a subclass) on failure with `code`, `message`, `exit_code` and `result`. `run`/`run_parallel` accept a plan path or dict plus a state path; `ask` generates and returns `run_id` when omitted; all calls accept `home` and `env` (and `ask` accepts `cwd`) for explicit isolation without changing global state, and path arguments accept `str` or `Path`. `env` is merged over the current environment at execution time for locating state and profiles (`LITEORCHE_HOME`, or `HOME`/`USERPROFILE` for the default location), provider lookup by `PATH` in both parent and supervisor, and worker/verify/setup commands, without mutating `os.environ` (the engine's own Git checks always use the current process environment); launch records store only the passed overlay values, and an explicit `home` wins over both and is passed to children as `LITEORCHE_HOME`. A relative `home` or `LITEORCHE_HOME` in `env` is resolved against the caller's current directory; `env` names and values must be strings. The API is safe to call from threads for different workers.
 
 A skill install does not put the package on Python's import path: add the installed `skills/orche/scripts` folder to `sys.path` (first lines below) or `PYTHONPATH`, or install it with `pip install .` from a repository checkout.
 

@@ -59,7 +59,7 @@ class ProfileTests(unittest.TestCase):
                 profiles_mod.resolve_profile(name, home=self.home, project_dir=self.project)
 
     def test_local_profile_cannot_define_builtin_provider_names(self):
-        for name in ('codex', 'pi', 'gemini', 'claude'):
+        for name in ('codex', 'pi', 'gemini', 'claude', 'agy'):
             _write_json(self.project / '.liteorche.json',
                         {'profiles': {name: {'provider': 'claude', 'model': 'haiku'}}})
             with self.subTest(name=name):

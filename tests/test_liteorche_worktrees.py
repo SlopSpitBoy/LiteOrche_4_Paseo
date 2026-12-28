@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
 
-from liteorche import cli
+from liteorche import api, cli
 from liteorche import orchestration as orch, parallel_run
 from liteorche import runtime as rt
 from liteorche import worktrees as wt
@@ -715,6 +715,20 @@ class ApprovalMergeCleanTests(WorktreeTestBase):
                          self._git(repo, 'branch', '--list').stdout)
 
 
+    def test_clean_step_finds_worktree_excluded_from_prediction(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo),
+                                {'s1': {'x.txt': 'one'}, 's2': {'y.txt': 'two'}})
+        state['prediction']['worktrees'].pop('s1')
+        state['steps']['s1']['status'] = 'FAILED'
+        dry = wt.clean_worktrees(repo, state, approve=False, step_ids=['s1'])
+        self.assertEqual([item['step_id'] for item in dry['targets']], ['s1'])
+        cleaned = wt.clean_worktrees(repo, state, approve=True, force=True,
+                                     step_ids=['s1'])
+        self.assertEqual(cleaned['cleaned_steps'], ['s1'])
+        self.assertIn('s1', state['cleaned_steps'])
+
+
 class ParallelRunTests(WorktreeTestBase):
     def test_parallel_run_uses_orchestration_git_boundary(self):
         repo = self._git_repo()
@@ -784,6 +798,33 @@ class ParallelRunTests(WorktreeTestBase):
         self.assertEqual(resumed.state['prediction']['worktrees']['s1'], snapshot)
         result = wt.merge_worktrees(repo, resumed.state, approve=True)
         self.assertEqual(result['merged_steps'], ['s2'])
+
+    def test_snapshot_error_fails_only_that_step_and_other_still_merges(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo)
+        path = self.root / 'state'
+        run = orch.ParallelRun(plan, path, 'snapfail')
+        run.state.update(self._predicted(repo, run.base_sha, {
+            's1': {'step-s1.txt': 'one'}, 's2': {'step-s2.txt': 'two'}}))
+        run.save()
+        bad = Path(run.state['worktrees'][0]['path'])
+        original = wt.snapshot_worktree_tree
+
+        def snapshot(worktree_path, **kwargs):
+            if Path(worktree_path) == bad:
+                raise wt.WorktreeError('git add failed: bad worktree')
+            return original(worktree_path, **kwargs)
+
+        resumed = orch.ParallelRun(plan, path)
+        with patch.object(wt, 'snapshot_worktree_tree', side_effect=snapshot):
+            self.assertEqual(self._capture(resumed.execute)[0], 1)
+        self.assertEqual(resumed.state['steps']['s1']['status'], 'FAILED')
+        self.assertIn('bad worktree', resumed.state['steps']['s1']['error'])
+        self.assertEqual(resumed.state['steps']['s2']['status'], 'DONE')
+        self.assertNotIn('s1', resumed.state['prediction']['worktrees'])
+        self.assertIn('s2', resumed.state['prediction']['worktrees'])
+        merged = wt.merge_worktrees(repo, resumed.state, approve=True)
+        self.assertEqual(merged['merged_steps'], ['s2'])
 
     def test_expired_retry_waits_and_resumes_after_approval(self):
         repo = self._git_repo()
@@ -866,6 +907,542 @@ class ParallelRunTests(WorktreeTestBase):
                 run, '_start_step', lambda wt, step, row: finish(step, row)):
             self.assertEqual(self._capture(run.execute)[0], 0)
         self.assertEqual(events, ['a', 'b'])
+
+    def test_parallel_verify_validation_and_dry_run(self):
+        repo = self._git_repo()
+        for index, bad in enumerate(('', [], [1], ['ok', ''])):
+            plan = self._plan([self._pstep('s1', verify_cmd=bad)], repo,
+                              'bad_verify_%d.json' % index)
+            with self.assertRaises(orch.RunError) as ctx:
+                orch.ParallelRun(plan, self.root / ('bad_v_%d.json' % index), 'bad')
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn('verify_cmd', str(ctx.exception))
+        verify = [sys.executable, '-c', 'pass']
+        plan = self._plan([self._pstep('s1', verify_cmd=verify)], repo, 'verify_plan.json')
+        run = orch.ParallelRun(plan, self.root / 'dry_verify.json', 'rdryv')
+        text = run.dry_run()
+        self.assertIn('STEP | PROFILE | BRANCH | SETUP | VERIFY', text)
+        self.assertIn(' '.join(verify), text)
+
+    def test_parallel_verify_success_failure_and_post_check(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events'))
+        ok_verify = [sys.executable, '-c',
+                     "import os; from pathlib import Path; "
+                     "assert Path('step-s1.txt').exists(); "
+                     "assert os.environ['LITEORCHE_STEP_ID'] == 's1'; print('verified s1')"]
+        fail_verify = [sys.executable, '-c', "import sys; print('bad s2'); sys.exit(3)"]
+        scope_verify = [sys.executable, '-c',
+                        "from pathlib import Path; Path('b.txt').write_text('outside')"]
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=ok_verify),
+            self._pstep('s2', verify_cmd=fail_verify),
+            self._pstep('s3', verify_cmd=[sys.executable, '-c', "print('ok s3')"]),
+            self._pstep('s4', verify_cmd=scope_verify),
+        ], repo, 'verify_run.json')
+        run = orch.ParallelRun(plan, self.root / 'verify_state.json', 'rverify')
+        code, out, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1)
+        rows = run.state['steps']
+        self.assertEqual(rows['s1']['status'], 'DONE')
+        self.assertEqual(rows['s1']['verify_rc'], 0)
+        self.assertIn('verified s1', rows['s1']['verify_output'])
+        self.assertEqual(rows['s2']['status'], 'FAILED')
+        self.assertEqual(rows['s2']['verify_rc'], 3)
+        self.assertIn('bad s2', rows['s2']['verify_output'])
+        self.assertIn('verify_cmd failed', rows['s2']['error'])
+        self.assertEqual(rows['s3']['status'], 'DONE')
+        self.assertEqual(rows['s3']['verify_rc'], 0)
+        self.assertEqual(rows['s4']['status'], 'FAILED')
+        self.assertEqual(rows['s4']['verify_rc'], 0)
+        self.assertIn('b.txt', rows['s4']['error'])
+        with self.assertRaisesRegex(wt.WorktreeError, 'DONE'):
+            wt.merge_worktrees(repo, run.state, approve=True)
+        merged = wt.merge_worktrees(repo, run.state, approve=True, step_ids=['s1'])
+        self.assertEqual(merged['merged_steps'], ['s1'])
+
+    def test_parallel_verify_timeout_env_and_secret_redaction(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events'))
+        secret = 'parallel-verify-secret-token'
+        env_verify = [sys.executable, '-c',
+                      "import os; print('TOKEN=' + os.environ.get('API_TOKEN', '')); "
+                      "print('DIR=' + os.environ.get('LITEORCHE_WORKTREE_DIR', ''))"]
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=env_verify, env={'API_TOKEN': secret}),
+            self._pstep('s2', verify_cmd=[sys.executable, '-c', 'import time; time.sleep(10)'],
+                        timeout=1),
+        ], repo, 'verify_env.json')
+        state = self.root / 'verify_env_state.json'
+        run = orch.ParallelRun(plan, state, 'rvenv', process_env={'OUTER_FLAG': '1'})
+        run.scrub = lambda text, mask_trailing=False, reason=False: text.replace(
+            secret, '[REDACTED]')
+        started = time.monotonic()
+        code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 124)
+        self.assertLess(time.monotonic() - started, 8)
+        rows = run.state['steps']
+        self.assertEqual(rows['s1']['status'], 'DONE')
+        self.assertIn('TOKEN=[REDACTED]', rows['s1']['verify_output'])
+        self.assertIn('DIR=', rows['s1']['verify_output'])
+        self.assertIn(str(Path(rows['s1']['worktree_path'])), rows['s1']['verify_output'])
+        self.assertNotIn(secret, state.read_text(encoding='utf-8'))
+        self.assertEqual(rows['s2']['status'], 'FAILED')
+        self.assertEqual(rows['s2']['verify_rc'], 124)
+        self.assertIn('timeout', rows['s2']['error'])
+
+    def test_parallel_verify_persisted_and_resume_skips_worker_and_verify(self):
+        repo = self._git_repo()
+        worker_log = self.root / 'events'
+        FakeAdapter.script = str(self._parallel_script(worker_log))
+        verify_log = self.root / 'verify.log'
+        verify_script = (
+            "import sys; from pathlib import Path; "
+            "Path(%r).open('a').write(sys.argv[1] + '\\n'); "
+            "sys.exit(0 if sys.argv[1] == 's1' else 3)" % str(verify_log))
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=[sys.executable, '-c', verify_script, 's1']),
+            self._pstep('s2', verify_cmd=[sys.executable, '-c', verify_script, 's2']),
+        ], repo, 'verify_resume.json')
+        state = self.root / 'verify_resume_state.json'
+        run = orch.ParallelRun(plan, state, 'rvres')
+        code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1)
+        self.assertEqual(run.state['steps']['s1']['status'], 'DONE')
+        self.assertEqual(run.state['steps']['s2']['status'], 'FAILED')
+        self.assertEqual(run.state['steps']['s2']['verify_rc'], 3)
+        saved_output = run.state['steps']['s2']['verify_output']
+        self.assertEqual(sorted(verify_log.read_text().splitlines()), ['s1', 's2'])
+        starts = [line for line in worker_log.read_text().splitlines()
+                  if line.startswith('start ')]
+        self.assertEqual(sorted(starts), ['start s1', 'start s2'])
+
+        resumed = orch.ParallelRun(plan, state)
+        self.assertEqual(self._capture(resumed.execute, out=self._out)[0], 1)
+        self.assertEqual(resumed.state['steps']['s2']['verify_output'], saved_output)
+        self.assertEqual(sorted(verify_log.read_text().splitlines()), ['s1', 's2'])
+        starts = [line for line in worker_log.read_text().splitlines()
+                  if line.startswith('start ')]
+        self.assertEqual(sorted(starts), ['start s1', 'start s2'])
+
+        # Simulate an interruption after verification but before DONE was saved.
+        resumed.state['steps']['s1']['status'] = 'RUNNING'
+        resumed.save()
+        again = orch.ParallelRun(plan, state)
+        self.assertEqual(self._capture(again.execute, out=self._out)[0], 1)
+        self.assertEqual(again.state['steps']['s1']['status'], 'DONE')
+        self.assertEqual(sorted(verify_log.read_text().splitlines()), ['s1', 's2'])
+        starts = [line for line in worker_log.read_text().splitlines()
+                  if line.startswith('start ')]
+        self.assertEqual(sorted(starts), ['start s1', 'start s2'])
+
+    def test_parallel_verify_resume_rejects_changed_worktree_content(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_fp'))
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=[sys.executable, '-c', 'pass']),
+        ], repo, 'verify_fp.json')
+        state = self.root / 'verify_fp_state.json'
+        run = orch.ParallelRun(plan, state, 'rvfp')
+        self.assertEqual(self._capture(run.execute, out=self._out)[0], 0)
+        row = run.state['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertTrue(row.get('verify_sha256'))
+        worktree = Path(row['worktree_path'])
+        (worktree / 'step-s1.txt').write_text('changed after verify\n', encoding='utf-8')
+
+        resumed = orch.ParallelRun(plan, state)
+        self.assertEqual(self._capture(resumed.execute, out=self._out)[0], 1)
+        row = resumed.state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertIn('changed after verification', row['error'])
+        self.assertNotIn('s1', resumed.state['prediction'].get('worktrees', {}))
+        with self.assertRaises(wt.WorktreeError):
+            wt.merge_worktrees(repo, resumed.state, approve=True)
+        self.assertEqual((repo / 'step-s1.txt').exists(), False)
+
+    def test_parallel_verify_resume_rejects_mode_change(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_mode'))
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=[sys.executable, '-c', 'pass']),
+        ], repo, 'verify_mode.json')
+        state = self.root / 'verify_mode_state.json'
+        run = orch.ParallelRun(plan, state, 'rvmode')
+        self.assertEqual(self._capture(run.execute, out=self._out)[0], 0)
+        row = run.state['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        worktree = Path(row['worktree_path'])
+        script = worktree / 'step-s1.txt'
+        script.chmod(script.stat().st_mode | 0o111)
+        resumed = orch.ParallelRun(plan, state)
+        self.assertEqual(self._capture(resumed.execute, out=self._out)[0], 1)
+        row = resumed.state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertIn('changed after verification', row['error'])
+        self.assertNotIn('s1', resumed.state['prediction'].get('worktrees', {}))
+
+    def test_parallel_verify_runs_for_done_state_without_verify_record(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_norecord'))
+        verify_log = self.root / 'verify_norecord.log'
+        verify = [sys.executable, '-c',
+                  "from pathlib import Path; Path(%r).open('a').write('run\\n')"
+                  % str(verify_log)]
+        plan = self._plan([self._pstep('s1', verify_cmd=verify)],
+                          repo, 'verify_norecord.json')
+        state = self.root / 'verify_norecord_state.json'
+        run = orch.ParallelRun(plan, state, 'rvnr')
+        self.assertEqual(self._capture(run.execute, out=self._out)[0], 0)
+        self.assertEqual(verify_log.read_text(encoding='utf-8').splitlines(), ['run'])
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        row = saved['steps']['s1']
+        row.update(status='DONE', verify_rc=None, verify_started=False,
+                   verify_output='')
+        row.pop('verify_sha256', None)
+        state.write_text(json.dumps(saved), encoding='utf-8')
+        resumed = orch.ParallelRun(plan, state)
+        self.assertEqual(self._capture(resumed.execute, out=self._out)[0], 0)
+        row = resumed.state['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertEqual(row['verify_rc'], 0)
+        self.assertTrue(row.get('verify_sha256'))
+        self.assertEqual(verify_log.read_text(encoding='utf-8').splitlines(),
+                         ['run', 'run'])
+
+    def test_parallel_verify_does_not_block_other_worker_timeout(self):
+        repo = self._git_repo()
+        log = self.root / 'events_nb'
+        script = self._parallel_script(log, sleep=1.2)
+        script.write_text(script.read_text().replace(
+            'time.sleep(SLEEP)',
+            "time.sleep(0 if tag == 'a' else SLEEP)"), encoding='utf-8')
+        FakeAdapter.script = str(script)
+        plan = self._plan([
+            self._pstep('a', verify_cmd=[sys.executable, '-c',
+                                         'import time; time.sleep(1.8)'], timeout=10),
+            self._pstep('b', timeout=1),
+        ], repo, max_parallel=2)
+        run = orch.ParallelRun(plan, self.root / 'nb_state.json', 'rnb')
+        started = time.monotonic()
+        code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertLess(time.monotonic() - started, 4.0)
+        self.assertEqual(code, 124)
+        rows = run.state['steps']
+        self.assertEqual(rows['a']['status'], 'DONE')
+        self.assertEqual(rows['b']['status'], 'FAILED')
+        self.assertEqual(rows['b']['error'], 'Timeout')
+
+    def test_parallel_verify_interrupt_stops_process_group(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_int'))
+        child = ("from pathlib import Path; import time; Path('started').touch(); "
+                 "time.sleep(1.0); Path('survived').touch()")
+        verify = [sys.executable, '-c',
+                  'import subprocess,sys,time; '
+                  'subprocess.Popen([sys.executable, "-c", %r]); time.sleep(10)' % child]
+        plan = self._plan([self._pstep('s1', verify_cmd=verify, timeout=10)],
+                          repo, 'interrupt_verify.json')
+        state = self.root / 'interrupt_verify_state.json'
+        run = orch.ParallelRun(plan, state, 'rint')
+        real_sleep = time.sleep
+
+        real_communicate = subprocess.Popen.communicate
+
+        def interrupting_communicate(proc, *args, **kwargs):
+            if any('subprocess.Popen' in str(item) for item in (proc.args or [])):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        saved = json.loads(state.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        saved = {}
+                    row = saved.get('steps', {}).get('s1', {})
+                    if (row.get('verify_started') and row.get('worktree_path') and
+                            (Path(row['worktree_path']) / 'started').exists()):
+                        raise KeyboardInterrupt
+                    real_sleep(.02)
+            return real_communicate(proc, *args, **kwargs)
+
+        with patch.object(subprocess.Popen, 'communicate', interrupting_communicate):
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        self.assertTrue(saved['steps']['s1']['verify_started'])
+        self.assertEqual(saved['steps']['s1']['status'], 'VERIFYING')
+        self.assertIsNone(saved['steps']['s1']['verify_rc'])
+        directory = Path(saved['steps']['s1']['worktree_path'])
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not (directory / 'started').exists():
+            real_sleep(.02)
+        self.assertTrue((directory / 'started').exists())
+        real_sleep(1.2)
+        self.assertFalse((directory / 'survived').exists())
+
+    def test_parallel_verify_saves_before_start_and_resume_refuses_rerun(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_pre'))
+        verify_log = self.root / 'verify_pre.log'
+        verify = [sys.executable, '-c',
+                  "import sys, time; from pathlib import Path; "
+                  "Path(%r).open('a').write('run\\n'); time.sleep(.5)" % str(verify_log)]
+        plan = self._plan([self._pstep('s1', verify_cmd=verify)], repo, 'pre_verify.json')
+        state = self.root / 'pre_verify_state.json'
+        run = orch.ParallelRun(plan, state, 'rpre')
+        result = {}
+
+        def target():
+            result['code'] = run.execute()
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 3
+        saved = None
+        while time.monotonic() < deadline:
+            try:
+                saved = json.loads(state.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                saved = None
+            if saved and saved['steps']['s1'].get('verify_started'):
+                break
+            time.sleep(.02)
+        self.assertIsNotNone(saved)
+        self.assertTrue(saved['steps']['s1']['verify_started'])
+        self.assertEqual(saved['steps']['s1']['status'], 'VERIFYING')
+        self.assertIsNone(saved['steps']['s1']['verify_rc'])
+        snapshot = self.root / 'pre_verify_interrupted.json'
+        snapshot.write_text(json.dumps(saved), encoding='utf-8')
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+        resumed = orch.ParallelRun(plan, snapshot, 'rpre')
+        code, _, _ = self._capture(resumed.execute, out=self._out)
+        self.assertEqual(code, 1)
+        row = resumed.state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertIn('interrupted', row['error'])
+        self.assertEqual(verify_log.read_text(encoding='utf-8').splitlines(), ['run'])
+
+    def test_parallel_verify_failure_and_timeout_recheck_files(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_recheck'))
+        fail_verify = [sys.executable, '-c',
+                       "from pathlib import Path; Path('extra-s1.txt').write_text('x'); "
+                       "import sys; sys.exit(3)"]
+        timeout_verify = [sys.executable, '-c',
+                          "from pathlib import Path; import time; "
+                          "Path('extra-s2.txt').write_text('y'); time.sleep(10)"]
+        plan = self._plan([
+            self._pstep('s1', allow=['step-s1.txt', 'extra-s1.txt'],
+                        verify_cmd=fail_verify),
+            self._pstep('s2', allow=['step-s2.txt', 'extra-s2.txt'],
+                        verify_cmd=timeout_verify, timeout=1),
+        ], repo, 'recheck_plan.json', max_parallel=2)
+        state = self.root / 'recheck_state.json'
+        with self.assertRaises(api.LiteOrcheError) as ctx:
+            api.run_parallel(plan, state, 'rrecheck', out=self._out)
+        result = ctx.exception.result
+        self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ('timeout', 124))
+        self.assertEqual(result['status'], 'timeout')
+        steps = {s['step_id']: s for s in result['steps']}
+        self.assertIn('extra-s1.txt', steps['s1']['changed_files'])
+        self.assertIn('extra-s2.txt', steps['s2']['changed_files'])
+        self.assertEqual(steps['s1']['status'], 'FAILED')
+        self.assertEqual(steps['s2']['status'], 'FAILED')
+
+    def test_parallel_post_verify_git_error_fails_only_that_step(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_git'))
+        verify = [sys.executable, '-c', 'pass']
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=verify),
+            self._pstep('s2', verify_cmd=verify),
+        ], repo, 'post_git_plan.json', max_parallel=2)
+        run = orch.ParallelRun(plan, self.root / 'post_git_state.json', 'rpgit')
+        real = orch.check_files
+        calls = {}
+
+        def flaky(snapshot, allow, no_commit, require_change, cwd=None):
+            calls[cwd] = calls.get(cwd, 0) + 1
+            if Path(str(cwd)).name == 's1' and calls[cwd] == 2:
+                raise orch.GitError('post verify git boom')
+            return real(snapshot, allow, no_commit, require_change, cwd=cwd)
+
+        with patch.object(orch, 'check_files', side_effect=flaky):
+            code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1)
+        rows = run.state['steps']
+        self.assertEqual(rows['s1']['status'], 'FAILED')
+        self.assertIn('post verify git boom', rows['s1']['error'])
+        self.assertEqual(rows['s2']['status'], 'DONE')
+
+    def test_cli_parallel_verify_state_never_stores_secret_output(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_secret'))
+        secret = 'cli-parallel-verify-secret-1234'
+        plan = self._plan([
+            self._pstep('s1', env={'API_TOKEN': secret},
+                        verify_cmd=[sys.executable, '-c',
+                                    "import os; print('OK=' + os.environ['API_TOKEN'])"]),
+            self._pstep('s2', env={'API_TOKEN': secret},
+                        verify_cmd=[sys.executable, '-c',
+                                    "import os, sys; print('BAD=' + os.environ['API_TOKEN']); "
+                                    "sys.exit(3)"]),
+        ], repo, 'cli_secret_verify.json', max_parallel=2)
+        state = self.root / 'cli_secret_verify_state.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rcli_sec'])
+        self.assertEqual(code, 1, out + err)
+        saved_text = state.read_text(encoding='utf-8')
+        self.assertNotIn(secret, saved_text)
+        saved = json.loads(saved_text)
+        rows = saved['steps']
+        self.assertEqual(rows['s1']['status'], 'DONE')
+        self.assertIn('[REDACTED]', rows['s1']['verify_output'])
+        self.assertEqual(rows['s2']['status'], 'FAILED')
+        self.assertIn('[REDACTED]', rows['s2']['verify_output'])
+        self.assertIn('[REDACTED]', rows['s2']['error'])
+        self.assertNotIn(secret, rows['s2']['error'])
+
+    def test_parallel_verify_timeout_json_api_status_and_other_steps_continue(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_vto'))
+        plan = self._plan([
+            self._pstep('s1', verify_cmd=[sys.executable, '-c', 'pass']),
+            self._pstep('s2', verify_cmd=[sys.executable, '-c',
+                                          'import time; time.sleep(10)'], timeout=1),
+        ], repo, 'vtimeout.json', max_parallel=2)
+        state = self.root / 'vtimeout_state.json'
+        code, out, err = self._capture(
+            cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
+                       '--run-id', 'rvto', '--json'])
+        self.assertEqual(code, 124, out + err)
+        envelope = json.loads(out)
+        self.assertEqual((envelope['error']['code'], envelope['result']['status']),
+                         ('timeout', 'timeout'))
+        steps = {s['step_id']: s for s in envelope['result']['steps']}
+        self.assertEqual(steps['s1']['status'], 'DONE')
+        self.assertEqual(steps['s2']['status'], 'FAILED')
+        self.assertEqual(steps['s2']['verify_rc'], 124)
+
+    def test_resume_completed_worker_past_timeout_is_not_failed(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep(
+            'a', timeout=1, verify_cmd=[sys.executable, '-c', 'pass'])], repo, 'late_done.json')
+        path = self.root / 'late_done_state.json'
+        run = orch.ParallelRun(plan, path, 'rlate')
+        info = wt.create_worktree(repo, run.run_id, 'a', run.base_sha,
+                                  worktree_root=run.worktree_root, branch_prefix=run.branch_prefix)
+        run.state['worktrees'].append(info)
+        run.state['steps']['a'].update(
+            worktree_path=str(info['path']), worker_id='worker',
+            status='RUNNING', started_at_epoch=0)
+        run.save()
+        (Path(info['path']) / 'step-a.txt').write_text('done', encoding='utf-8')
+        store = rt.WorkerStore(None, run.run_id, 'worker')
+        store.write_state(dict(status=rt.COMPLETED, attempt_id='late', returncode=0))
+        reply = ('ID: a\nStatus: done\nVerification: pass\nChanged: step-a.txt\n'
+                 'Checks: ok\nNotes: none')
+        with patch.object(orch, 'extract_reply', return_value=reply), \
+             patch.object(orch, 'cancel_worker') as cancel:
+            code, _, _ = self._capture(run.execute, out=self._out)
+        cancel.assert_not_called()
+        self.assertEqual(code, 0)
+        row = run.state['steps']['a']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertEqual(row['verify_rc'], 0)
+
+    def test_parallel_verify_redacts_os_environ_secret_before_state_save(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_envsec'))
+        secret = 'env-verify-secret-token-9876'
+        verify = [sys.executable, '-c',
+                  "import os; print('ENV=' + os.environ['CI_API_TOKEN'])"]
+        plan = self._plan([self._pstep('s1', verify_cmd=verify)], repo, 'envsec.json')
+        state = self.root / 'envsec_state.json'
+        with patch.dict(os.environ, {'CI_API_TOKEN': secret}):
+            run = orch.ParallelRun(plan, state, 'renvsec')
+            code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 0)
+        saved_text = state.read_text(encoding='utf-8')
+        self.assertNotIn(secret, saved_text)
+        row = json.loads(saved_text)['steps']['s1']
+        self.assertEqual(row['status'], 'DONE')
+        self.assertIn('[REDACTED]', row['verify_output'])
+
+    def test_parallel_first_git_check_error_fails_only_that_step(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_firstgit'))
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo,
+                          'first_git.json', max_parallel=2)
+        run = orch.ParallelRun(plan, self.root / 'first_git_state.json', 'rfg1')
+        real = orch.check_files
+        calls = {}
+
+        def flaky(snapshot, allow, no_commit, require_change, cwd=None):
+            calls[cwd] = calls.get(cwd, 0) + 1
+            if Path(str(cwd)).name == 's1' and calls[cwd] == 1:
+                raise orch.GitError('first check git boom')
+            return real(snapshot, allow, no_commit, require_change, cwd=cwd)
+
+        with patch.object(orch, 'check_files', side_effect=flaky):
+            code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1)
+        rows = run.state['steps']
+        self.assertEqual(rows['s1']['status'], 'FAILED')
+        self.assertIn('first check git boom', rows['s1']['error'])
+        self.assertEqual(rows['s2']['status'], 'DONE')
+        self.assertIn('s2', run.state['prediction']['worktrees'])
+        merged = wt.merge_worktrees(repo, run.state, approve=True, step_ids=['s2'])
+        self.assertEqual(merged['merged_steps'], ['s2'])
+
+    def test_parallel_prediction_excludes_broken_git_worktree(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        plan = self._plan([self._pstep('s1'), self._pstep('s2')], repo, 'broken_git.json')
+        run = orch.ParallelRun(plan, self.root / 'broken_git_state.json', 'rbrk')
+        infos = []
+        for sid in ('s1', 's2'):
+            info = wt.create_worktree(
+                repo, run.run_id, sid, base,
+                worktree_root=run.worktree_root, branch_prefix=run.branch_prefix)
+            (Path(info['path']) / ('step-%s.txt' % sid)).write_text(sid + '\n', encoding='utf-8')
+            infos.append(info)
+        run.state['worktrees'] = infos
+        for sid in ('s1', 's2'):
+            run.state['steps'][sid]['status'] = 'DONE'
+        (Path(infos[0]['path']) / '.git').write_text('gitdir: /nonexistent\n', encoding='utf-8')
+        code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1)
+        rows = run.state['steps']
+        self.assertEqual(rows['s1']['status'], 'FAILED')
+        self.assertIn('git', rows['s1']['error'].lower())
+        self.assertEqual(rows['s2']['status'], 'DONE')
+        self.assertEqual(sorted(run.state['prediction']['worktrees']), ['s2'])
+        merged = wt.merge_worktrees(repo, run.state, approve=True, step_ids=['s2'])
+        self.assertEqual(merged['merged_steps'], ['s2'])
+        self.assertEqual((repo / 'step-s2.txt').read_text(encoding='utf-8'), 's2\n')
+
+    def test_parallel_verify_timeout_stops_process_group(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events_tchild'))
+        child = ("from pathlib import Path; import time; "
+                 "time.sleep(1.5); Path('survived').touch()")
+        verify = [sys.executable, '-c',
+                  'import subprocess,sys,time; '
+                  'subprocess.Popen([sys.executable, "-c", %r]); time.sleep(10)' % child]
+        plan = self._plan([self._pstep('s1', verify_cmd=verify, timeout=1)],
+                          repo, 'timeout_child.json')
+        run = orch.ParallelRun(plan, self.root / 'timeout_child_state.json', 'rtchild')
+        started = time.monotonic()
+        code, _, _ = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 124)
+        self.assertLess(time.monotonic() - started, 5)
+        row = run.state['steps']['s1']
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertEqual(row['verify_rc'], 124)
+        time.sleep(1.8)
+        self.assertFalse((Path(row['worktree_path']) / 'survived').exists())
 
     def test_parallel_requires_explicit_allow(self):
         repo = self._git_repo()

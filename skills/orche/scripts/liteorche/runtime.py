@@ -8,11 +8,11 @@ import re
 
 from .platform_compat import (acquire_lock, atomic_write_json, env_value, expand_user,
                               resolve_safe_executable)
-from .profiles import ProfileError, resolve_profile
-from .providers import ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
+from .profiles import ProfileError, _parse_spec, resolve_profile
+from .providers import AgyAdapter, ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
 
 ADAPTERS = {'claude': ClaudeAdapter, 'codex': CodexAdapter,
-            'pi': PiAdapter, 'gemini': GeminiAdapter}
+            'pi': PiAdapter, 'gemini': GeminiAdapter, 'agy': AgyAdapter}
 
 STARTING = 'STARTING'
 RUNNING = 'RUNNING'
@@ -57,7 +57,137 @@ def runtime_root(root=None, *, home=None, env=None):
 def is_read_only(spec):
     return bool(spec.get('read_only') or spec.get('cmd') == 'ask' or
                 spec.get('kind') in ('ask', 'review', 'rev2') or
-                spec.get('mode') in ('read-only', 'readonly', 'read_only'))
+                spec.get('mode') in ('read-only', 'readonly', 'read_only') or
+                (spec.get('provider') == 'agy' and spec.get('mode') == 'plan'))
+
+
+_AGY_MODES = ('accept-edits', 'auto', 'plan')
+_AGY_SAFE_VALUE_OPTIONS = frozenset(('model', 'effort', 'print-timeout', 'log-file'))
+_AGY_SAFE_BOOL_OPTIONS = frozenset(('disable-slash-commands', 'no-server', 'sandbox'))
+
+
+def _agy_arg_modes(args):
+    modes = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not isinstance(arg, str) or not arg.startswith('-'):
+            i += 1
+            continue
+        body = arg[2:] if arg.startswith('--') else arg[1:]
+        name, sep, value = body.partition('=')
+        if name == 'mode':
+            if sep:
+                modes.append(value)
+                i += 1
+            elif i + 1 < len(args):
+                modes.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        elif name in _AGY_SAFE_VALUE_OPTIONS and not sep:
+            i += 2
+        else:
+            i += 1
+    return modes
+
+
+def _agy_validate_args(args, allow_dangerous):
+    """Accept only known safe agy options; reject single/double dash and = forms alike."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not isinstance(arg, str) or not arg.startswith('-') or arg == '--':
+            raise ProfileError('Unsafe profile argument in agy profile')
+        body = arg[2:] if arg.startswith('--') else arg[1:]
+        if not body or body.startswith('-'):
+            raise ProfileError('Unsafe profile argument in agy profile')
+        name, sep, value = body.partition('=')
+        if name == 'dangerously-skip-permissions':
+            if not allow_dangerous:
+                raise ProfileError('Dangerous permission mode requires global opt-in')
+            if sep and value.lower() not in ('true', 'false', '1', '0'):
+                raise ProfileError('Unsafe profile argument in agy profile')
+            i += 1
+            continue
+        if name == 'mode':
+            if not sep:
+                if i + 1 >= len(args):
+                    raise ProfileError('Unsafe profile argument in agy profile')
+                value = args[i + 1]
+                i += 2
+            else:
+                i += 1
+            if value not in _AGY_MODES:
+                raise ProfileError('Unsupported agy mode: ' + str(value))
+            if value == 'auto' and not allow_dangerous:
+                raise ProfileError('Dangerous permission mode requires global opt-in')
+            continue
+        if name in _AGY_SAFE_BOOL_OPTIONS:
+            if sep and value.lower() not in ('true', 'false', '1', '0'):
+                raise ProfileError('Unsafe profile argument in agy profile')
+            i += 1
+            continue
+        if name in _AGY_SAFE_VALUE_OPTIONS:
+            if not sep:
+                if i + 1 >= len(args):
+                    raise ProfileError('Unsafe profile argument in agy profile')
+                value = args[i + 1]
+                i += 2
+            else:
+                i += 1
+            if not isinstance(value, str) or not value or value.startswith('-'):
+                raise ProfileError('Unsafe profile argument in agy profile')
+            continue
+        raise ProfileError('Unsafe profile argument in agy profile')
+
+
+def _read_only_extra(provider, profile, session):
+    """Return provider arguments that enforce read-only mode, or raise ProfileError."""
+    extra = list(profile.get('args') or [])
+    profile_extra = list(extra)
+    if '--' in extra:
+        raise ProfileError('Read-only profiles cannot end option parsing with --')
+    if provider == 'claude':
+        blocked = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
+                   '--mcp-config', '--permission-mode', '--permission-prompt-tool',
+                   '--allowedTools', '--allowed-tools', '--settings', '--add-dir',
+                   '--tools', '--setting-sources', '--plugin-dir')
+        extra.extend(['--tools', 'Read,Grep,Glob', '--strict-mcp-config',
+                      '--permission-prompts', 'none'])
+    elif provider == 'codex':
+        blocked = ('--dangerously-bypass-approvals-and-sandbox', '--yolo', '--full-auto',
+                   '--add-dir', '--profile', '-p', '-a', '--ask-for-approval')
+        if any('sandbox_mode' in arg or 'approval_policy' in arg for arg in extra):
+            raise ProfileError('Read-only Codex profiles cannot override security settings')
+        cleaned = []
+        i = 0
+        while i < len(extra):
+            arg = extra[i]
+            if arg in ('--sandbox', '-s'):
+                i += 2
+                continue
+            if arg.startswith('--sandbox=') or (arg.startswith('-s') and len(arg) > 2):
+                i += 1
+                continue
+            cleaned.append(arg)
+            i += 1
+        extra = cleaned
+        extra.extend(['-c', 'sandbox_mode=read-only'] if session else ['--sandbox', 'read-only'])
+    elif provider == 'pi':
+        blocked = ('--extension', '-e')
+        extra.extend(['--no-mcp', '--tools', 'read,grep,find,ls'])
+    else:
+        raise ProfileError('Cannot enforce read-only mode for ' + provider)
+    if any(arg.split('=', 1)[0] in blocked for arg in profile_extra) or (
+            provider == 'codex' and any(arg.startswith('-a') for arg in profile_extra)):
+        raise ProfileError('Unsafe profile argument in read-only mode')
+    return extra
+
+
+def validate_read_only_profile(provider, profile):
+    """Raise ProfileError unless read-only mode can be enforced for this provider/profile."""
+    _read_only_extra(provider, profile, session=False)
 
 
 def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sandbox=None,
@@ -68,16 +198,28 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         profile_home = str(Path(profile_home).expanduser().resolve())
     if profile is None:
         profile = resolve_profile(spec['provider'], home=profile_home, project_dir=cwd)
+    else:
+        profile = dict(profile)
+        _, inline_model = _parse_spec(spec['provider'])
+        if inline_model and not profile.get('model'):
+            profile['model'] = inline_model
     provider = profile['provider']
     if provider not in ADAPTERS:
         raise ProfileError('Unsupported provider: ' + str(provider))
     adapter = ADAPTERS[provider]()
     mode = spec.get('mode')
     read_only = bool(read_only or is_read_only(spec) or (provider == 'pi' and mode == 'plan') or
+                     (provider == 'agy' and (
+                         mode == 'plan' or profile.get('mode') == 'plan'
+                         or 'plan' in _agy_arg_modes(profile.get('args') or []))) or
                      (provider == 'codex' and (sandbox or mode or profile.get('sandbox')) == 'read-only'))
     if read_only:
         if sandbox and sandbox != 'read-only':
             raise ProfileError('Cannot elevate a read-only session')
+        if provider == 'agy':
+            raise ProfileError(
+                'Cannot enforce read-only mode for agy: --mode plan does not override '
+                'user allow rules and no verified session-wide deny settings exist')
         mode = 'read-only'
     live = adapter.capabilities.supports_live_permission and not read_only
     options = dict(model=profile.get('model'), live_permission=live,
@@ -85,61 +227,41 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     extra = list(profile.get('args') or [])
     profile_extra = list(extra)
     if read_only:
-        if '--' in extra:
-            raise ProfileError('Read-only profiles cannot end option parsing with --')
-        if provider == 'claude':
-            blocked = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
-                       '--mcp-config', '--permission-mode', '--permission-prompt-tool',
-                       '--allowedTools', '--allowed-tools', '--settings', '--add-dir',
-                       '--tools', '--setting-sources', '--plugin-dir')
-            extra.extend(['--tools', 'Read,Grep,Glob', '--strict-mcp-config',
-                          '--permission-prompts', 'none'])
-        elif provider == 'codex':
-            blocked = ('--dangerously-bypass-approvals-and-sandbox', '--yolo', '--full-auto',
-                       '--add-dir', '--profile', '-p', '-a', '--ask-for-approval')
-            if any('sandbox_mode' in arg or 'approval_policy' in arg for arg in extra):
-                raise ProfileError('Read-only Codex profiles cannot override security settings')
-            cleaned = []
-            i = 0
-            while i < len(extra):
-                arg = extra[i]
-                if arg in ('--sandbox', '-s'):
-                    i += 2
-                    continue
-                if arg.startswith('--sandbox=') or (arg.startswith('-s') and len(arg) > 2):
-                    i += 1
-                    continue
-                cleaned.append(arg)
-                i += 1
-            extra = cleaned
-            extra.extend(['-c', 'sandbox_mode=read-only'] if session else ['--sandbox', 'read-only'])
-        elif provider == 'pi':
-            blocked = ('--extension', '-e')
-            extra.extend(['--no-mcp', '--tools', 'read,grep,find,ls'])
-        else:
-            raise ProfileError('Cannot enforce read-only mode for ' + provider)
-        if any(arg.split('=', 1)[0] in blocked for arg in profile_extra) or (
-                provider == 'codex' and any(arg.startswith('-a') for arg in profile_extra)):
-            raise ProfileError('Unsafe profile argument in read-only mode')
+        extra = _read_only_extra(provider, profile, session)
     elif provider == 'codex':
         options['sandbox'] = sandbox or mode or profile.get('sandbox')
     elif provider == 'gemini':
         options['approval_mode'] = mode or profile.get('approval_mode')
         options['sandbox'] = profile.get('sandbox')
+    elif provider == 'agy':
+        requested = mode or profile.get('mode') or 'accept-edits'
+        if requested == 'default':
+            requested = 'accept-edits'
+        if requested not in _AGY_MODES:
+            raise ProfileError('Unsupported agy mode: ' + str(requested))
+        options['mode'] = requested
+        _agy_validate_args(profile_extra, bool(profile.get('allow_dangerous')))
     else:
         options['permission_mode'] = mode or profile.get('permission_mode')
     if provider == 'pi':
         options['thinking'] = options['effort']
-    if not profile.get('allow_dangerous') and (options.get('sandbox') == 'danger-full-access'
-                                               or options.get('approval_mode') == 'yolo'
-                                               or options.get('permission_mode') == 'bypassPermissions'):
+    if not profile.get('allow_dangerous') and (
+            options.get('sandbox') == 'danger-full-access'
+            or options.get('approval_mode') == 'yolo'
+            or options.get('permission_mode') == 'bypassPermissions'
+            or (provider == 'agy' and options.get('mode') == 'auto')):
         raise ProfileError('Dangerous permission mode requires global opt-in')
-    if session:
-        if not adapter.capabilities.supports_resume:
-            raise ProfileError('Provider does not support resume: ' + provider)
-        cmd = adapter.build_resume_cmd(session, prompt, **options)
-    else:
-        cmd = adapter.build_launch_cmd(prompt, **options)
+    try:
+        if session:
+            if not adapter.capabilities.supports_resume:
+                raise ProfileError('Provider does not support resume: ' + provider)
+            cmd = adapter.build_resume_cmd(session, prompt, **options)
+        else:
+            cmd = adapter.build_launch_cmd(prompt, **options)
+    except ValueError as exc:
+        if provider == 'agy':
+            raise ProfileError(str(exc)) from exc
+        raise
     exe = profile.get('executable') or cmd[0]
     try:
         cmd[0] = resolve_safe_executable(exe, cwd=cwd, env=env)

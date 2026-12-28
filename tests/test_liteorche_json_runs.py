@@ -325,7 +325,8 @@ class RunJsonTests(JsonRunsTestBase):
 class ParallelJsonTests(JsonRunsTestBase):
     def test_parallel_dry_run_data(self):
         repo = self.repo()
-        plan = self.run_plan(repo, [self.step('s1', allow=['a.txt']),
+        plan = self.run_plan(repo, [self.step('s1', allow=['a.txt'],
+                                             verify_cmd=['py', '-c', 'pass']),
                                     self.step('s2', allow=[])], 'parallel.json')
         state = self.root / 'pstate.json'
         data, _ = self.invoke('run-parallel', '--plan', plan, '--state', state,
@@ -338,6 +339,7 @@ class ParallelJsonTests(JsonRunsTestBase):
         self.assertEqual(steps['s1']['branch'], 'liteorche/rp/s1')
         self.assertEqual(steps['s2']['allow'], [])
         self.assertEqual(steps['s1']['title'], 'Task s1')
+        self.assertEqual(steps['s1']['verify_cmd'], ['py', '-c', 'pass'])
         self.assertFalse(state.exists())
 
     def test_parallel_success_partial_and_approval(self):

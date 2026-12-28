@@ -224,6 +224,33 @@ def cmd_ask(args):
     print(cap_ask_output(reply))
 
 
+def debate_worker(args, redact_output=True):
+    question = read_question(args.question)
+    if not question.strip():
+        raise ValueError('empty question')
+    return api.debate(question, args.participants, run_id=args.run_id,
+                      thinking=args.thinking, cwd=args.cwd, timeout=args.timeout,
+                      waiter=wait_worker, redact_output=redact_output)
+
+
+def format_debate(result):
+    lines = []
+    for rnd in result.get('rounds', []):
+        lines.append(f"Round {rnd['round']}")
+        for answer in rnd.get('answers', []):
+            lines.append(f"[{answer['label']}]\n{cap_ask_output(answer['reply'])}")
+    labels = result.get('labels') or {}
+    if labels:
+        lines.append('Labels: ' + ', '.join(
+            f"{label}={name}" for label, name in labels.items()))
+    return '\n'.join(lines)
+
+
+def cmd_debate(args):
+    result = text_call(debate_worker, args, redact_output=False)
+    print(format_debate(result))
+
+
 PEEK_MAX_LINES = 200
 PEEK_MAX_BYTES = 8192
 ASK_LIMIT = 2048
@@ -353,6 +380,10 @@ def json_ask(args):
     if not wait_code(result) and not result['reply'].strip():
         return 1, result, error_info('empty_reply', 'ask: empty reply')
     return wait_outcome(result)
+
+
+def json_debate(args):
+    return 0, debate_worker(args), None
 
 
 def json_inspect(args):
@@ -635,6 +666,17 @@ def main(argv=None):
     p_ask.add_argument("--question", required=True)
     p_ask.set_defaults(func=cmd_ask)
     add_json(p_ask, json_ask)
+
+    p_debate = sub.add_parser("debate")
+    p_debate.add_argument("--run-id", required=True)
+    p_debate.add_argument("--participants", required=True,
+                          help="Comma-separated 2-3 profiles or providers")
+    p_debate.add_argument("--thinking")
+    p_debate.add_argument("--cwd")
+    p_debate.add_argument("--timeout", type=int, default=180)
+    p_debate.add_argument("--question", required=True)
+    p_debate.set_defaults(func=cmd_debate)
+    add_json(p_debate, json_debate)
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--plan", type=Path, required=True)

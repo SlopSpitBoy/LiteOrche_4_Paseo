@@ -1,9 +1,9 @@
 """Local CLI worker orchestration and minimal Python API."""
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 __all__ = [
-    "ask", "run", "run_parallel", "wait", "inspect", "reply",
+    "ask", "debate", "run", "run_parallel", "wait", "inspect", "reply",
     "approve", "cancel", "merge", "clean",
 ]
 

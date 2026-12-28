@@ -571,6 +571,14 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
         raise _api_error(exc) from exc
 
 
+def debate(question, participants, *, run_id=None, thinking=None, cwd=None, timeout=180,
+           env=None, home=None, waiter=wait_worker, redact_output=True):
+    from ._debate import debate as _debate
+    return _debate(question, participants, run_id=run_id, thinking=thinking, cwd=cwd,
+                   timeout=timeout, env=env, home=home, waiter=waiter,
+                   redact_output=redact_output)
+
+
 def reply(worker_id, tail=20, expect='', kind='', *, home=None, env=None):
     if kind not in ('', 'impl', 'review'):
         raise InvalidRequestError("kind must be '', 'impl' or 'review'")
@@ -1050,6 +1058,7 @@ def _parallel_step_result(run, step, row, state):
     changed = list(changes.get(step['step_id']) or [])
     if not changed and isinstance(records.get(step['step_id']), dict):
         changed = list(records[step['step_id']].get('changed_files') or [])
+    verify_rc = row.get('verify_rc')
     item = {
         'step_id': step['step_id'],
         'title': step.get('title', ''),
@@ -1063,6 +1072,9 @@ def _parallel_step_result(run, step, row, state):
         'worktree_path': row.get('worktree_path') or '',
         'changed': changed,
         'changed_files': changed,
+        'verify_rc': verify_rc,
+        'verify_outcome': None if verify_rc is None else ('pass' if verify_rc == 0 else 'fail'),
+        'verify_output': row.get('verify_output') or '',
         'setup_done': bool(row.get('setup_done')),
         'reply_summary': row.get('reply_summary') or '',
         'error': errors.get(step['step_id']) or row.get('error') or '',
@@ -1167,6 +1179,7 @@ def _parallel_dry_result(run):
             'allow': list(step.get('allow') or []),
             'branch': run._planned_branch(step.get('step_id')),
             'setup_cmd': step.get('setup_cmd'),
+            'verify_cmd': step.get('verify_cmd'),
             'timeout': step.get('timeout'),
             'no_commit': bool(step.get('no_commit', True)),
             'env_keys': sorted(env) if isinstance(env, dict) else [],

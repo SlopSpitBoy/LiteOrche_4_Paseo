@@ -491,9 +491,49 @@ def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None,
             _emit(sink, permission_summary(store, latest, scrub))
 
 
+def _worker_provider(store, state):
+    provider = state.get('provider')
+    if isinstance(provider, str) and provider:
+        return provider
+    attempt = state.get('attempt_id')
+    candidates = []
+    if isinstance(attempt, str) and attempt:
+        try:
+            candidates.append(store.worker_dir / ('launch-' + rt._component(attempt) + '.json'))
+        except ValueError:
+            pass
+    try:
+        candidates.extend(sorted(store.worker_dir.glob('launch-*.json'),
+                                 key=lambda p: p.stat().st_mtime, reverse=True))
+    except OSError:
+        pass
+    seen = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            with path.open(encoding='utf-8') as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        name = data.get('provider_name') if isinstance(data, dict) else None
+        if isinstance(name, str) and name:
+            return name
+    return ''
+
+
 def extract_reply(agent_id, tail=60, *, home=None, env=None):
     store = lookup(agent_id, home=home, env=env)
     state = store.read_state()
+    if _worker_provider(store, state) == 'agy':
+        for event in reversed(store.read_events(tail)):
+            if event.get('ts', '') < state.get('started_at', ''):
+                break
+            if event['type'] == 'COMPLETED':
+                result = event['data'].get('result')
+                if isinstance(result, str) and result:
+                    return result
     if state.get('last_message'):
         return state['last_message']
     for event in reversed(store.read_events(tail)):
@@ -1140,7 +1180,7 @@ class Run:
             step['review_provider'],
             home=profile_home_for(self.home, self.env),
             project_dir=str(self.cwd))
-        if reviewer['provider'] in ('pi', 'claude'):
+        if reviewer['provider'] in ('pi', 'claude', 'agy'):
             lines.append('Read the changed files directly. Shell commands are unavailable.')
         else:
             lines.append(

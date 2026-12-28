@@ -69,11 +69,12 @@ def path_state(root, rel):
         return "DIR"
     if not os.path.exists(p):
         return "DELETED"
+    mode = os.stat(p).st_mode & 0o777
     h = hashlib.sha256()
     with open(p, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+    return f"{mode:o}:{h.hexdigest()}"
 
 
 def git_root(cwd=None, env=None):

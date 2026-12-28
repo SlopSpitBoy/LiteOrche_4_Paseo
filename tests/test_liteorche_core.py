@@ -154,14 +154,14 @@ class CoreTests(unittest.TestCase):
                     prepare_launch(self.store, 'a', 'task', spec, session, profile=profile)
 
     def test_read_only_launch_and_resume(self):
-        for provider in ('claude', 'pi', 'codex', 'gemini'):
+        for provider in ('claude', 'pi', 'codex', 'gemini', 'agy'):
             spec = dict(provider=provider, cwd=str(self.root), read_only=True)
             args = (['--sandbox', 'workspace-write'] if provider == 'codex' else
                     ['--tools', 'write'] if provider == 'pi' else ['--verbose'])
             profile = dict(provider=provider, executable=sys.executable, args=args)
             for session in (None, 'previous'):
                 with self.subTest(provider=provider, session=session):
-                    if provider == 'gemini':
+                    if provider in ('gemini', 'agy'):
                         with self.assertRaisesRegex(ProfileError, 'read-only'):
                             prepare_launch(self.store, 'a', 'task', spec, session, profile=profile)
                         continue
@@ -209,9 +209,10 @@ class CoreTests(unittest.TestCase):
         self.assertIn('`init`', helper)
         self.assertIn('`doctor`', helper)
         provider = readme.split('## Provider Support', 1)[1].split('## Quick Setup', 1)[0]
-        for name in ('claude', 'codex', 'pi'):
+        for name in ('claude', 'codex', 'pi', 'agy'):
             self.assertIn('`' + name + '`', provider)
-        self.assertIn('`gemini` cannot enforce read-only mode', provider)
+        self.assertIn('`gemini` and `agy` cannot enforce read-only mode', provider)
+        self.assertIn('`agy --mode plan` does not override user allow rules', provider)
         self.assertNotIn('`pi` has no interactive permission approval', provider)
 
     def test_lock(self):

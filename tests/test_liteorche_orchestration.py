@@ -843,7 +843,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
 
 class RunAndBatchTests(OrchestrationTestBase):
     def test_pi_review_reads_files_without_shell(self):
-        for provider in ('pi/test-model', 'claude/test-model'):
+        for provider in ('pi/test-model', 'claude/test-model', 'agy/test-model'):
             with self.subTest(provider=provider):
                 step = self._step('s1', review=True, review_provider=provider)
                 plan = self._plan([step], self.root)

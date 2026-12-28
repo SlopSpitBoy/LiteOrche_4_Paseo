@@ -93,7 +93,7 @@ class CliTests(unittest.TestCase):
         self.mock(cli, 'resolve_safe_executable', side_effect=lambda name: '/bin/' + name)
         spawn = self.mock(subprocess, 'Popen', side_effect=AssertionError)
         preview = self.invoke('init', '--workflow', '--dry-run')
-        self.assertIn('claude, codex, pi, gemini', preview)
+        self.assertIn('claude, codex, pi, gemini, agy', preview)
         self.assertIn('omp', preview)
         self.assertFalse(config.parent.exists())
         workflow = self.root / 'workflow'
@@ -101,7 +101,7 @@ class CliTests(unittest.TestCase):
         self.invoke('init')
         self.assertFalse(workflow.exists())
         self.assertEqual(json.loads(config.read_text())['profiles'],
-                         {p: {'provider': p} for p in ('claude', 'codex', 'pi', 'gemini')})
+                         {p: {'provider': p} for p in ('claude', 'codex', 'pi', 'gemini', 'agy')})
         self.assertRegex(self.invoke('profiles'), r'codex\s+codex\s+default')
         config.write_text('preserve')
         workflow.mkdir()

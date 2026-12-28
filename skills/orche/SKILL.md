@@ -18,10 +18,11 @@ Use independently verifiable steps. Delegate clear work directly; investigate on
 - See the repository [README.md](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo#helper-commands) for command options, JSON examples, configuration and recovery.
 - First use: preview `init --dry-run`, then with consent run `init` to create missing global profiles. `doctor` checks local signals without model calls. Only run `doctor --smoke --profile NAME` with explicit approval to spend tokens.
 - `init --workflow` optionally creates missing starter files. Full [templates](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/tree/main/templates) live at the repository or kit root, not inside the installed skill.
-- Prefer `--json` on `ask`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply` and `cancel` when parsing output: stdout is one JSON object (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) and progress goes to stderr. Exit codes are unchanged (`0`, `1`, `2`, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout).
+- Prefer `--json` on `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply` and `cancel` when parsing output: stdout is one JSON object (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) and progress goes to stderr. Exit codes are unchanged (`0`, `1`, `2`, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout).
 - Read `PLAN.md` and `BOARD.md` (≤20 lines) under `workflow/` on main or outside Git, otherwise `workflow/branches/<branch-with-slashes-replaced-by-dashes>/`. Only the coordinator updates the board and `NOTES.md`.
 - Check `git status --short`. Require approval before touching pre-edited targets; never auto-commit them. Record the base SHA per tree and retain it through review and fixes.
 - Save `run-id` once. Read `profiles` once, never raw credentials. Choose the lowest adequate tier and thinking level; never exceed the approved ceiling. Use a different model family for review.
+- Supported providers: `claude`, `codex`, `pi`, `gemini`, and `agy`. `agy` limits: no live approval and no verified per-action retry approval (denials fail; `--mode auto` and `--dangerously-skip-permissions` need explicit `allow_dangerous` opt-in); read-only (`ask`, `debate`, `review`, `doctor --smoke`) is refused because `--mode plan` does not enforce it; implementation defaults to `--mode accept-edits`.
 
 ## Approval and stops
 
@@ -38,9 +39,10 @@ Use independently verifiable steps. Delegate clear work directly; investigate on
 - Write UTF-8 briefs literally, never via shell interpolation. Use unique temporary paths for briefs, specs and state outside the tree. Keep IDs unique throughout a run.
 - `run-batch --run-id RUN_ID --spec SPEC --state STATE --timeout 540` handles dispatch through file and reply checks. Use one step or 2–3 independent ones. Shared trees get combined checks only. Avoid redundant polls.
 - `run --plan PLAN --state STATE --dry-run` previews sequential verification, review and checkpoints. Remove `--dry-run` only after approval.
-- For independent Git worktrees preview `run-parallel --plan PLAN --state STATE --dry-run`. Each step **requires `allow`**: exact editable paths; **`[]` = no edits allowed**. Preview `merge` and `clean` separately before requesting approval.
+- For independent Git worktrees preview `run-parallel --plan PLAN --state STATE --dry-run`. Each step **requires `allow`**: exact editable paths; **`[]` = no edits allowed**. Steps may set `verify_cmd` (string or argv, same rules as `run`); the engine runs it in the worktree after worker success, rechecks files, and fails only that step on failure or timeout (it is excluded from `merge`). Preview `merge` and `clean` separately before requesting approval.
 - After timeout (124) or resolved input, resume the identical command and state. Never rewrite an active spec. Stop on any nonzero file-check result.
 - Reuse only eligible idle sessions with matching settings and related files for 2–3 steps. Rotate Claude workers after 3000 idle seconds.
+- For a read-only second opinion, `debate --run-id RUN_ID --participants P1,P2[,P3] --question TEXT` runs two parallel anonymous rounds (labels A/B/C; quorum 2 per round; one shared timeout; timeout or interruption cancels all workers; read-only-unsupported providers are rejected before launch). Use `--json` for `rounds` answers and the separate `labels` map; there is no automatic judge, vote or summary.
 
 ## Brief templates
 

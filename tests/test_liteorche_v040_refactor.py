@@ -226,7 +226,7 @@ class GitErrorTests(RefactorTestBase):
         saved = json.loads(state.read_text(encoding='utf-8'))
         self.assertEqual(saved['steps']['s1']['status'], 'FAILED')
 
-    def test_parallel_observe_giterror_saved_and_propagated(self):
+    def test_parallel_observe_giterror_saved_for_that_step_only(self):
         repo = self.repo()
         plan = self.root / 'observe.json'
         plan.write_text(json.dumps({
@@ -243,15 +243,14 @@ class GitErrorTests(RefactorTestBase):
              patch.object(orch, 'current', return_value={'status': rt.COMPLETED}), \
              patch.object(orch, 'extract_reply', return_value=reply), \
              patch.object(orch, 'check_files', side_effect=GitError('git check boom')):
-            with self.assertRaises(GitError):
-                run._observe_step(run.steps[0], row)
+            run._observe_step(run.steps[0], row)
         self.assertEqual(row['status'], 'FAILED')
         self.assertIn('git check boom', row['error'])
         saved = json.loads(state.read_text(encoding='utf-8'))
         self.assertEqual(saved['steps']['s1']['status'], 'FAILED')
         self.assertIn('git check boom', saved['steps']['s1']['error'])
 
-    def test_parallel_final_recheck_giterror_saved_and_cli_stderr(self):
+    def test_parallel_final_recheck_giterror_saved_for_that_step_only(self):
         repo = self.repo()
         base = run_git(repo, 'rev-parse', 'HEAD').stdout.strip()
         plan = self.root / 'final_git.json'
@@ -267,30 +266,23 @@ class GitErrorTests(RefactorTestBase):
         run.state['worktrees'] = [
             {'step_id': 's1', 'path': str(repo), 'branch': 'b', 'base_sha': base}]
         run.save()
-        prediction = {
-            'method': 'merge-tree', 'base_sha': base, 'has_conflicts': False,
-            'conflicts': [], 'predicted_tree_sha': None, 'warning': '',
-            'worktrees': {'s1': {'tree_sha': 't', 'changed_files': [],
-                                 'branch': 'b', 'path': str(repo)}},
-        }
-        with patch.object(wt, 'predict_conflicts', return_value=prediction), \
-             patch.object(orch, 'git_head', side_effect=GitError('git head boom')):
-            with self.assertRaises(GitError):
-                run.execute(out=lambda text: None)
+        with patch.object(orch, 'git_head', side_effect=GitError('git head boom')):
+            rc = run.execute(out=lambda text: None)
+        self.assertEqual(rc, 1)
         saved = json.loads(state.read_text(encoding='utf-8'))
         self.assertEqual(saved['steps']['s1']['status'], 'FAILED')
         self.assertIn('git head boom', saved['steps']['s1']['error'])
+        self.assertEqual(saved['prediction']['worktrees'], {})
 
-        # Re-run through the CLI boundary: FAILED state stays saved, stderr gets the error.
+        # Re-run through the CLI boundary: the failed step stays saved, output names it.
         saved['steps']['s1'].update(status='DONE', error='')
         state.write_text(json.dumps(saved), encoding='utf-8')
-        with patch.object(wt, 'predict_conflicts', return_value=prediction), \
-             patch.object(orch, 'git_head', side_effect=GitError('git head boom')):
+        with patch.object(orch, 'git_head', side_effect=GitError('git head boom')):
             code, out, err = self.capture(
                 cli.main, ['run-parallel', '--plan', str(plan), '--state', str(state),
                            '--run-id', 'rfg'])
         self.assertEqual(code, 1)
-        self.assertIn('git head boom', err)
+        self.assertIn('git head boom', out)
         saved = json.loads(state.read_text(encoding='utf-8'))
         self.assertEqual(saved['steps']['s1']['status'], 'FAILED')
 
