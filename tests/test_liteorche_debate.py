@@ -373,9 +373,8 @@ class DebateCliTests(unittest.TestCase):
         self.profiles({
             'alpha': {'token': 'TOKONE'},
             'gem': {'token': 'TOKGEM', 'provider': 'gemini'},
-            'ag': {'token': 'TOKAGY', 'provider': 'agy'},
         })
-        for participant, provider in (('gem', 'gemini'), ('ag', 'agy')):
+        for participant, provider in (('gem', 'gemini'),):
             with self.subTest(provider=provider):
                 code, out, err = self.invoke(
                     'debate', '--run-id', 'rdeb6', '--participants',

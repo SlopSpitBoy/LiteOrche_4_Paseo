@@ -157,17 +157,21 @@ class CoreTests(unittest.TestCase):
         for provider in ('claude', 'pi', 'codex', 'gemini', 'agy'):
             spec = dict(provider=provider, cwd=str(self.root), read_only=True)
             args = (['--sandbox', 'workspace-write'] if provider == 'codex' else
-                    ['--tools', 'write'] if provider == 'pi' else ['--verbose'])
+                    ['--tools', 'write'] if provider == 'pi' else [] if provider == 'agy' else ['--verbose'])
             profile = dict(provider=provider, executable=sys.executable, args=args)
             for session in (None, 'previous'):
                 with self.subTest(provider=provider, session=session):
-                    if provider in ('gemini', 'agy'):
+                    if provider == 'gemini':
                         with self.assertRaisesRegex(ProfileError, 'read-only'):
                             prepare_launch(self.store, 'a', 'task', spec, session, profile=profile)
                         continue
                     data = prepare_launch(self.store, 'a', 'task', spec, session, profile=profile)
                     self.assertTrue(data['spec']['read_only'])
                     self.assertFalse(data['live_permission'])
+                    if provider == 'agy':
+                        index = data['cmd'].index('--mode')
+                        self.assertEqual(data['cmd'][index + 1], 'plan')
+                        continue
                     flags = {'claude': ['--tools', 'Read,Grep,Glob', '--strict-mcp-config',
                                         '--permission-prompts', 'none'],
                              'pi': ['--no-mcp', '--tools', 'read,grep,find,ls'],
@@ -211,8 +215,8 @@ class CoreTests(unittest.TestCase):
         provider = readme.split('## Provider Support', 1)[1].split('## Quick Setup', 1)[0]
         for name in ('claude', 'codex', 'pi', 'agy'):
             self.assertIn('`' + name + '`', provider)
-        self.assertIn('`gemini` and `agy` cannot enforce read-only mode', provider)
-        self.assertIn('`agy --mode plan` does not override user allow rules', provider)
+        self.assertIn('`gemini` cannot enforce read-only mode', provider)
+        self.assertIn('your own `agy` allow rules can still apply', provider)
         self.assertNotIn('`pi` has no interactive permission approval', provider)
 
     def test_lock(self):

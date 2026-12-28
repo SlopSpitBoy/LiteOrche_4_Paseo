@@ -187,28 +187,19 @@ class AgyRuntimeTests(unittest.TestCase):
                     for arg in safe:
                         self.assertIn(arg, data['cmd'])
 
-    def test_read_only_sessions_are_refused(self):
+    def test_read_only_sessions_use_plan_mode(self):
         with patch('liteorche.runtime.resolve_safe_executable', return_value=sys.executable):
-            specs = (
-                dict(provider='agy/gemini-4-neon', cwd=str(self.root), cmd='ask'),
-                dict(provider='agy/gemini-4-neon', cwd=str(self.root), kind='review'),
-                dict(provider='agy/gemini-4-neon', cwd=str(self.root), mode='plan'),
-                dict(provider='agy/gemini-4-neon', cwd=str(self.root), read_only=True),
-            )
-            for spec in specs:
-                with self.subTest(spec=spec), self.assertRaisesRegex(
-                        ProfileError, 'Cannot enforce read-only mode for agy'):
-                    prepare_launch(self.store, 'a', 'task', spec, profile=self.profile())
-            spec = dict(provider='agy', cwd=str(self.root))
-            with self.assertRaisesRegex(ProfileError, 'Cannot enforce read-only mode for agy'):
-                prepare_launch(self.store, 'a', 'task', spec,
-                               profile=self.profile(mode='plan'))
-            for args in (['--mode', 'plan'], ['--mode=plan'], ['-mode=plan'],
-                         ['-mode', 'plan']):
-                with self.subTest(args=args), self.assertRaisesRegex(
-                        ProfileError, 'Cannot enforce read-only mode for agy'):
+            spec = dict(provider='agy/gemini-4-neon', cwd=str(self.root), read_only=True)
+            data = prepare_launch(self.store, 'a', 'task', spec,
+                                  profile=self.profile(mode='accept-edits'))
+            index = data['cmd'].index('--mode')
+            self.assertEqual(data['cmd'][index + 1], 'plan')
+            self.assertEqual(data['cmd'].count('--mode'), 1)
+            for args in (['--mode', 'accept-edits'], ['-mode=auto'],
+                         ['--dangerously-skip-permissions']):
+                with self.subTest(args=args), self.assertRaises(ProfileError):
                     prepare_launch(self.store, 'a', 'task', spec,
-                                   profile=self.profile(args=args))
+                                   profile=self.profile(args=args, allow_dangerous=True))
 
     def test_unsafe_args_and_dangerous_modes_rejected(self):
         with patch('liteorche.runtime.resolve_safe_executable', return_value=sys.executable):

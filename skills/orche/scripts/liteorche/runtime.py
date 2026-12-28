@@ -177,6 +177,12 @@ def _read_only_extra(provider, profile, session):
     elif provider == 'pi':
         blocked = ('--extension', '-e')
         extra.extend(['--no-mcp', '--tools', 'read,grep,find,ls'])
+    elif provider == 'agy':
+        # Plan mode is a best-effort restriction: user allow rules can still apply.
+        _agy_validate_args(profile_extra, False)
+        if any(mode != 'plan' for mode in _agy_arg_modes(profile_extra)):
+            raise ProfileError('Unsafe profile argument in read-only mode')
+        blocked = ('--dangerously-skip-permissions', '-dangerously-skip-permissions')
     else:
         raise ProfileError('Cannot enforce read-only mode for ' + provider)
     if any(arg.split('=', 1)[0] in blocked for arg in profile_extra) or (
@@ -216,10 +222,6 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     if read_only:
         if sandbox and sandbox != 'read-only':
             raise ProfileError('Cannot elevate a read-only session')
-        if provider == 'agy':
-            raise ProfileError(
-                'Cannot enforce read-only mode for agy: --mode plan does not override '
-                'user allow rules and no verified session-wide deny settings exist')
         mode = 'read-only'
     live = adapter.capabilities.supports_live_permission and not read_only
     options = dict(model=profile.get('model'), live_permission=live,
@@ -228,6 +230,8 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     profile_extra = list(extra)
     if read_only:
         extra = _read_only_extra(provider, profile, session)
+        if provider == 'agy':
+            options['mode'] = 'plan'
     elif provider == 'codex':
         options['sandbox'] = sandbox or mode or profile.get('sandbox')
     elif provider == 'gemini':

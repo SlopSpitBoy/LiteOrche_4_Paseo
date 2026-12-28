@@ -22,7 +22,7 @@ Use independently verifiable steps. Delegate clear work directly; investigate on
 - Read `PLAN.md` and `BOARD.md` (≤20 lines) under `workflow/` on main or outside Git, otherwise `workflow/branches/<branch-with-slashes-replaced-by-dashes>/`. Only the coordinator updates the board and `NOTES.md`.
 - Check `git status --short`. Require approval before touching pre-edited targets; never auto-commit them. Record the base SHA per tree and retain it through review and fixes.
 - Save `run-id` once. Read `profiles` once, never raw credentials. Choose the lowest adequate tier and thinking level; never exceed the approved ceiling. Use a different model family for review.
-- Supported providers: `claude`, `codex`, `pi`, `gemini`, and `agy`. `agy` limits: no live approval and no verified per-action retry approval (denials fail; `--mode auto` and `--dangerously-skip-permissions` need explicit `allow_dangerous` opt-in); read-only (`ask`, `debate`, `review`, `doctor --smoke`) is refused because `--mode plan` does not enforce it; implementation defaults to `--mode accept-edits`.
+- Supported providers: `claude`, `codex`, `pi`, `gemini`, and `agy`. `agy` limits: no live approval and no verified per-action retry approval (denials fail; `--mode auto` and `--dangerously-skip-permissions` need explicit `allow_dangerous` opt-in); read-only (`ask`, `debate`, `review`, `doctor --smoke`) uses `--mode plan`, which is best effort (user allow rules can still apply); implementation defaults to `--mode accept-edits`.
 
 ## Approval and stops
 
