@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from . import runtime as rt
+from .git_checks import GitError
 from .platform_compat import atomic_write_json, is_locked
 from .profiles import ProfileError
 
@@ -38,10 +39,9 @@ class ParallelRun:
         self.cwd = Path(cwd).resolve()
         if not self.cwd.is_dir():
             raise orch.RunError(f"cwd does not exist: {self.cwd}", code=2)
-        with orch.working_dir(str(self.cwd)):
-            if not orch.in_git_repo():
-                raise orch.RunError("run-parallel requires a Git repository", code=2)
-            self.repo_root = Path(orch.git_root())
+        if not orch.in_git_repo(cwd=self.cwd):
+            raise orch.RunError("run-parallel requires a Git repository", code=2)
+        self.repo_root = Path(orch.git_root(cwd=self.cwd))
 
         default_mp = orch.worktrees.DEFAULT_MAX_PARALLEL if orch.worktrees is not None else 3
         mp = max_parallel if max_parallel is not None else plan.get("max_parallel", default_mp)
@@ -105,6 +105,11 @@ class ParallelRun:
             if env is not None and not isinstance(env, dict):
                 raise orch.RunError(f"step {sid}: env must be an object", code=2)
             step["env"] = env
+            if "no_commit" in step:
+                if not isinstance(step["no_commit"], bool):
+                    raise orch.RunError(f"step {sid}: no_commit must be boolean", code=2)
+            else:
+                step["no_commit"] = True
             self.steps.append(step)
 
         if self.state_path.exists():
@@ -135,8 +140,7 @@ class ParallelRun:
                 self.state["steps"].setdefault(step["step_id"], self._new_row())
         else:
             self.run_id = run_id or f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}"
-            with orch.working_dir(str(self.repo_root)):
-                self.base_sha = orch.git_head()
+            self.base_sha = orch.git_head(cwd=self.repo_root)
             if not self.base_sha:
                 raise orch.RunError("cannot resolve git HEAD (base_sha)", code=2)
             self.state = {
@@ -176,7 +180,7 @@ class ParallelRun:
         safe_step = re.sub(r"[^A-Za-z0-9._-]+", "-", step_id).strip("-") or "step"
         return f"{self.branch_prefix}/{safe_run}/{safe_step}"
 
-    def dry_run(self):
+    def dry_run(self, *, out=None, emit=None):
         lines = [
             f"PARALLEL RUN: {self.run_id} | repo: {self.repo_root} | "
             f"base_sha: {self.base_sha[:12]} | max_parallel: {self.max_parallel}",
@@ -195,7 +199,11 @@ class ParallelRun:
                 self._planned_branch(step["step_id"]),
                 setup or "-",
             ]))
-        print(orch.cap_output("\n".join(lines), orch.OUTPUT_LIMIT))
+        text = orch.cap_output("\n".join(lines), orch.OUTPUT_LIMIT)
+        sink = out if out is not None else emit
+        if sink is not None:
+            orch._emit(sink, text)
+        return text
 
     def _write_brief(self, step_id, brief):
         text = brief.strip()
@@ -262,7 +270,12 @@ class ParallelRun:
             )
             prompt = self._write_brief(sid, step["brief"]).read_text(encoding="utf-8")
             orch.dispatch(self.run_id, spec, prompt, row, self.save, key="agent_id", phase="impl", env=env)
-        except (wt.WorktreeError, ProfileError, OSError, ValueError, KeyError, TypeError) as exc:
+        except GitError as exc:
+            row.update(status="FAILED", error=str(exc)[:300])
+            self.save()
+            raise
+        except (wt.WorktreeError, ProfileError, OSError, ValueError,
+                KeyError, TypeError) as exc:
             row.update(status="FAILED", error=str(exc)[:300])
             self.save()
 
@@ -289,9 +302,15 @@ class ParallelRun:
                     (m[1] for line in orch.clean_lines(text) if (m := orch.STATUS_LINE_RE.match(line))), ""
                 ).lower().rstrip(".").strip()
                 if token in ("완료", "done"):
-                    with orch.working_dir(row['worktree_path']):
-                        _, rc, error = orch.check_files({'git': True, 'head': self.base_sha},
-                                                        step['allow'], False, False)
+                    try:
+                        _, rc, error = orch.check_files(
+                            {'git': True, 'head': self.base_sha}, step['allow'],
+                            step['no_commit'], False, cwd=row['worktree_path'],
+                            env=step.get('env'))
+                    except GitError as exc:
+                        row.update(status='FAILED', error=str(exc)[:300])
+                        self.save()
+                        raise
                     row.update(status='FAILED' if rc else 'DONE', error=error)
                     row["archived"], _ = orch.archive_quietly(agent_id)
                 else:
@@ -320,7 +339,7 @@ class ParallelRun:
         except (OSError, ValueError, KeyError):
             return False
 
-    def execute(self, timeout=None):
+    def execute(self, timeout=None, *, out=None, emit=None):
         wt = orch._require_worktrees()
         rows = self.state['steps']
         previous = (self.state.get('prediction') or {}).get('worktrees', {})
@@ -379,10 +398,20 @@ class ParallelRun:
                     if rows[sid]['status'] != 'DONE':
                         continue
                     root = snapshot_info['path']
-                    allowed = {os.path.relpath(os.path.join(root, p), root)
-                               for p in by_id[sid]['allow']}
-                    with orch.working_dir(root):
-                        paths = set(snapshot_info['changed_files']) | orch.staged_entries().keys()
+                    try:
+                        if by_id[sid].get('no_commit', True):
+                            head = orch.git_head(cwd=root)
+                            if head != self.base_sha:
+                                rows[sid].update(status='FAILED', error='UNEXPECTED_COMMIT')
+                                continue
+                        allowed = {os.path.relpath(os.path.join(root, p), root)
+                                   for p in by_id[sid]['allow']}
+                        paths = (set(snapshot_info['changed_files'])
+                                 | orch.staged_entries(cwd=root).keys())
+                    except GitError as exc:
+                        rows[sid].update(status='FAILED', error=str(exc)[:300])
+                        self.save()
+                        raise
                     outside = sorted(p for p in paths if os.path.normpath(p) not in allowed)
                     if outside:
                         rows[sid].update(status='FAILED', error='UNEXPECTED: ' + ', '.join(outside))
@@ -390,6 +419,9 @@ class ParallelRun:
                     prediction['worktrees'].update({sid: saved[sid] for sid in merged})
                     del self.state['merged_snapshots']
                 self.state['prediction'] = prediction
+            except GitError:
+                self.save()
+                raise
             except Exception as exc:
                 self.state['prediction'] = {'error': str(exc)[:300] or type(exc).__name__}
         elif not active:
@@ -426,10 +458,12 @@ class ParallelRun:
 
         lines.append(f"NEXT: merge --state {self.state_path} --approve [--commit] [--step <id>]")
         lines.append(f"      clean --state {self.state_path} --approve [--force] [--step <id>]")
-        print(orch.cap_output(
+        text = orch.cap_output(
             "\n".join(lines), orch.OUTPUT_LIMIT,
             self.state_path.with_name(self.state_path.name + ".log"),
-        ))
+        )
+        sink = out if out is not None else emit
+        orch._emit(sink, text)
 
         if timed_out:
             return 124
@@ -458,14 +492,20 @@ def _parallel_lock(path):
 def cmd_run_parallel(args):
     try:
         if args.dry_run:
-            ParallelRun(args.plan, args.state, args.run_id, args.max_parallel, args.timeout).dry_run()
+            text = ParallelRun(args.plan, args.state, args.run_id,
+                               args.max_parallel, args.timeout).dry_run()
+            if isinstance(text, str):
+                sys.stdout.write(text + "\n")
             return
         with _parallel_lock(args.state):
             run = ParallelRun(args.plan, args.state, args.run_id, args.max_parallel, args.timeout)
-            rc = run.execute(args.timeout)
+            rc = run.execute(args.timeout, out=sys.stdout)
     except orch.RunError as exc:
         sys.stderr.write(f"run-parallel: {exc}\n")
         sys.exit(exc.code)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, ProfileError) as exc:
         sys.stderr.write(f"run-parallel: {exc}\n")
         sys.exit(2)
@@ -483,12 +523,15 @@ def cmd_merge(args):
             )
             if result.get('merged_steps'):
                 orch.atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2))
-        print(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)))
+        sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
     except orch.RunError as exc:
         sys.stderr.write(f"merge: {exc}\n")
         sys.exit(exc.code)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         sys.stderr.write(f"merge: {exc}\n")
         sys.exit(2)
@@ -506,12 +549,15 @@ def cmd_clean(args):
             if result.get('cleaned'):
                 state['last_clean'] = result
                 orch.atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2))
-        print(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)))
+        sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
     except orch.RunError as exc:
         sys.stderr.write(f"clean: {exc}\n")
         sys.exit(exc.code)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         sys.stderr.write(f"clean: {exc}\n")
         sys.exit(2)

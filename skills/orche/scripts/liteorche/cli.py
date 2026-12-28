@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from . import orchestration as engine, profiles, runtime as rt, usage
+from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
 from .platform_compat import resolve_safe_executable
 
@@ -130,7 +131,7 @@ def cmd_wait(args):
 
 def cmd_approve(args):
     engine.approve(engine.lookup(args.agent_id), args.attempt_id, args.request_id,
-                   args.decision, args.sandbox)
+                   args.decision, args.sandbox, out=sys.stdout)
 
 
 def cmd_cancel(args):
@@ -455,6 +456,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.func(args) or 0
+    except GitError as exc:
+        sys.stderr.write(f'{exc}\n')
+        return 1
     except TimeoutError as exc:
         print(f'{args.cmd}: {exc}', file=sys.stderr)
         return 124

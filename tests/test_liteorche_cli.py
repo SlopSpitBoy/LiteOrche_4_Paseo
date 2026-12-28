@@ -229,7 +229,8 @@ class CliTests(unittest.TestCase):
         approve = self.mock(cli.engine, 'approve')
         self.invoke('approve', 'w', '--attempt-id', 'a', '--request-id', 'b',
                     '--decision', 'allow', '--sandbox', 'read-only')
-        approve.assert_called_once_with(store, 'a', 'b', 'allow', 'read-only')
+        self.assertEqual(approve.call_args.args, (store, 'a', 'b', 'allow', 'read-only'))
+        self.assertIn('out', approve.call_args.kwargs)
         self.mock(cli.engine, 'acquire_lock')
         cancel = self.mock(cli, 'cancel_worker')
         store.read_state.side_effect = [{'status': 'RUNNING'}, {'status': cli.rt.CANCELLED}]
@@ -280,14 +281,16 @@ class CliTests(unittest.TestCase):
         run.return_value.execute.assert_not_called()
         self.invoke(*self.run_args, '--run-id', 'r', '--notify-agent', 'w')
         run.assert_called_with(self.file, self.state, 'r')
-        run.return_value.execute.assert_called_once_with('w')
+        self.assertEqual(run.return_value.execute.call_args.args, ('w',))
+        self.assertIn('out', run.return_value.execute.call_args.kwargs)
         batch = self.mock(cli.engine, 'Batch')
         batch.return_value.wait.return_value = 0
         self.invoke(*self.batch_args, '--timeout', '8')
         args = batch.call_args.args[0]
         self.assertEqual((args.spec, args.state, args.run_id), (self.file, self.state, 'r'))
         batch.return_value.dispatch.assert_called_once_with()
-        batch.return_value.wait.assert_called_once_with(8)
+        self.assertEqual(batch.return_value.wait.call_args.args, (8,))
+        self.assertIn('out', batch.return_value.wait.call_args.kwargs)
 
     def test_reject_dependencies(self):
         self.file.write_text(json.dumps(dict(cwd=str(self.root), batch_index=1,

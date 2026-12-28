@@ -14,6 +14,7 @@ Use independently verifiable steps. Delegate clear work directly; investigate on
 ## Start at the project root
 
 - Set `H` to the absolute path of `scripts/orche_helper.py` inside the installed skill. Run `python3 "$H"` plus the commands below (Windows: `python`, version 3.9+). Substitute literal paths and IDs in nonpersistent shells.
+- Optional: from a repository checkout, `pip install .` (or `pip install -e .`) exposes the same commands as `liteorche ...`; the `orche_helper.py` path remains supported without installing.
 - See the repository [README.md](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo#helper-commands) for command options, JSON examples, configuration and recovery.
 - First use: preview `init --dry-run`, then with consent run `init` to create missing global profiles. `doctor` checks local signals without model calls. Only run `doctor --smoke --profile NAME` with explicit approval to spend tokens.
 - `init --workflow` optionally creates missing starter files. Full [templates](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/tree/main/templates) live at the repository or kit root, not inside the installed skill.

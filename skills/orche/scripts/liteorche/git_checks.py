@@ -6,34 +6,41 @@ import os
 import subprocess
 import sys
 
-from .platform_compat import resolve_safe_executable
+from .platform_compat import clean_env, resolve_safe_executable
 
 
-def git(*args, check=True):
-    executable = resolve_safe_executable("git", cwd=os.getcwd())
+class GitError(RuntimeError):
+    def __init__(self, message, returncode=None):
+        super().__init__(message)
+        self.returncode = returncode
+
+
+def git(*args, check=True, cwd=None, env=None):
+    work_cwd = os.getcwd() if cwd is None else os.fspath(cwd)
+    executable = resolve_safe_executable("git", cwd=work_cwd)
     res = subprocess.run(
         [executable, "-c", "core.quotepath=false", *args], capture_output=True,
-        env={k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')},
+        cwd=work_cwd, env=clean_env(overrides=env),
         encoding="utf-8", errors="replace"
     )
     if check and res.returncode != 0:
-        sys.stderr.write(f"git {' '.join(args)} failed: {res.stderr.strip()}\n")
-        sys.exit(1)
+        raise GitError(f"git {' '.join(args)} failed: {res.stderr.strip()}",
+                       returncode=res.returncode)
     return res
 
 
-def in_git_repo():
-    res = git("rev-parse", "--is-inside-work-tree", check=False)
+def in_git_repo(cwd=None, env=None):
+    res = git("rev-parse", "--is-inside-work-tree", check=False, cwd=cwd, env=env)
     return res.returncode == 0 and res.stdout.strip() == "true"
 
 
-def git_head():
-    res = git("rev-parse", "--verify", "-q", "HEAD", check=False)
+def git_head(cwd=None, env=None):
+    res = git("rev-parse", "--verify", "-q", "HEAD", check=False, cwd=cwd, env=env)
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
-def git_status_paths():
-    out = git("status", "--porcelain", "-z", "-uall").stdout.split("\0")
+def git_status_paths(cwd=None, env=None):
+    out = git("status", "--porcelain", "-z", "-uall", cwd=cwd, env=env).stdout.split("\0")
     paths, i = set(), 0
     while i < len(out):
         entry = out[i]
@@ -48,8 +55,9 @@ def git_status_paths():
     return paths
 
 
-def staged_entries():
-    fields = git('diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z').stdout.split('\0')
+def staged_entries(cwd=None, env=None):
+    fields = git('diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z',
+                 cwd=cwd, env=env).stdout.split('\0')
     return {os.path.normpath(path): entry for entry, path in zip(fields[::2], fields[1::2])}
 
 
@@ -68,54 +76,60 @@ def path_state(root, rel):
     return h.hexdigest()
 
 
-def git_root():
-    return os.path.realpath(git("rev-parse", "--show-toplevel").stdout.strip())
+def git_root(cwd=None, env=None):
+    return os.path.realpath(git("rev-parse", "--show-toplevel", cwd=cwd, env=env).stdout.strip())
 
 
-def snapshot():
-    if not in_git_repo():
+def snapshot(cwd=None, env=None):
+    if not in_git_repo(cwd=cwd, env=env):
         snap = {"git": False}
     else:
-        root = git_root()
+        root = git_root(cwd=cwd, env=env)
         snap = {
             "git": True,
-            "head": git_head(),
-            "index": staged_entries(),
-            "files": {p: path_state(root, p) for p in sorted(git_status_paths())},
+            "head": git_head(cwd=cwd, env=env),
+            "index": staged_entries(cwd=cwd, env=env),
+            "files": {p: path_state(root, p)
+                      for p in sorted(git_status_paths(cwd=cwd, env=env))},
         }
     return snap
 
 
-def cmd_snapshot(args):
-    snap = snapshot()
+def cmd_snapshot(args, cwd=None, env=None):
+    try:
+        snap = snapshot(cwd=cwd, env=env)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     with open(args.snap_file, "w", encoding="utf-8") as f:
         json.dump(snap, f, ensure_ascii=False)
 
 
-def committed_paths(old, new):
+def committed_paths(old, new, cwd=None, env=None):
     if not new or old == new:
         return set()
     if not old:
-        old = git("hash-object", "-t", "tree", os.devnull).stdout.strip()
-    out = git("diff", "--name-only", "-z", "--no-renames", old, new).stdout
+        old = git("hash-object", "-t", "tree", os.devnull, cwd=cwd, env=env).stdout.strip()
+    out = git("diff", "--name-only", "-z", "--no-renames", old, new,
+              cwd=cwd, env=env).stdout
     return {os.path.normpath(p) for p in out.split("\0") if p}
 
 
-def check_files(snap, allow, no_commit, require_change, saved_state=None):
+def check_files(snap, allow, no_commit, require_change, saved_state=None, cwd=None, env=None):
     if not snap.get("git"):
         return [], 0, ""
-    root = git_root()
-    cwd = os.path.realpath(os.getcwd())
-    allowed = {os.path.normpath(os.path.relpath(os.path.join(cwd, p), root)) for p in allow}
+    root = git_root(cwd=cwd, env=env)
+    work_cwd = os.path.realpath(os.getcwd() if cwd is None else os.fspath(cwd))
+    allowed = {os.path.normpath(os.path.relpath(os.path.join(work_cwd, p), root)) for p in allow}
     before = snap.get("files", {})
-    old, new = snap.get("head", ""), git_head()
+    old, new = snap.get("head", ""), git_head(cwd=cwd, env=env)
     if no_commit and old != new:
         return [], 5, "UNEXPECTED_COMMIT"
-    changed = committed_paths(old, new)
-    old_index, index = snap.get('index', {}), staged_entries()
+    changed = committed_paths(old, new, cwd=cwd, env=env)
+    old_index, index = snap.get('index', {}), staged_entries(cwd=cwd, env=env)
     staged = {p for p in old_index.keys() | index.keys() if old_index.get(p) != index.get(p)}
     changed.update(staged)
-    for p in git_status_paths() | set(before):
+    for p in git_status_paths(cwd=cwd, env=env) | set(before):
         if path_state(root, p) != before.get(p):
             changed.add(p)
     if saved_state:
@@ -133,14 +147,19 @@ def check_files(snap, allow, no_commit, require_change, saved_state=None):
     return changed, 0, ""
 
 
-def cmd_check_files(args):
+def cmd_check_files(args, cwd=None, env=None):
     with open(args.snapshot, encoding="utf-8") as f:
         snap = json.load(f)
-    changed, rc, error = check_files(snap, args.allow, args.no_commit, args.require_change)
+    try:
+        changed, rc, error = check_files(
+            snap, args.allow, args.no_commit, args.require_change, cwd=cwd, env=env)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     if not snap.get("git"):
-        print("CHANGED: skipped (non-git)")
+        sys.stdout.write("CHANGED: skipped (non-git)\n")
     elif rc != 5:
-        print("CHANGED:", ", ".join(changed) if changed else "none")
+        sys.stdout.write("CHANGED: " + (", ".join(changed) if changed else "none") + "\n")
     if rc:
         sys.stderr.write(error + "\n")
         sys.exit(rc)

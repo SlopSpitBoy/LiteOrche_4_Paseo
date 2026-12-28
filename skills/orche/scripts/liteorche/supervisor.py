@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 
 try:
-    from .platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
+    from .platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
                                   resolve_safe_executable, terminate_process_tree)
     from .runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
@@ -30,7 +30,7 @@ try:
     from .usage import record_usage
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from liteorche.platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
+    from liteorche.platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
                                            resolve_safe_executable, terminate_process_tree)
     from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
@@ -212,8 +212,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
         popen_kwargs = detached_popen_kwargs()
         popen_kwargs.setdefault('close_fds', True)
-        if overrides:
-            popen_kwargs['env'] = {**os.environ, **overrides}
+        popen_kwargs['env'] = clean_env(overrides=overrides)
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -580,7 +579,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
 
 def launch_detached_supervisor(python_exe, supervisor_script_or_module, config_path,
-                               store, ready_timeout=10.0):
+                               store, ready_timeout=10.0, env=None):
     """Launch a detached supervisor process and wait until it becomes ready."""
     with open(config_path, encoding='utf-8') as stream:
         attempt_id = json.load(stream)['attempt_id']
@@ -590,7 +589,8 @@ def launch_detached_supervisor(python_exe, supervisor_script_or_module, config_p
     else:
         args = [python_exe, '-m', target, str(config_path)]
     proc = detached_popen(args, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          env=clean_env(overrides=env))
     deadline = time.monotonic() + ready_timeout
     while True:
         state = store.read_state()

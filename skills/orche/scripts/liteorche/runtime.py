@@ -25,9 +25,12 @@ CRASHED = 'CRASHED'
 TERMINAL_STATES = frozenset((COMPLETED, FAILED, CANCELLED, CRASHED, RETRY_WITH_APPROVAL))
 
 
-def runtime_root(root=None):
+def runtime_root(root=None, *, home=None, env=None):
     if root is None:
-        root = os.environ.get('LITEORCHE_HOME') or '~/.liteorche'
+        environ = os.environ if env is None else env
+        root = environ.get('LITEORCHE_HOME')
+        if not root:
+            root = os.path.join(os.fspath(home), '.liteorche') if home is not None else '~/.liteorche'
     return Path(root).expanduser()
 
 
@@ -38,7 +41,7 @@ def is_read_only(spec):
 
 
 def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sandbox=None,
-                   *, read_only=False, profile=None, profile_home=None):
+                   *, read_only=False, profile=None, profile_home=None, home=None, env=None):
     """Build a serializable launch record. Only the supervisor loads worker secrets."""
     cwd = str(Path(spec.get('cwd') or '.').resolve(strict=True))
     if profile_home is not None:
@@ -125,7 +128,10 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         cmd[0] = resolve_safe_executable(exe)
     pos = len(cmd) - (provider == 'codex')
     cmd[pos:pos] = extra
-    root = str(runtime_root().resolve())
+    store_root = getattr(store, 'root', None)
+    if store_root is None:
+        store_root = runtime_root(home=home, env=env)
+    root = str(Path(store_root).resolve())
     return dict(run_id=store.run_id, worker_id=store.worker_id, attempt_id=attempt,
                 store_root=root, usage_root=root, profile_home=profile_home,
                 provider_name=provider, model=options['model'],
@@ -148,10 +154,11 @@ def _read_json(path):
 
 
 class WorkerStore:
-    def __init__(self, root, run_id, worker_id):
+    def __init__(self, root, run_id, worker_id, *, home=None, env=None):
         self.run_id = _component(run_id)
         self.worker_id = _component(worker_id)
-        self.worker_dir = runtime_root(root) / 'runs' / run_id / 'workers' / worker_id
+        self.root = runtime_root(root, home=home, env=env)
+        self.worker_dir = self.root / 'runs' / run_id / 'workers' / worker_id
         self.state_path = self.worker_dir / 'state.json'
         self._state_lock = self.worker_dir / 'state.lock'
         self.events_path = self.worker_dir / 'events.jsonl'

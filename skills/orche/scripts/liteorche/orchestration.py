@@ -14,12 +14,12 @@ import tempfile
 import time
 
 from . import runtime as rt
-from .git_checks import (check_files, cmd_check_files, cmd_snapshot, committed_paths,
-                         git, git_head, git_root, git_status_paths, in_git_repo,
-                         path_state, snapshot, staged_entries)
+from .git_checks import (GitError, check_files, cmd_check_files, cmd_snapshot,
+                         committed_paths, git, git_head, git_root, git_status_paths,
+                         in_git_repo, path_state, snapshot, staged_entries)
 from .parallel_run import (ParallelRun, _load_parallel_state, _parallel_lock,
                            cmd_clean, cmd_merge, cmd_run_parallel)
-from .platform_compat import (acquire_lock, atomic_write_json, is_locked,
+from .platform_compat import (acquire_lock, atomic_write_json, clean_env, is_locked,
                               resolve_safe_executable, run_process_group)
 from .profiles import ProfileError, resolve_profile
 from .runtime import ADAPTERS
@@ -40,6 +40,15 @@ def _require_worktrees():
 
 
 INPUT = (rt.WAITING_INPUT, rt.WAITING_PERMISSION, rt.RETRY_WITH_APPROVAL)
+
+
+def _emit(out, text):
+    if out is None:
+        return
+    if callable(out):
+        out(text)
+    else:
+        out.write(text + "\n")
 
 
 def lookup(worker_id, run_id=None):
@@ -76,24 +85,6 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     return rt.prepare_launch(store, attempt, prompt, spec, session, retry_of, sandbox, profile=profile)
 
 
-@contextmanager
-def _temp_env(env):
-    overrides = {k: str(v) for k, v in (env or {}).items() if not k.upper().startswith('GIT_')}
-    git_keys = {k for k in os.environ if k.upper().startswith('GIT_')}
-    saved = {k: os.environ.get(k) for k in git_keys.union(overrides)}
-    try:
-        for key in git_keys:
-            os.environ.pop(key, None)
-        os.environ.update(overrides)
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 def start(store, data, env=None):
     attempt = data['attempt_id']
     path = store.worker_dir / ('launch-' + attempt + '.json')
@@ -105,8 +96,7 @@ def start(store, data, env=None):
     with acquire_lock(store.lock_path, blocking=True):
         atomic_write_json(path, data)
     script = str(Path(__file__).with_name('supervisor.py').resolve())
-    with _temp_env(env):
-        launch_detached_supervisor(sys.executable, script, path, store)
+    launch_detached_supervisor(sys.executable, script, path, store, env=env)
     if store.read_state().get('attempt_id') != attempt:
         raise ValueError('Supervisor failed to start: ' + store.worker_id)
 
@@ -221,7 +211,7 @@ def permission_summary(store, state):
             f"--request-id {req} scope={scope} {json.dumps(data, ensure_ascii=False)}")
 
 
-def approve(store, attempt, req, decision, sandbox=None):
+def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None):
     with acquire_lock(store.worker_dir / 'dispatch.lock'):
         state = current(store, {})
         if state['status'] not in INPUT or state['attempt_id'] != attempt:
@@ -274,10 +264,11 @@ def approve(store, attempt, req, decision, sandbox=None):
         return
 
     # Only the matching grant is eligible during this bounded wait.
+    sink = out if out is not None else emit
     try:
         result = wait_worker(store, timeout=30)
     except TimeoutError:
-        print(f'RUNNING: {store.worker_id} retry {new}; automatic approval window expired')
+        _emit(sink, f'RUNNING: {store.worker_id} retry {new}; automatic approval window expired')
         return
     if result['status'] != rt.WAITING_PERMISSION or result['attempt_id'] != new:
         return
@@ -290,7 +281,7 @@ def approve(store, attempt, req, decision, sandbox=None):
                 and data.get('tool_input') == next_data.get('tool_input')):
             store.write_permission_response(rid, 'allow', attempt_id=new)
         else:
-            print(permission_summary(store, latest))
+            _emit(sink, permission_summary(store, latest))
 
 
 def extract_reply(agent_id, tail=60):
@@ -398,10 +389,10 @@ def cmd_reply(args):
             ok, reason = matches_expected(text, args.expect, args.kind)
         if not ok:
             if text:
-                print(text)
+                sys.stdout.write(text + "\n")
             sys.stderr.write(f"reply validation failed ({reason}).\n")
             sys.exit(2)
-    print(text)
+    sys.stdout.write(text + "\n")
 
 
 def safe_key(key):
@@ -437,16 +428,6 @@ def atomic_write(path, text):
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-
-
-@contextmanager
-def working_dir(path):
-    previous = os.getcwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(previous)
 
 
 class Batch:
@@ -507,8 +488,7 @@ class Batch:
             cwd = spec['cwd']
             snapshots = self.state['cwd_snapshots']
             if cwd not in snapshots:
-                with working_dir(cwd):
-                    snapshots[cwd] = snapshot()
+                snapshots[cwd] = snapshot(cwd=cwd)
             dispatch(self.run_id, spec, spec['brief_file'].read_text(encoding='utf-8'),
                      row, self.save, spec.get('reuse_id'))
 
@@ -555,17 +535,16 @@ class Batch:
                         row["status"] = "FAILED"
                 continue
             specs = [self.config[sid] for sid in members]
-            with working_dir(cwd):
-                changed, rc, error = check_files(
-                    self.state["cwd_snapshots"][cwd], [p for s in specs for p in s["allow"]],
-                    any(s["no_commit"] for s in specs), any(s["require_change"] for s in specs),
-                    saved_state=(self.path, self.saved))
+            changed, rc, error = check_files(
+                self.state["cwd_snapshots"][cwd], [p for s in specs for p in s["allow"]],
+                any(s["no_commit"] for s in specs), any(s["require_change"] for s in specs),
+                saved_state=(self.path, self.saved), cwd=cwd)
             for row in waiting:
                 row.update(changed=changed, check_rc=rc, error=error or row["error"])
                 if row["status"] != "FAILED":
                     row["status"] = "FAILED" if row["error"] else "DONE"
 
-    def summary(self, rc):
+    def summary(self, rc, *, out=None, emit=None):
         self.save()
         lines = []
         for sid, row in self.steps.items():
@@ -586,11 +565,12 @@ class Batch:
                 )
         if self.state["batch_index"] >= 3 and all(r["status"] in ("DONE", "FAILED") for r in self.steps.values()):
             lines.append("HANDOFF_RECOMMENDED: 3+ batches (or ~80k context); handoff at this boundary.")
-        print(cap_output("\n".join(lines), OUTPUT_LIMIT,
-                         self.path.with_name(self.path.name + ".log")))
+        sink = out if out is not None else emit
+        _emit(sink, cap_output("\n".join(lines), OUTPUT_LIMIT,
+                               self.path.with_name(self.path.name + ".log")))
         return rc
 
-    def wait(self, timeout):
+    def wait(self, timeout, *, out=None, emit=None):
         deadline = time.monotonic() + timeout
         rows = self.steps.values()
         while True:
@@ -598,19 +578,19 @@ class Batch:
                 if row['status'] not in ('DONE', 'FAILED', 'checking'):
                     self.observe(sid)
                     if row['status'] == 'NEEDS_INPUT':
-                        return self.summary(1)
+                        return self.summary(1, out=out, emit=emit)
             self.check_groups()
             for sid, row in self.steps.items():
                 if row['status'] == 'DONE' and not self.config[sid]['keep'] and not row['archived']:
                     row['archived'], _ = archive_quietly(row['agent_id'])
             self.save()
             if any(r['status'] == 'FAILED' for r in rows):
-                return self.summary(next((r['check_rc'] for r in rows if r['check_rc']), 1))
+                return self.summary(next((r['check_rc'] for r in rows if r['check_rc']), 1), out=out, emit=emit)
             if all(r['status'] == 'DONE' for r in rows):
-                return self.summary(0)
+                return self.summary(0, out=out, emit=emit)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return self.summary(124)
+                return self.summary(124, out=out, emit=emit)
             time.sleep(min(.15, remaining))
 
 
@@ -620,13 +600,16 @@ def cmd_run_batch(args):
             batch = Batch(args)
             try:
                 batch.dispatch()
-                rc = batch.wait(args.timeout)
+                rc = batch.wait(args.timeout, out=sys.stdout)
             except TimeoutError as exc:
-                print(f'run-batch: {exc}', file=sys.stderr)
-                rc = batch.summary(124)
+                sys.stderr.write(f'run-batch: {exc}\n')
+                rc = batch.summary(124, out=sys.stdout)
             except ProfileError as exc:
-                print(f'run-batch: {exc}', file=sys.stderr)
-                rc = batch.summary(2)
+                sys.stderr.write(f'run-batch: {exc}\n')
+                rc = batch.summary(2, out=sys.stdout)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         sys.stderr.write(f"run-batch: {exc}\n")
         sys.exit(2)
@@ -640,9 +623,10 @@ class RunError(Exception):
         self.status = status
 
 
-def run_verify(cmd, cwd, timeout=540):
+def run_verify(cmd, cwd, timeout=540, env=None):
     try:
-        res = run_process_group(cmd, cwd=str(cwd), timeout=timeout)
+        res = run_process_group(cmd, cwd=str(cwd), timeout=timeout,
+                                env=clean_env(overrides=env))
     except subprocess.TimeoutExpired:
         return 124, f"verify_cmd timeout after {timeout}s"
     except (OSError, ValueError) as exc:
@@ -682,6 +666,8 @@ class Run:
         if not isinstance(cwd, str) or not cwd.strip():
             raise ValueError("plan requires cwd")
         self.cwd = Path(cwd).resolve()
+        if not self.cwd.is_dir():
+            raise ValueError(f"cwd does not exist: {self.cwd}")
         steps = plan.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ValueError("plan requires non-empty steps[]")
@@ -742,6 +728,17 @@ class Run:
                 else:
                     raise ValueError(f"step {sid}: verify_cmd must be a string or list")
             step["verify_cmd"] = verify
+            env = step.get("env")
+            if env is not None:
+                if not isinstance(env, dict) or not all(
+                        isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+                    raise ValueError(f"step {sid}: env must be an object of strings")
+                wt = _require_worktrees()
+                try:
+                    wt.validate_env(env)
+                except wt.WorktreeError as exc:
+                    raise ValueError(f"step {sid}: {exc}")
+            step["env"] = env
             self.steps.append(step)
 
         if self.state_path.exists():
@@ -802,7 +799,7 @@ class Run:
         atomic_write(self.state_path, data)
         self._saved_state_hash = hashlib.sha256(data.encode("utf-8")).hexdigest()
 
-    def dry_run(self):
+    def dry_run(self, *, out=None, emit=None):
         lines = ["STEP | PROFILE | VERIFY | REVIEW | CHECKPOINT"]
         for step in self.steps:
             verify = step.get("verify_cmd")
@@ -818,7 +815,11 @@ class Run:
                 f"yes ({step['review_provider']})" if step["review"] else "no",
                 "yes" if step["checkpoint"] else "no",
             ]))
-        print(cap_output("\n".join(lines), OUTPUT_LIMIT))
+        text = cap_output("\n".join(lines), OUTPUT_LIMIT)
+        sink = out if out is not None else emit
+        if sink is not None:
+            _emit(sink, text)
+        return text
 
     def write_brief(self, tag, brief, kind="impl"):
         text = brief.strip()
@@ -850,7 +851,8 @@ class Run:
                     mode=mode, thinking=thinking, read_only=kind == 'review' or step.get('read_only', False))
         prompt = self.write_brief(tag, brief, kind).read_text(encoding='utf-8')
         key = 'agent_id' if phase == 'impl' else phase + '_agent_id'
-        return dispatch(self.run_id, spec, prompt, row, self.save, reuse, key, phase)
+        return dispatch(self.run_id, spec, prompt, row, self.save, reuse, key, phase,
+                        env=step.get("env"))
 
     def review_brief(self, step, row, prior_findings=""):
         sid = step["step_id"]
@@ -1021,7 +1023,7 @@ class Run:
         archive_quietly(agent_id)
 
     def _cwd_git_root(self):
-        res = git("-C", str(self.cwd), "rev-parse", "--show-toplevel", check=False)
+        res = git("rev-parse", "--show-toplevel", check=False, cwd=self.cwd)
         if res.returncode != 0 or not res.stdout.strip():
             return None
         return os.path.realpath(res.stdout.strip())
@@ -1055,7 +1057,7 @@ class Run:
         root = self._cwd_git_root()
         rel_state = self._state_rel_path(root)
         if (not rel_state or rel_state not in changed or
-                snap.get('index', {}).get(rel_state) != staged_entries().get(rel_state)):
+                snap.get('index', {}).get(rel_state) != staged_entries(cwd=self.cwd).get(rel_state)):
             return changed, check_rc, error
         changed = [p for p in changed if p != rel_state]
         cwd = os.path.realpath(self.cwd)
@@ -1071,24 +1073,22 @@ class Run:
     def check_review_files(self, step, row):
         sid = step["step_id"]
         review_snap = self.state["review_snapshots"][sid]
-        with working_dir(str(self.cwd)):
-            changed, check_rc, error = check_files(
-                review_snap, [], step["no_commit"], False)
-            changed, check_rc, error = self._filter_saved_state(
-                changed, check_rc, error, [], False, review_snap)
+        changed, check_rc, error = check_files(
+            review_snap, [], step["no_commit"], False, cwd=self.cwd)
+        changed, check_rc, error = self._filter_saved_state(
+            changed, check_rc, error, [], False, review_snap)
         if check_rc != 0:
             raise RunError(f"{sid} review file check failed (rc {check_rc}): {error}", code=check_rc)
         return changed, check_rc, error
 
     def check_step_files(self, step, row):
         sid = step["step_id"]
-        with working_dir(str(self.cwd)):
-            changed, check_rc, error = check_files(
-                self.state["snapshots"][sid], step["allow"], step["no_commit"],
-                step["require_change"])
-            changed, check_rc, error = self._filter_saved_state(
-                changed, check_rc, error, step["allow"], step["require_change"],
-                self.state['snapshots'][sid])
+        changed, check_rc, error = check_files(
+            self.state["snapshots"][sid], step["allow"], step["no_commit"],
+            step["require_change"], cwd=self.cwd)
+        changed, check_rc, error = self._filter_saved_state(
+            changed, check_rc, error, step["allow"], step["require_change"],
+            self.state['snapshots'][sid])
         tests_changed = sorted(
             set(row.get("tests_changed", []))
             | {p for p in changed if is_test_path(p)})
@@ -1102,15 +1102,14 @@ class Run:
         fix_snap = self.state.get("fix_snapshots", {}).get(sid)
         if fix_snap is None:
             raise RunError(f"{sid} missing fix snapshot")
-        with working_dir(str(self.cwd)):
-            fix_changed, fix_rc, fix_error = check_files(
-                fix_snap, step["allow"], step["no_commit"], step["require_change"])
-            fix_changed, fix_rc, fix_error = self._filter_saved_state(
-                fix_changed, fix_rc, fix_error, step["allow"], step["require_change"], fix_snap)
-            all_changed, all_rc, all_error = check_files(
-                self.state["snapshots"][sid], step["allow"], step["no_commit"], False)
-            all_changed, all_rc, all_error = self._filter_saved_state(
-                all_changed, all_rc, all_error, step["allow"], False, self.state['snapshots'][sid])
+        fix_changed, fix_rc, fix_error = check_files(
+            fix_snap, step["allow"], step["no_commit"], step["require_change"], cwd=self.cwd)
+        fix_changed, fix_rc, fix_error = self._filter_saved_state(
+            fix_changed, fix_rc, fix_error, step["allow"], step["require_change"], fix_snap)
+        all_changed, all_rc, all_error = check_files(
+            self.state["snapshots"][sid], step["allow"], step["no_commit"], False, cwd=self.cwd)
+        all_changed, all_rc, all_error = self._filter_saved_state(
+            all_changed, all_rc, all_error, step["allow"], False, self.state['snapshots'][sid])
         tests_changed = sorted(
             set(row.get("tests_changed", []))
             | {p for p in list(all_changed) + list(fix_changed) if is_test_path(p)})
@@ -1128,7 +1127,8 @@ class Run:
         sid = step["step_id"]
         if step["verify_cmd"] is None:
             return
-        rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"])
+        rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"],
+                                env=step.get("env"))
         row["verify_rc"] = rc
         self.save()
         if rc != 0:
@@ -1159,8 +1159,7 @@ class Run:
             row.update(status="RUNNING", error="")
             self.save()
         if sid not in self.state["snapshots"]:
-            with working_dir(str(self.cwd)):
-                self.state["snapshots"][sid] = snapshot()
+            self.state["snapshots"][sid] = snapshot(cwd=self.cwd)
             self.save()
         if row.get("phase", "impl") == "impl":
             if row['status'] == 'pending':
@@ -1181,8 +1180,7 @@ class Run:
             self.check_step_files(step, row)
             if step["review"]:
                 rev_id = f"{sid}-rev1"
-                with working_dir(str(self.cwd)):
-                    self.state["review_snapshots"][sid] = snapshot()
+                self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
                 self.start_worker_phase(
                     step, row, "review", rev_id, f"[Orche] review {sid}",
@@ -1192,8 +1190,7 @@ class Run:
                 return
         if row.get("phase") == "review":
             if sid not in self.state["review_snapshots"]:
-                with working_dir(str(self.cwd)):
-                    self.state["review_snapshots"][sid] = snapshot()
+                self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
             review_reply, needs_fix = self.run_review(step, row)
             self.check_review_files(step, row)
@@ -1202,8 +1199,7 @@ class Run:
                 self.finish_step(step, row)
                 return
             if sid not in self.state["fix_snapshots"]:
-                with working_dir(str(self.cwd)):
-                    self.state["fix_snapshots"][sid] = snapshot()
+                self.state["fix_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
             fix_id = f"{sid}-fix1"
             self.start_worker_phase(
@@ -1212,14 +1208,12 @@ class Run:
                 mode=step.get("mode"), thinking=step.get("thinking"))
         if row.get("phase") == "fix":
             self.run_fix(step, row)
-            with working_dir(str(self.cwd)):
-                self.state["review_snapshots"][sid] = snapshot()
+            self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
             self.save()
             self.start_rereview(step, row)
         if row.get("phase") == "rereview":
             if sid not in self.state["review_snapshots"]:
-                with working_dir(str(self.cwd)):
-                    self.state["review_snapshots"][sid] = snapshot()
+                self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
             reply, needs_fix = self.run_rereview(step, row)
             self.check_review_files(step, row)
@@ -1262,7 +1256,7 @@ class Run:
             self.state['notify_error'] = str(exc)
             self.save()
 
-    def execute(self, notify_agent=None):
+    def execute(self, notify_agent=None, *, out=None, emit=None):
         if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input"):
             self.state["notified"] = False
         lines = []
@@ -1302,6 +1296,15 @@ class Run:
                 row['error'] = str(exc)[:300]
                 lines.append(f"{sid} {row['status']}: {exc}")
                 break
+            except GitError as exc:
+                row["status"] = "FAILED"
+                row["error"] = str(exc)[:300]
+                self.state["finished"] = False
+                self.state["stop_reason"] = "failed"
+                self.save()
+                if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
+                    archive_quietly(row["review_agent_id"])
+                raise
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 row["status"] = "FAILED"
                 row["error"] = str(exc)[:300]
@@ -1340,19 +1343,25 @@ class Run:
             self.state_path.with_name(self.state_path.name + ".log"))
         if notify_agent:
             self.notify(notify_agent, output, stop_reason)
-        print(output)
+        sink = out if out is not None else emit
+        _emit(sink, output)
         return rc
 
 
 def cmd_run(args):
     try:
         if args.dry_run:
-            Run(args.plan, args.state, args.run_id).dry_run()
+            text = Run(args.plan, args.state, args.run_id).dry_run()
+            if isinstance(text, str):
+                sys.stdout.write(text + "\n")
             return
         lock_key = "run-" + hashlib.sha256(str(args.state.resolve()).encode()).hexdigest()
         with file_lock(lock_key):
             run = Run(args.plan, args.state, args.run_id)
-            rc = run.execute(args.notify_agent)
+            rc = run.execute(args.notify_agent, out=sys.stdout)
+    except GitError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, ProfileError) as exc:
         sys.stderr.write(f"run: {exc}\n")
         sys.exit(2)

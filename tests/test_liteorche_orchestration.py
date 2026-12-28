@@ -85,7 +85,7 @@ class FakeLauncher:
         self.permission_timeout = 300
 
     def __call__(self, python_exe, supervisor_script_or_module, config_path, store,
-                 ready_timeout=10.0):
+                 ready_timeout=10.0, env=None):
         config = json.loads(Path(config_path).read_text(encoding='utf-8'))
         adapter = FakeAdapter()
         attempt_id = config['attempt_id']
@@ -270,6 +270,9 @@ class OrchestrationTestBase(unittest.TestCase):
                 if result is not None:
                     code = result
         return code, out.getvalue(), err.getvalue()
+
+    def _out(self, text):
+        sys.stdout.write(text + "\n")
 
 
 class LowLevelWorkerTests(OrchestrationTestBase):
@@ -478,79 +481,69 @@ class LowLevelWorkerTests(OrchestrationTestBase):
     def test_index_change_with_identical_working_file(self):
         repo = self._git_repo()
         path = repo / 'a.txt'
-        with orch.working_dir(repo):
-            path.write_text('first')
-            self._git(repo, 'add', 'a.txt')
-            path.write_text('working')
-            snap = orch.snapshot()
-            self.assertEqual(orch.check_files(snap, [], True, False)[0], [])
-            path.write_text('second')
-            self._git(repo, 'add', 'a.txt')
-            path.write_text('working')
-            self.assertEqual(orch.check_files(snap, [], True, False)[:2], (['a.txt'], 3))
-            self.assertEqual(orch.check_files(snap, ['a.txt'], True, True)[:2], (['a.txt'], 0))
+        path.write_text('first')
+        self._git(repo, 'add', 'a.txt')
+        path.write_text('working')
+        snap = orch.snapshot(cwd=repo)
+        self.assertEqual(orch.check_files(snap, [], True, False, cwd=repo)[0], [])
+        path.write_text('second')
+        self._git(repo, 'add', 'a.txt')
+        path.write_text('working')
+        self.assertEqual(orch.check_files(snap, [], True, False, cwd=repo)[:2], (['a.txt'], 3))
+        self.assertEqual(orch.check_files(snap, ['a.txt'], True, True, cwd=repo)[:2], (['a.txt'], 0))
 
     def test_snapshot_and_check_files_codes(self):
         repo = self._git_repo()
-        with orch.working_dir(str(repo)):
-            snap = orch.snapshot()
+        snap = orch.snapshot(cwd=repo)
         self.assertTrue(snap['git'])
         self.assertEqual(snap['files'], {})
 
         (repo / 'allowed.txt').write_text('changed\n', encoding='utf-8')
-        with orch.working_dir(str(repo)):
-            changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True)
+        changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True, cwd=repo)
         self.assertEqual((changed, rc, error), (['allowed.txt'], 0, ''))
 
         (repo / 'extra.txt').write_text('oops\n', encoding='utf-8')
-        with orch.working_dir(str(repo)):
-            changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True)
+        changed, rc, error = orch.check_files(snap, ['allowed.txt'], True, True, cwd=repo)
         self.assertEqual(rc, 3)
         self.assertIn('extra.txt', error)
         self.assertIn('extra.txt', changed)
 
-        with orch.working_dir(str(repo)):
-            snap_clean = orch.snapshot()
-            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True)
+        snap_clean = orch.snapshot(cwd=repo)
+        changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True, cwd=repo)
         self.assertEqual((changed, rc, error), ([], 4, 'NO_ALLOWED_CHANGE'))
 
         (repo / 'allowed.txt').write_text('committed\n', encoding='utf-8')
         self._git(repo, 'add', 'allowed.txt')
         self._git(repo, 'commit', '-q', '-m', 'later')
-        with orch.working_dir(str(repo)):
-            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True)
+        changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], True, True, cwd=repo)
         self.assertEqual((changed, rc, error), ([], 5, 'UNEXPECTED_COMMIT'))
-        with orch.working_dir(str(repo)):
-            # no_commit=False accepts the committed allowed change.
-            changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], False, True)
+        # no_commit=False accepts the committed allowed change.
+        changed, rc, error = orch.check_files(snap_clean, ['allowed.txt'], False, True, cwd=repo)
         self.assertEqual(rc, 0)
         self.assertEqual(changed, ['allowed.txt'])
 
         snap_file = self.root / 'snap.json'
-        with orch.working_dir(str(repo)):
-            code, out, err = self._capture(
-                orch.cmd_snapshot, Namespace(snap_file=str(snap_file)))
+        code, out, err = self._capture(
+            orch.cmd_snapshot, Namespace(snap_file=str(snap_file)), cwd=repo)
         self.assertIsNone(code)
         self.assertTrue(snap_file.exists())
-        with orch.working_dir(str(repo)):
-            code, out, err = self._capture(
-                orch.cmd_check_files,
-                Namespace(snapshot=str(snap_file), allow=['allowed.txt'],
-                          no_commit=True, require_change=False))
+        code, out, err = self._capture(
+            orch.cmd_check_files,
+            Namespace(snapshot=str(snap_file), allow=['allowed.txt'],
+                      no_commit=True, require_change=False), cwd=repo)
         self.assertIsNone(code)
         self.assertIn('CHANGED:', out)
 
     def test_snapshot_non_git_and_lock(self):
         non_git = self.root / 'plain'
         non_git.mkdir()
-        with orch.working_dir(str(non_git)):
-            self.assertEqual(orch.snapshot(), {'git': False})
-            snap_file = self.root / 'plain_snap.json'
-            orch.cmd_snapshot(Namespace(snap_file=str(snap_file)))
-            code, out, err = self._capture(
-                orch.cmd_check_files,
-                Namespace(snapshot=str(snap_file), allow=[], no_commit=True,
-                          require_change=False))
+        self.assertEqual(orch.snapshot(cwd=non_git), {'git': False})
+        snap_file = self.root / 'plain_snap.json'
+        orch.cmd_snapshot(Namespace(snap_file=str(snap_file)), cwd=non_git)
+        code, out, err = self._capture(
+            orch.cmd_check_files,
+            Namespace(snapshot=str(snap_file), allow=[], no_commit=True,
+                      require_change=False), cwd=non_git)
         self.assertIsNone(code)
         self.assertIn('CHANGED: skipped (non-git)', out)
 
@@ -682,7 +675,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
         ], repo, 'waiting_input_plan.json')
         state_path = self.root / 'waiting_input_state.json'
         run = orch.Run(plan, state_path, run_id='rwait')
-        code, out, err = self._capture(run.execute)
+        code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 1, out + err)
         self.assertIn('NEEDS_INPUT', out)
         self.assertIn('WAITING_INPUT', out)
@@ -699,7 +692,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
         orch.approve(store, pending['attempt_id'], req, 'allow')
         self.launcher.wait_idle()
 
-        code, out, err = self._capture(run.execute)
+        code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('ALL_DONE', out)
         state2 = json.loads(state_path.read_text(encoding='utf-8'))
@@ -778,7 +771,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
         store.write_permission_response('p1', 'allow', attempt_id=old_attempt)
         out = io.StringIO()
         with redirect_stdout(out):
-            orch.approve(store, old_attempt, 'p1', 'allow')
+            orch.approve(store, old_attempt, 'p1', 'allow', out=self._out)
         waiting = self._wait_status(store, rt.WAITING_PERMISSION, timeout=5)
         new_attempt = waiting['attempt_id']
         self.assertNotEqual(new_attempt, old_attempt)
@@ -925,17 +918,17 @@ class RunAndBatchTests(OrchestrationTestBase):
             emit({'kind': 'completed'})
         '''))
 
-        def slow_launch(python, target, path, store):
+        def slow_launch(python, target, path, store, env=None):
             self.assertEqual(target, str(Path(orch.__file__).with_name('supervisor.py').resolve()))
-            self.launcher(python, target, path, store)
+            self.launcher(python, target, path, store, env=env)
             raise TimeoutError('slow startup')
 
         with patch.object(orch, 'launch_detached_supervisor', side_effect=slow_launch):
-            code, out, err = self._capture(orch.Run(plan, state, 'rslow').execute)
+            code, out, err = self._capture(orch.Run(plan, state, 'rslow').execute, out=self._out)
         self.assertEqual(code, 124, out + err)
         restarted = orch.Run(plan, state)
         self.assertEqual(restarted.state['steps']['s1']['status'], 'launching')
-        code, out, err = self._capture(restarted.execute)
+        code, out, err = self._capture(restarted.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(len(self.launcher.threads), 1)
 
@@ -943,7 +936,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         plan = self._plan([self._step('s1')], self._git_repo())
         state = self.root / 'profile.json'
         with patch.object(orch, 'resolve_profile', side_effect=orch.ProfileError('invalid profile')):
-            code, out, err = self._capture(orch.Run(plan, state, 'rprofile').execute)
+            code, out, err = self._capture(orch.Run(plan, state, 'rprofile').execute, out=self._out)
         self.assertEqual(code, 1, out + err)
         self.assertIn('s1 pending: invalid profile', out)
         row = orch.Run(plan, state).state['steps']['s1']
@@ -960,7 +953,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         '''))
         with patch.object(orch, 'send', side_effect=orch.ProfileError('bad profile')):
             code, out, err = self._capture(
-                orch.Run(plan, state, 'rnotify').execute, 'agent-x')
+                orch.Run(plan, state, 'rnotify').execute, 'agent-x', out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('RUN: rnotify | completed | steps: 1/1', out)
         self.assertIn('ALL_DONE', out)
@@ -1027,7 +1020,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         orch.ADAPTERS['claude'] = FakeAdapter
         state_path = self.root / 'flow_state.json'
         run = orch.Run(plan, state_path, run_id='rflow')
-        code, out, err = self._capture(run.execute)
+        code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('ALL_DONE', out)
         self.assertIn('VERIFY: pass', out)
@@ -1081,7 +1074,7 @@ class RunAndBatchTests(OrchestrationTestBase):
             return original(run_obj, step, row, fresh)
 
         with patch.object(orch.Run, 'start_rereview', clear_reviewer_session):
-            code, out, err = self._capture(run.execute)
+            code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('REVIEW: pass (after fix, fresh)', out)
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -1111,7 +1104,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         ], repo, 'fail_plan.json')
         state_path = self.root / 'fail_state.json'
         run = orch.Run(plan, state_path, run_id='rfail')
-        code, out, err = self._capture(run.execute)
+        code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 1)
         self.assertIn('verify_cmd failed', out)
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -1148,7 +1141,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         ], repo, 'checkpoint_plan.json')
         state_path = self.root / 'checkpoint_state.json'
         run = orch.Run(plan, state_path, run_id='rcheck')
-        code, out, err = self._capture(run.execute)
+        code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('CHECKPOINT: s1', out)
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -1160,7 +1153,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.launcher.wait_idle()
 
         run2 = orch.Run(plan, state_path)
-        code, out, err = self._capture(run2.execute)
+        code, out, err = self._capture(run2.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('s1 DONE (already)', out)
         self.assertIn('ALL_DONE', out)
@@ -1189,8 +1182,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         ], repo, 'rec_%s_plan.json' % status)
         state_path = self.root / ('rec_%s_state.json' % status)
         run = orch.Run(plan, state_path, run_id=run_id)
-        with orch.working_dir(str(repo)):
-            run.state['snapshots']['s1'] = orch.snapshot()
+        run.state['snapshots']['s1'] = orch.snapshot(cwd=repo)
         run.save()
         row = run.state['steps']['s1']
         spec = dict(provider='fake', cwd=str(repo), title='Task s1', step_id='s1',
@@ -1204,7 +1196,7 @@ class RunAndBatchTests(OrchestrationTestBase):
                          ['steps']['s1']['status'], status)
 
         restarted = orch.Run(plan, state_path)
-        code, out, err = self._capture(restarted.execute)
+        code, out, err = self._capture(restarted.execute, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('ALL_DONE', out)
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -1269,8 +1261,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         FakeAdapter.script = str(script)
         batch = orch.Batch(args)
         cwd = batch.config['s1']['cwd']
-        with orch.working_dir(cwd):
-            batch.state['cwd_snapshots'][cwd] = orch.snapshot()
+        batch.state['cwd_snapshots'][cwd] = orch.snapshot(cwd=cwd)
         batch.save()
         row = batch.steps['s1']
         orch.dispatch(batch.run_id, batch.config['s1'],
@@ -1282,7 +1273,7 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertEqual(restarted.steps['s1']['status'], 'RUNNING')
         restarted.dispatch()
         self.assertEqual(restarted.steps['s1']['agent_id'], worker_id)
-        code, out, err = self._capture(restarted.wait, 5)
+        code, out, err = self._capture(restarted.wait, 5, out=self._out)
         self.assertEqual(code, 0, out + err)
         self.assertIn('s1 DONE', out)
         final_row = restarted.steps['s1']

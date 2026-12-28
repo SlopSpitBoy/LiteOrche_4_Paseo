@@ -10,7 +10,8 @@ import re
 import subprocess
 import tempfile
 
-from .platform_compat import acquire_lock, resolve_safe_executable, run_process_group
+from .platform_compat import (acquire_lock, clean_env, merge_env,
+                              resolve_safe_executable, run_process_group)
 from .runtime import RETRY_WITH_APPROVAL, TERMINAL_STATES, WorkerStore, runtime_root
 
 DEFAULT_MAX_PARALLEL = 3
@@ -22,9 +23,9 @@ class WorktreeError(RuntimeError):
 
 def _git(root, *args, env=None, data=None, allowed=(0,)):
     # Never inherit a caller's index, repository selection or object store.
-    variables = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
-    variables.update(GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
-    variables.update(env or {})
+    variables = clean_env()
+    variables = merge_env(variables, {'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'})
+    variables = merge_env(variables, env or {})
     try:
         executable = resolve_safe_executable('git', cwd=str(root))
         result = subprocess.run([executable, '-c', 'core.splitIndex=false', *args],
@@ -46,9 +47,9 @@ def _common(root):
 
 
 @contextmanager
-def repo_lock(repo_root: Path):
+def repo_lock(repo_root: Path, *, home=None):
     key = hashlib.sha256(os.fsencode(os.path.normcase(str(_common(repo_root))))).hexdigest()
-    with acquire_lock(runtime_root() / 'locks' / f'{key}.lock', blocking=True):
+    with acquire_lock(runtime_root(home=home) / 'locks' / f'{key}.lock', blocking=True):
         yield
 
 
@@ -81,13 +82,14 @@ def _base(root, sha):
 
 
 def create_worktree(repo_root: Path, run_id: str, step_id: str, base_sha: str, *,
-                    worktree_root: Path | None = None, branch_prefix: str = 'liteorche') -> dict:
+                    worktree_root: Path | None = None, branch_prefix: str = 'liteorche',
+                    home=None) -> dict:
     run, step = _safe(run_id), _safe(step_id)
     prefix = '/'.join(_safe(part) for part in branch_prefix.split('/'))
     branch = f'{prefix}/{run}/{step}'
-    parent = worktree_root or runtime_root() / 'worktrees'
+    parent = worktree_root or runtime_root(home=home) / 'worktrees'
     path = Path(parent).expanduser().resolve() / run / step
-    with repo_lock(repo_root):
+    with repo_lock(repo_root, home=home):
         base = _base(repo_root, base_sha)
         if path.exists() or path.is_symlink():
             raise WorktreeError(f'Worktree path already exists: {path}')
@@ -101,7 +103,7 @@ _BLOCKED = {'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'SHELL', 'COMSPEC', 'SYSTE
             'RUBYOPT', 'PERL5OPT', 'PERL5LIB', 'VIRTUAL_ENV', 'XDG_CONFIG_HOME', 'ZDOTDIR'}
 
 
-def build_worktree_env(worktree: dict, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+def validate_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     # Persist only step overrides, never the parent environment or credentials.
     env = {}
     for key, value in (extra_env or {}).items():
@@ -110,6 +112,12 @@ def build_worktree_env(worktree: dict, extra_env: dict[str, str] | None = None) 
                 or key.upper().startswith(('GIT_', 'LD_', 'DYLD_', 'PYTHON', 'LITEORCHE_', 'SUDO_'))):
             raise WorktreeError(f'Unsafe environment key or value: {key!r}')
         env[key] = value
+    return env
+
+
+def build_worktree_env(worktree: dict, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    # Persist only step overrides, never the parent environment or credentials.
+    env = validate_env(extra_env)
     env.update(LITEORCHE_WORKTREE_DIR=str(worktree['path']),
                LITEORCHE_WORKTREE_BRANCH=worktree['branch'],
                LITEORCHE_BASE_SHA=worktree['base_sha'], LITEORCHE_STEP_ID=worktree['step_id'])
@@ -120,10 +128,9 @@ def run_setup(worktree: dict, setup_cmd: str | list[str] | None, *,
               env: dict[str, str] | None = None, timeout: int = 300) -> dict:
     if not setup_cmd:
         return {'ran': False, 'returncode': 0, 'output': ''}
-    variables = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     injected = build_worktree_env(worktree)
     extra = {key: value for key, value in (env or {}).items() if key not in injected}
-    variables.update(build_worktree_env(worktree, extra))
+    variables = clean_env(overrides=build_worktree_env(worktree, extra))
     try:
         result = run_process_group(setup_cmd, cwd=worktree['path'], env=variables,
                                    timeout=timeout, combine_output=True)
@@ -277,7 +284,7 @@ def _patch(root, base, tree, env):
 
 
 def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, commit: bool = False,
-                    step_ids: list[str] | None = None, save=None) -> dict:
+                    step_ids: list[str] | None = None, save=None, home=None) -> dict:
     prediction, plan = _selection(state, step_ids, merging=True)
     for item in plan:
         sid = item['step_id']
@@ -288,7 +295,7 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
     if not prediction.get('worktrees') or 'base_sha' not in prediction or not state.get('prediction'):
         raise WorktreeError('A worktree prediction is required before merging')
     base = prediction['base_sha']
-    with (repo_lock(repo_root) if approve else nullcontext()), tempfile.TemporaryDirectory() as tmp:
+    with (repo_lock(repo_root, home=home) if approve else nullcontext()), tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         drift = []
         head = _text(repo_root, 'rev-parse', 'HEAD')
@@ -389,7 +396,7 @@ def _process_alive(pid):
     return True
 
 
-def _guard_cleanup(state, step, locks):
+def _guard_cleanup(state, step, locks, home=None):
     row = state.get('steps', {}).get(step, {})
     error = f'Worker stop not confirmed: {step}'
     if row.get('status') not in ('DONE', 'FAILED'):
@@ -401,7 +408,7 @@ def _guard_cleanup(state, step, locks):
         return
     if not state.get('run_id'):
         raise WorktreeError(error)
-    store = WorkerStore(None, state['run_id'], worker)
+    store = WorkerStore(None, state['run_id'], worker, home=home)
     try:
         # Exclude approval/send and supervisor startup through branch deletion.
         locks.enter_context(acquire_lock(store.worker_dir / 'dispatch.lock'))
@@ -429,14 +436,14 @@ def _safe_to_remove(root, item, prediction, state):
 
 
 def clean_worktrees(repo_root: Path, state: dict, *, approve: bool = False, force: bool = False,
-                    step_ids: list[str] | None = None, save=None) -> dict:
+                    step_ids: list[str] | None = None, save=None, home=None) -> dict:
     prediction, targets = _selection(state, step_ids)
     result = {'approved': approve, 'cleaned': False, 'targets': targets}
     if not approve:
         return result
-    with repo_lock(repo_root), ExitStack() as locks:
+    with repo_lock(repo_root, home=home), ExitStack() as locks:
         for item in targets:
-            _guard_cleanup(state, item['step_id'], locks)
+            _guard_cleanup(state, item['step_id'], locks, home=home)
             _check_target(repo_root, item)
             if not force:
                 _safe_to_remove(repo_root, item, prediction, state)

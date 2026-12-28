@@ -79,7 +79,7 @@ class FakeLauncher:
         self.permission_timeout = 300
 
     def __call__(self, python_exe, supervisor_script_or_module, config_path, store,
-                 ready_timeout=10.0):
+                 ready_timeout=10.0, env=None):
         config = json.loads(Path(config_path).read_text(encoding='utf-8'))
         adapter = FakeAdapter()
         attempt_id = config['attempt_id']
@@ -277,6 +277,9 @@ class WorktreeTestBase(unittest.TestCase):
                     code = result
         return code, out.getvalue(), err.getvalue()
 
+    def _out(self, text):
+        sys.stdout.write(text + "\n")
+
 
 class CreateAndLockTests(WorktreeTestBase):
     def test_git_uses_resolved_safe_git(self):
@@ -368,18 +371,20 @@ class EnvAndSetupTests(WorktreeTestBase):
                   'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR')}
         launches = []
 
-        def launch(exe, script, path, store):
+        def launch(exe, script, path, store, env=None):
             data = json.loads(Path(path).read_text(encoding='utf-8'))
-            self.assertEqual(data['env'], env)
-            self.assertFalse(parent.keys() & os.environ.keys())
-            self.assertEqual({k: os.environ[k] for k in env}, env)
+            self.assertEqual(data['env'], step_env)
+            self.assertEqual(env, step_env)
+            # Parent environment, including GIT_*, must stay untouched.
+            self.assertEqual({k: os.environ[k] for k in parent}, parent)
             status = rt.COMPLETED if launches else rt.RETRY_WITH_APPROVAL
             launches.append(data['attempt_id'])
             store.write_state(dict(status=status, attempt_id=launches[-1], session_id='session'))
 
+        step_env = env
         with patch.dict(os.environ, parent), patch.object(orch, 'launch_detached_supervisor', launch):
             spec = dict(provider='fake', cwd=info['path'])
-            worker = orch.dispatch('run', spec, 'task', {}, lambda: None, env=env)
+            worker = orch.dispatch('run', spec, 'task', {}, lambda: None, env=step_env)
             orch.approve(orch.lookup(worker), launches[0], launches[0], 'deny')
             orch.send(worker, 'again')
             self.assertEqual(len(launches), 3)
@@ -717,11 +722,11 @@ class ParallelRunTests(WorktreeTestBase):
         head = self._head(repo)
         calls = []
         with patch.object(orch, 'in_git_repo',
-                          side_effect=lambda: calls.append('in') or True), \
+                          side_effect=lambda *a, **k: calls.append('in') or True), \
              patch.object(orch, 'git_root',
-                          side_effect=lambda: calls.append('root') or str(repo)), \
+                          side_effect=lambda *a, **k: calls.append('root') or str(repo)), \
              patch.object(orch, 'git_head',
-                          side_effect=lambda: calls.append('head') or head):
+                          side_effect=lambda *a, **k: calls.append('head') or head):
             run = parallel_run.ParallelRun(plan, self.root / 'state-boundary', 'boundary')
         self.assertEqual(calls, ['in', 'root', 'head'])
         self.assertEqual(run.base_sha, head)
@@ -880,7 +885,7 @@ class ParallelRunTests(WorktreeTestBase):
         setup = [sys.executable, '-c', "from pathlib import Path; Path('a.txt').write_text('bad')"]
         plan = self._plan([self._pstep('s1', allow=[], setup_cmd=setup)], repo)
         run = orch.ParallelRun(plan, self.root / 'state', 'scope')
-        code, out, _ = self._capture(run.execute)
+        code, out, _ = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 1)
         self.assertIn('Preview cleanup: clean --state', out)
         self.assertIn('--step s1', out)

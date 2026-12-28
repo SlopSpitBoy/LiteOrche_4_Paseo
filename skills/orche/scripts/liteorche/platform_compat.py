@@ -79,6 +79,40 @@ def atomic_write_json(path, data):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def merge_env(base=None, overrides=None, *, case_insensitive=None, strip_git=False):
+    """Return a new environment dict; never mutates the parent environment.
+
+    With case_insensitive enabled (the default on Windows), override keys
+    replace any existing key that differs only by case, avoiding duplicate
+    PATH/Path entries in child processes.
+    """
+    if base is None:
+        base = os.environ
+    if case_insensitive is None:
+        case_insensitive = os.name == 'nt'
+    merged = {}
+    for key, value in base.items():
+        key = str(key)
+        if strip_git and key.upper().startswith('GIT_'):
+            continue
+        merged[key] = str(value)
+    for key, value in (overrides or {}).items():
+        key = str(key)
+        if strip_git and key.upper().startswith('GIT_'):
+            continue
+        if case_insensitive:
+            folded = key.casefold()
+            for existing in [item for item in merged if item.casefold() == folded]:
+                del merged[existing]
+        merged[key] = str(value)
+    return merged
+
+
+def clean_env(overrides=None, *, base=None, case_insensitive=None):
+    """Merge overrides into a parent environment without any GIT_* variables."""
+    return merge_env(base, overrides, case_insensitive=case_insensitive, strip_git=True)
+
+
 def resolve_safe_executable(executable, cwd=None):
     """Only search absolute PATH entries, never the caller or target cwd."""
     name = os.fspath(executable)

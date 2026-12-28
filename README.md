@@ -56,6 +56,8 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
      ```
    - Make sure at least one supported CLI works in your terminal (`claude --version`, `codex --version`, `pi --version`, or `gemini --version`).
 
+   - **Optional packaged CLI:** from a repository checkout you can install the CLI with `pip install .` (or `pip install -e .` for an editable install) and then run `liteorche ...` directly, e.g. `liteorche doctor`. The no-install `python3 "$H" ...` path keeps working unchanged.
+
 2. **Discover CLIs and check your setup.** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche/scripts/orche_helper.py"` and `python` instead of `python3`.
    ```bash
    H="$HOME/.agents/skills/orche/scripts/orche_helper.py"
