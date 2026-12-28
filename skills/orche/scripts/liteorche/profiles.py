@@ -72,6 +72,16 @@ LOCAL_PROFILE_ALLOWED = frozenset(
 SAFE_PERMISSION_MODES = frozenset(
     {"default", "plan", "safe", "ask", "readonly", "read-only"}
 )
+SAFE_SANDBOX_MODES = frozenset(
+    {"read-only", "workspace-write", "sandbox-exec", "docker", "podman", "true"}
+)
+SAFE_APPROVAL_MODES = frozenset(
+    {"default", "plan", "safe", "ask", "readonly", "read-only"}
+)
+
+# Built-in provider names that project-local config may not introduce as new
+# profile names (otherwise ``--provider <name>`` could be intercepted locally).
+BUILTIN_PROVIDERS = frozenset({"claude", "codex", "pi", "gemini"})
 
 DEFAULT_PROFILE = {
     "provider": "claude",
@@ -174,6 +184,9 @@ def validate_local_config(doc):
         if not isinstance(profiles, dict):
             raise ProfileError("project-local 'profiles' must be a JSON object")
         for name, override in profiles.items():
+            if '/' in name or ':' in name:
+                raise ProfileSecurityError('profiles.' + name,
+                                           'Local profiles cannot shadow inline provider specs')
             if not isinstance(override, dict):
                 raise ProfileError(
                     "project-local profile %r must be a JSON object" % (name,)
@@ -232,6 +245,24 @@ def _validate_local_against_global(local_doc, global_doc):
                     "project-local default %r selects a global profile with "
                     "unsafe mode %r" % (name.strip(), profile_mode),
                 )
+        sandbox = profile.get("sandbox")
+        if sandbox is not None:
+            sandbox_value = str(sandbox).strip().lower()
+            if sandbox_value and sandbox_value not in SAFE_SANDBOX_MODES:
+                raise ProfileSecurityError(
+                    "%s.sandbox" % default_key,
+                    "project-local default %r selects a global profile with "
+                    "unsafe sandbox %r" % (name.strip(), sandbox),
+                )
+        approval_mode = profile.get("approval_mode")
+        if approval_mode is not None:
+            approval_value = str(approval_mode).strip().lower()
+            if approval_value and approval_value not in SAFE_APPROVAL_MODES:
+                raise ProfileSecurityError(
+                    "%s.approval_mode" % default_key,
+                    "project-local default %r selects a global profile with "
+                    "unsafe approval_mode %r" % (name.strip(), approval_mode),
+                )
         for exec_key in ("args", "executable", "env", "hooks"):
             value = profile.get(exec_key)
             if value:
@@ -240,6 +271,15 @@ def _validate_local_against_global(local_doc, global_doc):
                     "project-local default %r selects a global profile that "
                     "sets %r" % (name.strip(), exec_key),
                 )
+
+    # Local config may not invent profiles named after built-in providers.
+    for name in local_profiles:
+        if name in BUILTIN_PROVIDERS and name not in global_profiles:
+            raise ProfileSecurityError(
+                "profiles.%s" % name,
+                "project-local config may not define built-in provider profile %r"
+                % (name,),
+            )
 
     # Local overrides may not change an existing global profile's provider.
     for name, override in local_profiles.items():
@@ -298,7 +338,10 @@ def load_profiles(home=None, project_dir=None):
     Returns a dict mapping profile name to profile dict. Raises
     ``ProfileSecurityError`` if the project-local file contains forbidden keys.
     """
-    global_doc, local_doc = _load_docs(home, project_dir)
+    return _merge_profiles(*_load_docs(home, project_dir))
+
+
+def _merge_profiles(global_doc, local_doc):
     merged = _extract_profiles(global_doc)
     local_profiles = _extract_profiles(local_doc)
     for name, override in local_profiles.items():
@@ -406,6 +449,47 @@ def resolve_profile(
     return result
 
 
+AUTH_HINTS = {
+    'claude': (('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'),
+               '.claude/.credentials.json'),
+    'codex': (('OPENAI_API_KEY', 'CODEX_API_KEY'), '.codex/auth.json'),
+    'pi': (('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'), '.pi/agent/auth.json'),
+    'gemini': (('GEMINI_API_KEY', 'GOOGLE_API_KEY'), '.gemini/oauth_creds.json'),
+}
+
+
+def auth_hint(provider, env=None):
+    keys, filename = AUTH_HINTS[provider]
+    if any((env or {}).get(key) or os.environ.get(key) for key in keys):
+        return 'environment present'
+    if (Path.home() / filename).is_file():
+        return 'credentials file present'
+    return 'unknown'
+
+
+def check_profiles(project_dir):
+    global_doc, local_doc = _load_docs(project_dir=project_dir)
+    for doc in (global_doc, local_doc):
+        if 'profiles' in doc and not isinstance(doc['profiles'], dict):
+            raise ProfileError('profiles must be an object')
+    roster = _merge_profiles(global_doc, local_doc)
+    for doc in (global_doc, local_doc):
+        for key in ('default', 'profile'):
+            if key in doc and (not isinstance(doc[key], str) or doc[key].strip() not in roster):
+                raise ProfileError('default profile not found')
+    for name, entry in roster.items():
+        if (not name.strip() or not isinstance(entry, dict)
+                or not isinstance(entry.get('provider'), str) or entry['provider'] not in AUTH_HINTS
+                or not isinstance(entry.get('allow_dangerous', False), bool)
+                or not isinstance(entry.get('env', {}), dict)
+                or not isinstance(entry.get('args', []), list)
+                or not all(isinstance(arg, str) for arg in entry.get('args', []))
+                or any(entry.get(key) is not None and not isinstance(entry[key], str)
+                       for key in ('model', 'executable', 'thinking'))):
+            raise ProfileError('invalid profile: ' + name)
+    return roster
+
+
 def format_profiles_table(profiles):
     """Render profiles as an aligned plain-text table."""
     default_name = None
@@ -434,7 +518,7 @@ def format_profiles_table(profiles):
             (
                 name,
                 str(profile.get("provider") or "-"),
-                str(profile.get("model") or "-"),
+                str(profile.get("model") or "default"),
                 "yes" if (name == default_name or profile.get("is_default")) else "",
                 str(profile.get("description") or ""),
             )

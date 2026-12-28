@@ -12,6 +12,76 @@ import tempfile
 
 from . import orchestration as engine, profiles, runtime as rt, usage
 from .supervisor import cancel_worker, wait_worker
+from .platform_compat import resolve_safe_executable
+
+
+def detect_cli(name):
+    try:
+        return resolve_safe_executable(name)
+    except (OSError, ValueError):
+        return None
+
+
+def create_once(path, text, dry_run):
+    if dry_run:
+        action = 'Would keep' if path.exists() or path.is_symlink() else 'Would create'
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open('x', encoding='utf-8') as stream:
+                stream.write(text)
+            action = 'Created'
+        except FileExistsError:
+            action = 'Already exists; kept unchanged:'
+    print(action, path)
+
+
+def cmd_init(args):
+    roster = {name: {'provider': name} for name in profiles.AUTH_HINTS if detect_cli(name)}
+    print('Detected:', ', '.join(roster) or 'none')
+    print('Proposed profiles (CLI defaults):')
+    print(profiles.format_profiles_table(roster))
+    print('omp is not a built-in provider; install pi for the pi profile.')
+    if not roster:
+        print('No supported CLI found. Install one on PATH, then run init if the file is absent')
+        print('or add a profile manually if it already exists.')
+    config = profiles.default_home() / profiles.GLOBAL_FILENAME
+    create_once(config, json.dumps({'profiles': roster}, indent=2) + '\n', args.dry_run)
+    if args.workflow:
+        for filename, title in [('PLAN.md', 'Plan'), ('BOARD.md', 'Progress'), ('NOTES.md', 'Notes')]:
+            create_once(Path('workflow') / filename, '# ' + title + '\n', args.dry_run)
+
+
+def cmd_doctor(args):
+    print('CLI / authentication hints (not verified):')
+    for name in profiles.AUTH_HINTS:
+        print(f"  {name}: {detect_cli(name) or 'not found'}; auth: {profiles.auth_hint(name)}")
+    roster = profiles.check_profiles(Path.cwd())
+    if not roster:
+        print('Profiles: none. Run init or add a profile to profiles.json.')
+    missing = set()
+    for name, entry in roster.items():
+        provider = entry['provider']
+        if not detect_cli(entry.get('executable') or provider):
+            missing.add(name)
+        status = 'executable unavailable' if name in missing else 'OK'
+        print(f"Profile {name} ({provider}): {status}; auth: {profiles.auth_hint(provider, entry.get('env'))}")
+    if not args.smoke:
+        return int(bool(missing))
+    if args.profile not in roster or args.profile in missing:
+        raise ValueError('--smoke requires --profile with an available configured profile')
+    worker = engine.dispatch('smoke-' + secrets.token_hex(8),
+                             {'provider': args.profile, 'read_only': True},
+                             'Reply only OK. Do not use tools.', {}, lambda: None)
+    rc = cmd_wait(argparse.Namespace(agent_id=worker, timeout=60))
+    if rc:
+        print('Smoke worker:', worker)
+        return rc
+    reply = engine.extract_reply(worker)
+    engine.archive_quietly(worker)
+    if not reply.strip():
+        raise ValueError('Smoke test: empty reply')
+    print('Smoke test: reply received')
 
 
 def cmd_profiles(args):
@@ -106,7 +176,8 @@ def cmd_ask(args):
     question = read_question(args.question)
     if not question.strip():
         raise ValueError('empty question')
-    worker = engine.dispatch(args.run_id, vars(args), build_ask_prompt(question), {}, lambda: None)
+    worker = engine.dispatch(args.run_id, dict(vars(args), read_only=True),
+                             build_ask_prompt(question), {}, lambda: None)
     args.agent_id = worker
     rc = cmd_wait(args)
     if rc:
@@ -245,6 +316,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Standalone LiteOrche coordinator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
+    init.add_argument('--dry-run', action='store_true', help='Preview without writing files')
+    init.add_argument('--workflow', action='store_true', help='Also create missing workflow files')
+    init.set_defaults(func=cmd_init)
+    doctor = sub.add_parser('doctor', allow_abbrev=False, help='Check CLIs, profiles and local auth hints')
+    doctor.add_argument('--smoke', action='store_true', help='Send one model request (uses tokens)')
+    doctor.add_argument('--profile', help='Configured profile required for --smoke')
+    doctor.set_defaults(func=cmd_doctor)
     sub.add_parser("profiles").set_defaults(func=cmd_profiles)
     p_usage = sub.add_parser('usage')
     p_usage.add_argument('--since-hours', type=float)
@@ -350,7 +429,8 @@ def main(argv=None):
     p_run.set_defaults(func=engine.cmd_run)
 
     p_rp = sub.add_parser("run-parallel")
-    p_rp.add_argument("--plan", type=Path, required=True)
+    p_rp.add_argument("--plan", type=Path, required=True,
+                      help='Each step requires allow; an empty list forbids file changes.')
     p_rp.add_argument("--state", type=Path, required=True)
     p_rp.add_argument("--run-id")
     p_rp.add_argument("--max-parallel", type=int)

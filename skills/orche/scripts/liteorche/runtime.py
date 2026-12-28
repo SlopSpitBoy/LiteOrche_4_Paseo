@@ -6,7 +6,12 @@ import os
 from pathlib import Path
 import re
 
-from .platform_compat import acquire_lock, atomic_write_json
+from .platform_compat import acquire_lock, atomic_write_json, resolve_safe_executable
+from .profiles import ProfileError, resolve_profile
+from .providers import ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
+
+ADAPTERS = {'claude': ClaudeAdapter, 'codex': CodexAdapter,
+            'pi': PiAdapter, 'gemini': GeminiAdapter}
 
 STARTING = 'STARTING'
 RUNNING = 'RUNNING'
@@ -24,6 +29,111 @@ def runtime_root(root=None):
     if root is None:
         root = os.environ.get('LITEORCHE_HOME') or '~/.liteorche'
     return Path(root).expanduser()
+
+
+def is_read_only(spec):
+    return bool(spec.get('read_only') or spec.get('cmd') == 'ask' or
+                spec.get('kind') in ('ask', 'review', 'rev2') or
+                spec.get('mode') in ('read-only', 'readonly', 'read_only'))
+
+
+def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sandbox=None,
+                   *, read_only=False, profile=None, profile_home=None):
+    """Build a serializable launch record. Only the supervisor loads worker secrets."""
+    cwd = str(Path(spec.get('cwd') or '.').resolve(strict=True))
+    if profile_home is not None:
+        profile_home = str(Path(profile_home).expanduser().resolve())
+    if profile is None:
+        profile = resolve_profile(spec['provider'], home=profile_home, project_dir=cwd)
+    provider = profile['provider']
+    if provider not in ADAPTERS:
+        raise ProfileError('Unsupported provider: ' + str(provider))
+    adapter = ADAPTERS[provider]()
+    mode = spec.get('mode')
+    read_only = bool(read_only or is_read_only(spec) or (provider == 'pi' and mode == 'plan') or
+                     (provider == 'codex' and (sandbox or mode or profile.get('sandbox')) == 'read-only'))
+    if read_only:
+        if sandbox and sandbox != 'read-only':
+            raise ProfileError('Cannot elevate a read-only session')
+        mode = 'read-only'
+    live = adapter.capabilities.supports_live_permission and not read_only
+    options = dict(model=profile.get('model'), live_permission=live,
+                   effort=spec.get('thinking') or profile.get('effort') or profile.get('thinking'))
+    extra = list(profile.get('args') or [])
+    profile_extra = list(extra)
+    if read_only:
+        if '--' in extra:
+            raise ProfileError('Read-only profiles cannot end option parsing with --')
+        if provider == 'claude':
+            blocked = ('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
+                       '--mcp-config', '--permission-mode', '--permission-prompt-tool',
+                       '--allowedTools', '--allowed-tools', '--settings', '--add-dir',
+                       '--tools', '--setting-sources', '--plugin-dir')
+            extra.extend(['--tools', 'Read,Grep,Glob', '--strict-mcp-config',
+                          '--permission-prompts', 'none'])
+        elif provider == 'codex':
+            blocked = ('--dangerously-bypass-approvals-and-sandbox', '--yolo', '--full-auto',
+                       '--add-dir', '--profile', '-p', '-a', '--ask-for-approval')
+            if any('sandbox_mode' in arg or 'approval_policy' in arg for arg in extra):
+                raise ProfileError('Read-only Codex profiles cannot override security settings')
+            cleaned = []
+            i = 0
+            while i < len(extra):
+                arg = extra[i]
+                if arg in ('--sandbox', '-s'):
+                    i += 2
+                    continue
+                if arg.startswith('--sandbox=') or (arg.startswith('-s') and len(arg) > 2):
+                    i += 1
+                    continue
+                cleaned.append(arg)
+                i += 1
+            extra = cleaned
+            extra.extend(['-c', 'sandbox_mode=read-only'] if session else ['--sandbox', 'read-only'])
+        elif provider == 'pi':
+            blocked = ('--extension', '-e')
+            extra.extend(['--no-mcp', '--tools', 'read,grep,find,ls'])
+        else:
+            raise ProfileError('Cannot enforce read-only mode for ' + provider)
+        if any(arg.split('=', 1)[0] in blocked for arg in profile_extra) or (
+                provider == 'codex' and any(arg.startswith('-a') for arg in profile_extra)):
+            raise ProfileError('Unsafe profile argument in read-only mode')
+    elif provider == 'codex':
+        options['sandbox'] = sandbox or mode or profile.get('sandbox')
+    elif provider == 'gemini':
+        options['approval_mode'] = mode or profile.get('approval_mode')
+        options['sandbox'] = profile.get('sandbox')
+    else:
+        options['permission_mode'] = mode or profile.get('permission_mode')
+    if provider == 'pi':
+        options['thinking'] = options['effort']
+    if not profile.get('allow_dangerous') and (options.get('sandbox') == 'danger-full-access'
+                                               or options.get('approval_mode') == 'yolo'
+                                               or options.get('permission_mode') == 'bypassPermissions'):
+        raise ProfileError('Dangerous permission mode requires global opt-in')
+    if session:
+        if not adapter.capabilities.supports_resume:
+            raise ProfileError('Provider does not support resume: ' + provider)
+        cmd = adapter.build_resume_cmd(session, prompt, **options)
+    else:
+        cmd = adapter.build_launch_cmd(prompt, **options)
+    exe = profile.get('executable') or cmd[0]
+    try:
+        cmd[0] = resolve_safe_executable(exe, cwd=cwd)
+    except TypeError:
+        # Compatibility with single-arg mocks of resolve_safe_executable.
+        cmd[0] = resolve_safe_executable(exe)
+    pos = len(cmd) - (provider == 'codex')
+    cmd[pos:pos] = extra
+    root = str(runtime_root().resolve())
+    return dict(run_id=store.run_id, worker_id=store.worker_id, attempt_id=attempt,
+                store_root=root, usage_root=root, profile_home=profile_home,
+                provider_name=provider, model=options['model'],
+                adapter=type(adapter).__module__ + ':' + type(adapter).__name__, cmd=cmd,
+                cwd=cwd, prompt=prompt, live_permission=live, retry_of=retry_of,
+                spec=dict(provider=spec['provider'], cwd=cwd, mode=mode, read_only=read_only,
+                          thinking=spec.get('thinking'), title=spec.get('title'),
+                          step_id=spec.get('step_id')))
 
 
 def _component(value):
@@ -66,6 +176,8 @@ class WorkerStore:
                     updated.get('status') == STARTING and
                     updated.get('attempt_id') != current.get('attempt_id')):
                 return current
+            if updated.get('attempt_id') == current.get('attempt_id') and 'read_only' in current:
+                updated['read_only'] = current['read_only']
             return self._replace_state(updated)
 
     def _replace_state(self, state):
@@ -73,6 +185,10 @@ class WorkerStore:
                     'run_id': self.run_id, 'worker_id': self.worker_id}
         if not snapshot.get('status'):
             raise ValueError('Missing worker status')
+        if snapshot['status'] == STARTING and snapshot['attempt_id']:
+            launch = self.worker_dir / ('launch-' + _component(snapshot['attempt_id']) + '.json')
+            if launch.is_file():
+                snapshot['read_only'] = is_read_only(_read_json(launch).get('spec', {}))
         atomic_write_json(self.state_path, snapshot)
         return snapshot
 

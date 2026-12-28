@@ -10,8 +10,10 @@ Standard library only, Python 3.9+.
 
 import importlib
 import json
+import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -20,19 +22,129 @@ from datetime import datetime, timezone
 
 try:
     from .platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
-                                  terminate_process_tree)
+                                  resolve_safe_executable, terminate_process_tree)
     from .runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                           WAITING_INPUT, WorkerStore)
+    from .profiles import resolve_profile
     from .usage import record_usage
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from liteorche.platform_compat import (acquire_lock, detached_popen, detached_popen_kwargs,
-                                           terminate_process_tree)
+                                           resolve_safe_executable, terminate_process_tree)
     from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                                    WAITING_INPUT, WorkerStore)
+    from liteorche.profiles import resolve_profile
     from liteorche.usage import record_usage
+
+
+def process_start_time(pid):
+    """Return a stable OS process identity token, or None when unavailable."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        if sys.platform.startswith('linux'):
+            stat = Path('/proc/%d/stat' % pid).read_bytes()
+            ticks = int(stat.rsplit(b')', 1)[1].split()[19])
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            return '%s:%d' % (boot, ticks) if boot else None
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            handle = wintypes.HANDLE(handle)
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            finally:
+                kernel.CloseHandle(handle)
+            return None
+        result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
+                                capture_output=True, text=True, check=True, timeout=2,
+                                env={'LC_ALL': 'C', 'TZ': 'UTC'})
+        stamp = result.stdout.strip()
+        datetime.strptime(stamp, '%a %b %d %H:%M:%S %Y')
+        return stamp
+    except (OSError, ValueError, IndexError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _terminate_saved_child(state, allow_live_pgid_fallback=False):
+    pid = state.get('pid')
+    start = state.get('pid_start_time')
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return
+    if not start:
+        if not allow_live_pgid_fallback or not hasattr(os, 'getpgid'):
+            return
+    try:
+        if hasattr(os, 'getpgid') and os.getpgid(pid) != pid:
+            return
+        if start:
+            if process_start_time(pid) != start:
+                return
+        elif not allow_live_pgid_fallback:
+            return
+        terminate_process_tree(pid)
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        pass
+
+
+_SECRET_KEY_SEGMENTS = frozenset((
+    'KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'PASS', 'PAT', 'JWT',
+    'AUTH', 'CREDENTIAL', 'CREDENTIALS', 'PRIVATE', 'COOKIE', 'BEARER'))
+_SECRET_KEY_SUFFIXES = ('KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD')
+_NON_SECRET_KEY_SUFFIXES = (
+    '_MODE', '_TYPE', '_METHOD', '_ENABLED', '_HOST', '_URL', '_PORT',
+    '_DIR', '_PATH')
+_SECRET_MIN_LENGTH = 4
+_PROTOCOL_KEEP_KEYS = {
+    'SESSION_STARTED': frozenset(('session_id',)),
+    'PERMISSION_REQUEST': frozenset(('request_id', 'raw_request_id', 'req_id')),
+}
+
+
+def _secret_values(profile_env):
+    values = set()
+    for key, value in (profile_env or {}).items():
+        text = str(value)
+        if len(text) < _SECRET_MIN_LENGTH:
+            continue
+        normalized = str(key).upper().replace('-', '_')
+        if normalized.endswith(_NON_SECRET_KEY_SUFFIXES):
+            continue
+        segments = set(normalized.split('_'))
+        if any(segment in _SECRET_KEY_SEGMENTS or segment.endswith(_SECRET_KEY_SUFFIXES)
+               for segment in segments):
+            values.add(text)
+    return sorted(values, key=len, reverse=True)
+
+
+def _redact(value, secrets, keep_keys=()):
+    if not secrets:
+        return value
+    tokens = sorted(set(secrets) | {'[REDACTED]'}, key=len, reverse=True)
+    pattern = re.compile('|'.join(re.escape(token) for token in tokens))
+
+    def scrub(item):
+        if isinstance(item, str):
+            return pattern.sub('[REDACTED]', item)
+        if isinstance(item, dict):
+            return {key: scrub(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [scrub(val) for val in item]
+        return item
+
+    if isinstance(value, dict):
+        return {key: (item if key in keep_keys else scrub(item))
+                for key, item in value.items()}
+    return scrub(value)
 
 
 def _now():
@@ -65,8 +177,10 @@ def _request_id(data):
 
 def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None,
                    provider_name='', model='', poll_interval=0.1, permission_timeout=300,
-                   live_permission=False):
+                   live_permission=False, read_only=False, profile_env=None):
     """Run one worker attempt under the worker lock and return the final state."""
+    overrides = {key: str(value) for key, value in (profile_env or {}).items()}
+    secrets = _secret_values(overrides)
     lock = acquire_lock(store.lock_path)
     proc = None
     stdout_thread = None
@@ -76,7 +190,10 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         started_mono = time.monotonic()
         state = {
             'status': STARTING,
+            'supervisor_pid': os.getpid(),
+            'supervisor_start_time': process_start_time(os.getpid()),
             'pid': None,
+            'pid_start_time': None,
             'attempt_id': attempt_id,
             'started_at': started_at,
             'updated_at': started_at,
@@ -95,6 +212,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
         popen_kwargs = detached_popen_kwargs()
         popen_kwargs.setdefault('close_fds', True)
+        if overrides:
+            popen_kwargs['env'] = {**os.environ, **overrides}
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -115,13 +234,14 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
         state['status'] = RUNNING
         state['pid'] = proc.pid
+        state['pid_start_time'] = process_start_time(proc.pid)
         state['updated_at'] = _now()
         running = persist()
         if running['status'] != RUNNING:
             return running
 
         capabilities = adapter.capabilities
-        live_mode = bool(live_permission and capabilities.supports_live_permission)
+        live_mode = bool(not read_only and live_permission and capabilities.supports_live_permission)
         completion = {}
         completed = threading.Event()
         approval_scope = getattr(capabilities, 'approval_scope', 'none')
@@ -135,7 +255,10 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
         def append_event(event):
             with event_lock:
-                store.append_event(event)
+                keep = _PROTOCOL_KEEP_KEYS.get(event.get('type'), ())
+                data = _redact(event['data'], secrets, keep)
+                store.append_event(dict(event, data=data))
+                return data
 
         def sync_shared():
             with shared_lock:
@@ -171,13 +294,13 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                         continue
                     for event in events:
                         event_dict = _event_to_dict(event)
-                        append_event(event_dict)
+                        raw_data = event_dict['data']
+                        data = append_event(event_dict) or {}
                         etype = event_dict.get('type')
-                        data = event_dict.get('data') or {}
                         if etype == 'SESSION_STARTED':
-                            sid = data.get('session_id')
+                            sid = raw_data.get('session_id')
                             if sid is None:
-                                sid = data.get('id')
+                                sid = raw_data.get('id')
                             if sid is not None:
                                 with shared_lock:
                                     shared['session_id'] = sid
@@ -197,7 +320,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                             completion.update(data)
                             completed.set()
                         elif etype == 'PERMISSION_REQUEST':
-                            perm_queue.put(event_dict)
+                            perm_queue.put((dict(event_dict, data=data), raw_data))
             finally:
                 try:
                     proc.stdout.close()
@@ -234,13 +357,13 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         if not live_mode:
             close_stdin()
 
-        def deny_unsupported(req_id, data):
+        def deny_unsupported(req_id, raw):
             nonlocal retry_with_approval
             append_event({
                 'type': 'PERMISSION_DENIED',
                 'data': {
                     'req_id': req_id,
-                    'request': data,
+                    'request': raw,
                     'decision': 'deny',
                     'reason': 'live_permission_unsupported',
                     'approval_scope': approval_scope,
@@ -254,16 +377,17 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 except (ProcessLookupError, PermissionError, OSError, ValueError):
                     pass
 
-        def handle_permission(event_dict):
+        def handle_permission(event_dict, raw_data):
             nonlocal retry_with_approval, approval_scope, req_seq
             data = event_dict.get('data') or {}
-            raw_req_id = _request_id(data)
+            raw = raw_data or {}
+            raw_req_id = _request_id(raw)
             if raw_req_id is None:
                 req_seq += 1
                 raw_req_id = 'req-%d' % req_seq
             req_id = str(raw_req_id)
             if not live_mode:
-                deny_unsupported(req_id, data)
+                deny_unsupported(req_id, raw)
                 return
             try:
                 store.write_permission_request(req_id, dict(data, raw_request_id=raw_req_id))
@@ -301,7 +425,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 decision = 'allow' if response.get('decision') == 'allow' else 'deny'
                 updated_input = response.get('updated_input') if decision == 'allow' else None
                 if decision == 'allow' and updated_input is None:
-                    updated_input = data.get('tool_input')
+                    updated_input = raw.get('tool_input')
                 try:
                     formatted = adapter.format_permission_response(
                         raw_req_id, decision, updated_input)
@@ -330,7 +454,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                     'type': 'PERMISSION_DENIED',
                     'data': {
                         'req_id': req_id,
-                        'request': data,
+                        'request': raw,
                         'decision': 'deny',
                         'reason': 'permission_timeout',
                         'approval_scope': approval_scope,
@@ -350,7 +474,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                     event_dict = perm_queue.get_nowait()
                 except queue.Empty:
                     break
-                handle_permission(event_dict)
+                handle_permission(*event_dict)
             if live_mode and completed.is_set() and not proc.stdin.closed:
                 close_stdin()
             sync_shared()
@@ -371,11 +495,11 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             except queue.Empty:
                 break
             if not live_mode:
-                handle_permission(event_dict)
+                handle_permission(*event_dict)
 
         ended_at = _now()
         sync_shared()
-        if retry_with_approval or completion.get('permission_denials'):
+        if not read_only and (retry_with_approval or completion.get('permission_denials')):
             final_status = RETRY_WITH_APPROVAL
         elif completion.get('is_error'):
             final_status = FAILED
@@ -489,15 +613,15 @@ def wait_worker(store, timeout=300, poll_interval=0.1):
     while True:
         state = store.read_state()
         status = state.get('status')
-        if status in TERMINAL_STATES or status in (WAITING_PERMISSION, WAITING_INPUT):
-            return state
         if status is not None and store.check_liveness() == CRASHED:
             def mark_crashed(current):
                 if store.check_liveness() == CRASHED:
+                    _terminate_saved_child(current)
                     return dict(current, status=CRASHED, updated_at=_now())
             state = store.update_state(mark_crashed)
-            if state.get('status') in TERMINAL_STATES:
-                return state
+            status = state.get('status')
+        if status in TERMINAL_STATES or status in (WAITING_PERMISSION, WAITING_INPUT):
+            return state
         if time.monotonic() >= deadline:
             raise TimeoutError('Timed out waiting for worker')
         time.sleep(max(0.01, poll_interval))
@@ -505,26 +629,24 @@ def wait_worker(store, timeout=300, poll_interval=0.1):
 
 def cancel_worker(store):
     """Terminate the worker process tree and mark the worker as cancelled."""
-    pid = None
+    child = None
 
     def cancel(current):
-        nonlocal pid
+        nonlocal child
         if current.get('status') == WAITING_INPUT:
             # The previous process may have exited and its PID may be reused.
             return dict(current, status=CANCELLED, updated_at=_now())
-        if current.get('status') not in (STARTING, RUNNING, WAITING_PERMISSION):
+        if current.get('status') not in (STARTING, RUNNING, WAITING_PERMISSION, CRASHED):
             return None
         if store.check_liveness() == CRASHED:
+            _terminate_saved_child(current)
             return None
-        pid = current.get('pid')
+        child = current
         return dict(current, status=CANCELLED, updated_at=_now())
 
     updated = store.update_state(cancel)
-    if type(pid) is int and pid > 0:
-        try:
-            terminate_process_tree(pid)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    if child is not None:
+        _terminate_saved_child(child, allow_live_pgid_fallback=True)
     return updated
 
 
@@ -569,6 +691,18 @@ def main(argv=None):
     else:
         store = WorkerStore(config.get('store_root'), config['run_id'], config['worker_id'])
     adapter = _load_adapter(config.get('adapter'))
+    spec = config.get('spec') or {}
+    profile_env = None
+    if 'provider' in spec:
+        profile = resolve_profile(spec['provider'], home=config.get('profile_home'),
+                                  project_dir=config.get('cwd'))
+        if profile['provider'] != config.get('provider_name'):
+            raise ValueError('Worker profile provider changed before launch')
+        executable = profile.get('executable') or adapter.build_launch_cmd('')[0]
+        expected = resolve_safe_executable(executable, cwd=config.get('cwd'))
+        if config['cmd'][0] != expected:
+            raise ValueError('Worker executable changed before launch')
+        profile_env = profile.get('env')
     final = run_supervisor(
         store,
         adapter,
@@ -582,6 +716,7 @@ def main(argv=None):
         poll_interval=config.get('poll_interval', 0.1),
         permission_timeout=config.get('permission_timeout', 300),
         live_permission=config.get('live_permission', False),
+        read_only=spec.get('read_only', False), profile_env=profile_env,
     )
     return 0 if final.get('status') == COMPLETED else 1
 

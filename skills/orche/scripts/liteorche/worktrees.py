@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from .platform_compat import acquire_lock
+from .platform_compat import acquire_lock, resolve_safe_executable, run_process_group
 from .runtime import RETRY_WITH_APPROVAL, TERMINAL_STATES, WorkerStore, runtime_root
 
 DEFAULT_MAX_PARALLEL = 3
@@ -26,9 +26,10 @@ def _git(root, *args, env=None, data=None, allowed=(0,)):
     variables.update(GIT_OPTIONAL_LOCKS='0', LC_ALL='C')
     variables.update(env or {})
     try:
-        result = subprocess.run(['git', '-c', 'core.splitIndex=false', *args],
+        executable = resolve_safe_executable('git', cwd=str(root))
+        result = subprocess.run([executable, '-c', 'core.splitIndex=false', *args],
                                 cwd=root, env=variables, input=data, capture_output=True)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise WorktreeError(str(exc)) from exc
     if result.returncode not in allowed:
         message = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
@@ -124,10 +125,8 @@ def run_setup(worktree: dict, setup_cmd: str | list[str] | None, *,
     extra = {key: value for key, value in (env or {}).items() if key not in injected}
     variables.update(build_worktree_env(worktree, extra))
     try:
-        result = subprocess.run(setup_cmd, cwd=worktree['path'], env=variables,
-                                shell=isinstance(setup_cmd, str), timeout=timeout,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding='utf-8', errors='replace')
+        result = run_process_group(setup_cmd, cwd=worktree['path'], env=variables,
+                                   timeout=timeout, combine_output=True)
     except subprocess.TimeoutExpired as exc:
         raise WorktreeError(f'Setup timed out after {timeout}s') from exc
     except (OSError, ValueError) as exc:
@@ -206,24 +205,35 @@ def _predict(root, base_sha, worktrees, directory, fallback):
 
     fallback = fallback or not supports_merge_tree_write_tree(root)
     merged = None
-    previous = []
+    previous = {}
     for step, snapshot in snapshots.items():
-        if fallback:
-            for other in previous:
-                overlap = sorted(set(snapshot['changed_files']) & set(snapshots[other]['changed_files']))
-                if overlap:
-                    conflicts.append({'steps': [other, step], 'files': overlap,
-                                      'detail': 'Both worktrees changed the same paths.'})
-        elif merged is None:
-            merged = snapshot['tree_sha']
-        else:
-            left = _virtual_commit(root, merged, base, env)
-            right = _virtual_commit(root, snapshot['tree_sha'], base, env)
-            merged, files, failed = _merge_pair(root, base, left, right, env)
+        tree = snapshot['tree_sha']
+        right = None if fallback else _virtual_commit(root, tree, base, env)
+        for other, left in previous.items():
+            if fallback:
+                files = sorted(set(snapshot['changed_files']) & set(snapshots[other]['changed_files']))
+                failed = bool(files)
+            else:
+                pair_tree, files, failed = _merge_pair(root, base, left, right, env)
             if failed:
-                conflicts.append({'steps': previous + [step], 'files': files,
-                                  'detail': 'Three-way merge conflict.'})
-        previous.append(step)
+                merged = None
+                conflicts.append({'steps': [other, step], 'files': files,
+                                  'detail': ('Both worktrees changed the same paths.' if fallback
+                                             else 'Three-way merge conflict.')})
+        # Only combine clean trees. A conflicted merge result contains conflict markers.
+        if not fallback and not conflicts:
+            if not previous:
+                merged = tree
+            elif len(previous) == 1:
+                merged = pair_tree
+            else:
+                left = _virtual_commit(root, merged, base, env)
+                merged, files, failed = _merge_pair(root, base, left, right, env)
+                if failed:
+                    merged = None
+                    conflicts.append({'steps': [*previous, step], 'files': files,
+                                      'detail': 'Combined three-way merge conflict.'})
+        previous[step] = right
     return {'method': 'fallback_overlap' if fallback else 'merge-tree', 'base_sha': base_sha,
             'has_conflicts': bool(conflicts), 'conflicts': conflicts,
             'predicted_tree_sha': merged, 'worktrees': snapshots,
@@ -413,7 +423,8 @@ def _safe_to_remove(root, item, prediction, state):
             step in state.get('merged_steps', [])
             and all(line.startswith((' M', ' D', '??')) for line in dirty.splitlines())
             and _merged_copy(root, item, prediction['base_sha']))):
-        raise WorktreeError(f'Unmerged changes in worktree: {step}')
+        raise WorktreeError(f'Unmerged changes in worktree: {step}. Inspect them first. '
+                            f'Only use clean --step {step} --approve --force to discard them.')
     return bool(dirty)
 
 

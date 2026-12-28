@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -49,6 +50,24 @@ class ProfileTests(unittest.TestCase):
                 },
             },
         )
+
+    def test_local_profile_cannot_shadow_inline_spec(self):
+        for name in ('claude/sonnet', 'codex:o3', 'pi/vendor/model'):
+            _write_json(self.project / '.liteorche.json',
+                        {'profiles': {name: {'provider': 'gemini'}}})
+            with self.subTest(name=name), self.assertRaises(profiles_mod.ProfileSecurityError):
+                profiles_mod.resolve_profile(name, home=self.home, project_dir=self.project)
+
+    def test_local_profile_cannot_define_builtin_provider_names(self):
+        for name in ('codex', 'pi', 'gemini', 'claude'):
+            _write_json(self.project / '.liteorche.json',
+                        {'profiles': {name: {'provider': 'claude', 'model': 'haiku'}}})
+            with self.subTest(name=name):
+                with self.assertRaises(profiles_mod.ProfileSecurityError):
+                    profiles_mod.resolve_profile(name, home=self.home,
+                                                 project_dir=self.project)
+                with self.assertRaises(profiles_mod.ProfileSecurityError):
+                    profiles_mod.load_profiles(home=self.home, project_dir=self.project)
 
     def test_load_profiles_merges_local_safe_overrides(self):
         _write_json(
@@ -201,25 +220,51 @@ class ProfileTests(unittest.TestCase):
                 "provider": "claude",
                 "args": ["--dangerously-skip-permissions"],
             },
+            "danger-sandbox": {
+                "provider": "codex",
+                "sandbox": "danger-full-access",
+            },
+            "danger-approval": {
+                "provider": "gemini",
+                "approval_mode": "yolo",
+            },
         }
         for name, profile in dangerous_profiles.items():
-            with self.subTest(profile=name):
-                _write_json(
-                    self.home / "profiles.json",
-                    {"version": 1, "default": "fast", "profiles": {name: profile}},
-                )
-                _write_json(
-                    self.project / ".liteorche.json",
-                    {"default": name, "profiles": {"fast": {"model": "local"}}},
-                )
-                with self.assertRaises(profiles_mod.ProfileSecurityError):
-                    profiles_mod.load_profiles(
-                        home=self.home, project_dir=self.project
+            for local_key in ("default", "profile"):
+                with self.subTest(profile=name, local_key=local_key):
+                    _write_json(
+                        self.home / "profiles.json",
+                        {"version": 1, "default": "fast", "profiles": {name: profile}},
                     )
-                with self.assertRaises(profiles_mod.ProfileSecurityError):
-                    profiles_mod.resolve_profile(
-                        None, home=self.home, project_dir=self.project
+                    _write_json(
+                        self.project / ".liteorche.json",
+                        {local_key: name, "profiles": {"fast": {"model": "local"}}},
                     )
+                    with self.assertRaises(profiles_mod.ProfileSecurityError):
+                        profiles_mod.load_profiles(
+                            home=self.home, project_dir=self.project
+                        )
+                    with self.assertRaises(profiles_mod.ProfileSecurityError):
+                        profiles_mod.resolve_profile(
+                            None, home=self.home, project_dir=self.project
+                        )
+
+    def test_local_default_allows_safe_global_sandbox_and_approval(self):
+        _write_json(
+            self.home / "profiles.json",
+            {"version": 1, "default": "fast", "profiles": {
+                "safe": {"provider": "codex", "sandbox": "read-only",
+                         "approval_mode": "default"},
+            }},
+        )
+        _write_json(
+            self.project / ".liteorche.json",
+            {"default": "safe", "profiles": {"fast": {"model": "local"}}},
+        )
+        loaded = profiles_mod.load_profiles(home=self.home, project_dir=self.project)
+        self.assertIn("safe", loaded)
+        self.assertEqual(profiles_mod.resolve_profile(
+            None, home=self.home, project_dir=self.project)["name"], "safe")
 
     def test_local_unknown_keys_rejected_by_allowlist(self):
         cases = [
@@ -517,6 +562,12 @@ class UsageProbeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
+
+    def test_probe_rejects_relative_executables(self):
+        with patch.object(usage_mod.subprocess, 'run') as run:
+            result = usage_mod.run_usage_probes([{'argv': ['./probe']}])
+            self.assertEqual(result[0]['status'], 'error')
+            run.assert_not_called()
 
     def test_probe_success_parses_json(self):
         code = (

@@ -17,7 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
 
 from liteorche import cli
-from liteorche import orchestration as orch
+from liteorche import orchestration as orch, parallel_run
 from liteorche import runtime as rt
 from liteorche import worktrees as wt
 from liteorche.platform_compat import is_locked
@@ -279,6 +279,14 @@ class WorktreeTestBase(unittest.TestCase):
 
 
 class CreateAndLockTests(WorktreeTestBase):
+    def test_git_uses_resolved_safe_git(self):
+        completed = subprocess.CompletedProcess([], 0, stdout=b'', stderr=b'')
+        with patch.object(wt, 'resolve_safe_executable', return_value='/safe/bin/git') as resolve, \
+             patch.object(wt.subprocess, 'run', return_value=completed) as run:
+            wt._git(self.root, 'status')
+        resolve.assert_called_once_with('git', cwd=str(self.root))
+        self.assertEqual(run.call_args[0][0][0], '/safe/bin/git')
+
     def test_create_worktree_at_fixed_base_with_branch_and_paths(self):
         repo = self._git_repo()
         base = self._head(repo)
@@ -405,6 +413,26 @@ class EnvAndSetupTests(WorktreeTestBase):
         skipped = wt.run_setup({'path': str(self.root / 'missing')}, None)
         self.assertEqual(skipped, {'ran': False, 'returncode': 0, 'output': ''})
 
+    def test_setup_and_verify_stop_grandchildren_on_timeout(self):
+        repo = self._git_repo()
+        info = self._create(repo, 'timeout', 's1', self._head(repo))
+        directory = Path(info['path'])
+        child = ("from pathlib import Path; import time; Path('started').touch(); "
+                 "time.sleep(1.5); Path('survived').touch()")
+        cmd = [sys.executable, '-c', 'import subprocess,sys,time; '
+               'subprocess.Popen([sys.executable, "-c", %r]); time.sleep(10)' % child]
+        for action in ('setup', 'verify'):
+            with self.subTest(action=action):
+                if action == 'setup':
+                    with self.assertRaisesRegex(wt.WorktreeError, 'timed out'):
+                        wt.run_setup(info, cmd, timeout=1)
+                else:
+                    self.assertEqual(orch.run_verify(cmd, directory, timeout=1)[0], 124)
+                self.assertTrue((directory / 'started').is_file())
+                (directory / 'started').unlink()
+                time.sleep(1)
+                self.assertFalse((directory / 'survived').exists())
+
     def test_run_setup_failure_timeout_and_blocked_env(self):
         repo = self._git_repo()
         info = self._create(repo, 'run-1', 's1', self._head(repo))
@@ -471,6 +499,17 @@ class SnapshotAndPredictionTests(WorktreeTestBase):
             self.assertEqual(prediction['method'], 'merge-tree')
         else:
             self.assertEqual(prediction['method'], 'fallback_overlap')
+
+    def test_predict_three_worktrees_collects_all_pairs(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo),
+                                {step: {'a.txt': step + '\n'} for step in ('a', 'b', 'c')})
+        prediction = state['prediction']
+        self.assertIsNone(prediction['predicted_tree_sha'])
+        self.assertEqual([item['steps'] for item in prediction['conflicts']],
+                         [['a', 'b'], ['a', 'c'], ['b', 'c']])
+        for conflict in prediction['conflicts']:
+            self.assertEqual(conflict['files'], ['a.txt'])
 
     def test_predict_detects_three_way_conflict_and_objects_untouched(self):
         repo = self._git_repo()
@@ -672,6 +711,23 @@ class ApprovalMergeCleanTests(WorktreeTestBase):
 
 
 class ParallelRunTests(WorktreeTestBase):
+    def test_parallel_run_uses_orchestration_git_boundary(self):
+        repo = self._git_repo()
+        plan = self._plan([self._pstep('s1')], repo)
+        head = self._head(repo)
+        calls = []
+        with patch.object(orch, 'in_git_repo',
+                          side_effect=lambda: calls.append('in') or True), \
+             patch.object(orch, 'git_root',
+                          side_effect=lambda: calls.append('root') or str(repo)), \
+             patch.object(orch, 'git_head',
+                          side_effect=lambda: calls.append('head') or head):
+            run = parallel_run.ParallelRun(plan, self.root / 'state-boundary', 'boundary')
+        self.assertEqual(calls, ['in', 'root', 'head'])
+        self.assertEqual(run.base_sha, head)
+        for name in ('check_files', 'git_head', 'git_root', 'in_git_repo', 'staged_entries'):
+            self.assertFalse(hasattr(parallel_run, name), name)
+
     def test_done_requires_confirmed_stop_and_successful_prediction(self):
         repo = self._git_repo()
         plan = self._plan([self._pstep('a')], repo)
@@ -806,13 +862,28 @@ class ParallelRunTests(WorktreeTestBase):
             self.assertEqual(self._capture(run.execute)[0], 0)
         self.assertEqual(events, ['a', 'b'])
 
+    def test_parallel_requires_explicit_allow(self):
+        repo = self._git_repo()
+        for missing in (True, False):
+            step = self._pstep('s1', allow=None)
+            if missing:
+                del step['allow']
+            plan = self._plan([step], repo)
+            code, _, err = self._capture(cli.main, ['run-parallel', '--plan', str(plan),
+                                                    '--state', str(self.root / 'state'), '--dry-run'])
+            self.assertEqual(code, 2)
+            self.assertIn('allow is required', err)
+
     def test_outside_allow_fails_and_blocks_merge(self):
         repo = self._git_repo()
         FakeAdapter.script = str(self._parallel_script(self.root / 'events'))
         setup = [sys.executable, '-c', "from pathlib import Path; Path('a.txt').write_text('bad')"]
         plan = self._plan([self._pstep('s1', allow=[], setup_cmd=setup)], repo)
         run = orch.ParallelRun(plan, self.root / 'state', 'scope')
-        self.assertEqual(self._capture(run.execute)[0], 1)
+        code, out, _ = self._capture(run.execute)
+        self.assertEqual(code, 1)
+        self.assertIn('Preview cleanup: clean --state', out)
+        self.assertIn('--step s1', out)
         row = run.state['steps']['s1']
         self.assertEqual(row['status'], 'FAILED')
         self.assertIn('a.txt', row['error'])
@@ -1033,7 +1104,7 @@ class CliMergeCleanTests(WorktreeTestBase):
             return call
 
         for command in ('merge', 'clean'):
-            with patch.object(orch, '_load_parallel_state', side_effect=checked(load)) as read, \
+            with patch.object(parallel_run, '_load_parallel_state', side_effect=checked(load)) as read, \
                     patch.object(orch, 'atomic_write', side_effect=checked(save)) as write:
                 code, out, err = self._capture(cli.main, [command, '--state', str(path), '--approve'])
                 self.assertEqual(code, 0, out + err)

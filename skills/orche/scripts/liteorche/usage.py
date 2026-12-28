@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .platform_compat import resolve_safe_executable
 from .profiles import default_home, load_usage_probes
 
 LEDGER_DIRNAME = "usage"
@@ -473,7 +474,7 @@ def run_usage_probes(probes_config, timeout=15):
                 )
                 continue
             completed = subprocess.run(
-                argv,
+                [resolve_safe_executable(argv[0]), *argv[1:]],
                 capture_output=True,
                 text=True,
                 timeout=timeout,

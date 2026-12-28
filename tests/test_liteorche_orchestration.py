@@ -273,7 +273,8 @@ class OrchestrationTestBase(unittest.TestCase):
 
 
 class LowLevelWorkerTests(OrchestrationTestBase):
-    def test_pi_and_gemini_routing(self):
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_pi_and_gemini_routing(self, resolve):
         store = rt.WorkerStore(None, 'r', 'w')
         for provider, name, resume, flags in (
                 ('pi', 'PiAdapter', '--session', ['--thinking', 'high']),
@@ -290,7 +291,8 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         with self.assertRaises(orch.ProfileError):
             orch.prepare_launch(store, 'a', 'task', dict(provider='gemini', cwd=str(self.root), mode='yolo'))
 
-    def test_pi_read_only_defaults_and_resume(self):
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_pi_read_only_defaults_and_resume(self, resolve):
         store = rt.WorkerStore(None, 'r', 'w')
         for role in (dict(cmd='ask'), dict(kind='review')):
             spec = dict(provider='pi/test-model', cwd=str(self.root), **role)
@@ -300,9 +302,11 @@ class LowLevelWorkerTests(OrchestrationTestBase):
             for cmd in (data['cmd'], resumed['cmd']):
                 self.assertEqual(cmd[cmd.index('--tools') + 1], 'read,grep,find,ls')
             explicit = orch.prepare_launch(store, 'c', 'task', dict(spec, mode='default'))
-            self.assertNotIn('--tools', explicit['cmd'])
+            self.assertIn('--tools', explicit['cmd'])
+            self.assertTrue(explicit['spec']['read_only'])
 
-    def test_pi_read_only_overrides_profile_tools(self):
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_pi_read_only_overrides_profile_tools(self, resolve):
         store = rt.WorkerStore(None, 'r', 'w')
         spec = dict(provider='reviewer', kind='review', cwd=str(self.root))
         profile = dict(provider='pi', args=['--tools', 'bash,write'])
@@ -316,7 +320,8 @@ class LowLevelWorkerTests(OrchestrationTestBase):
             with self.assertRaises(orch.ProfileError):
                 orch.prepare_launch(store, 'a', 'task', spec)
 
-    def test_gemini_stdin_prompt(self):
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_gemini_stdin_prompt(self, resolve):
         store = rt.WorkerStore(None, 'r', 'w')
         spec = dict(provider='gemini/test-model', cwd=str(self.root))
         prompt = 'Check & echo %PATH%\n"second line"' * 5000
@@ -324,6 +329,37 @@ class LowLevelWorkerTests(OrchestrationTestBase):
             data = orch.prepare_launch(store, 'a', prompt, spec, session=session)
             self.assertEqual(data['prompt'], prompt)
             self.assertNotIn(prompt, data['cmd'])
+
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_reuse_checks_identity_and_preserves_read_only(self, resolve):
+        store = rt.WorkerStore(None, 'reuse', 'worker')
+        spec = dict(provider='codex/model', cwd=str(self.root), cmd='ask')
+        data = orch.prepare_launch(store, 'a', 'task', spec)
+        atomic_write_json(store.worker_dir / 'launch-a.json', data)
+        store.write_state(dict(status=rt.STARTING, attempt_id='a'))
+        store.update_state(lambda state: dict(status=rt.COMPLETED, attempt_id='a', session_id='s'))
+        self.assertTrue(store.read_state()['read_only'])
+        with patch.object(orch, 'start') as start:
+            for key, change in [('cwd', {'cwd': str(self.home)}),
+                                ('provider', {'provider': 'pi/model'}),
+                                ('model', {'provider': 'codex/other'}),
+                                ('model', {'model': 'other'}),
+                                ('read-only', {'mode': 'workspace-write'})]:
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, key):
+                    orch.dispatch('reuse', change, 'task', {}, lambda: None, reuse='worker')
+            start.assert_not_called()
+            orch.send('worker', 'follow up')
+            resumed = start.call_args.args[1]
+            self.assertTrue(resumed['spec']['read_only'])
+            self.assertIn('sandbox_mode=read-only', resumed['cmd'])
+            store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a', session_id='s'))
+            with self.assertRaisesRegex(ValueError, 'read-only'):
+                orch.approve(store, 'a', 'a', 'allow', 'workspace-write')
+            orch.approve(store, 'a', 'a', 'deny')
+            retry = start.call_args.args[1]
+            self.assertEqual(retry['retry_of'], 'a')
+            self.assertTrue(retry['spec']['read_only'])
+            self.assertIn('sandbox_mode=read-only', retry['cmd'])
 
     def test_launch_wait_inspect_reply_send_archive(self):
         log = self.root / 'invocations.jsonl'
@@ -438,6 +474,21 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         self.assertIn('CANCELLED', out)
         self.assertEqual(store.read_state()['status'], rt.CANCELLED)
         self.assertEqual(sorted(store.worker_dir.glob('launch-*.json')), launches_before)
+
+    def test_index_change_with_identical_working_file(self):
+        repo = self._git_repo()
+        path = repo / 'a.txt'
+        with orch.working_dir(repo):
+            path.write_text('first')
+            self._git(repo, 'add', 'a.txt')
+            path.write_text('working')
+            snap = orch.snapshot()
+            self.assertEqual(orch.check_files(snap, [], True, False)[0], [])
+            path.write_text('second')
+            self._git(repo, 'add', 'a.txt')
+            path.write_text('working')
+            self.assertEqual(orch.check_files(snap, [], True, False)[:2], (['a.txt'], 3))
+            self.assertEqual(orch.check_files(snap, ['a.txt'], True, True)[:2], (['a.txt'], 0))
 
     def test_snapshot_and_check_files_codes(self):
         repo = self._git_repo()
@@ -556,7 +607,8 @@ class LowLevelWorkerTests(OrchestrationTestBase):
             emit({'kind': 'completed'})
         ''')
         FakeAdapter.script = str(script)
-        args = Namespace(run_id='rask', provider='fake', thinking=None,
+        orch.ADAPTERS['claude'] = FakeAdapter
+        args = Namespace(run_id='rask', provider='claude', thinking=None,
                          cwd=str(self.root), timeout=5, question='what is this?',
                          agent_id=None)
         code, out, err = self._capture(cli.cmd_ask, args)
@@ -768,7 +820,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
         store = rt.WorkerStore(None, 'rtimeout', 'wtimeout')
         store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a1', session_id='s'))
         atomic_write_json(store.worker_dir / 'launch-a1.json', {
-            'provider_name': 'claude', 'spec': {'provider': 'fake', 'cwd': str(self.root)}})
+            'provider_name': 'fake', 'spec': {'provider': 'fake', 'cwd': str(self.root)}})
 
         def wait(worker, timeout):
             with acquire_lock(worker.worker_dir / 'dispatch.lock'):
@@ -798,17 +850,31 @@ class PermissionApprovalTests(OrchestrationTestBase):
 
 class RunAndBatchTests(OrchestrationTestBase):
     def test_pi_review_reads_files_without_shell(self):
-        step = self._step('s1', review=True, review_provider='pi/test-model')
-        plan = self._plan([step], self.root)
-        run = orch.Run(plan, self.root / 'state.json', 'rbrief')
-        row = dict(changed=['a.txt'])
-        for prior in ('', 'check again'):
-            prompt = run.review_brief(step, row, prior)
-            self.assertNotIn('git diff', prompt)
-            self.assertIn('Read the changed files directly', prompt)
-            self.assertIn('a.txt', prompt)
-        step['review_provider'] = 'codex/test-model'
-        self.assertIn('git diff', run.review_brief(step, row))
+        for provider in ('pi/test-model', 'claude/test-model'):
+            with self.subTest(provider=provider):
+                step = self._step('s1', review=True, review_provider=provider)
+                plan = self._plan([step], self.root)
+                run = orch.Run(plan, self.root / 'state.json', 'rbrief')
+                row = dict(changed=['a.txt'])
+                for prior in ('', 'check again'):
+                    prompt = run.review_brief(step, row, prior)
+                    self.assertNotIn('git diff', prompt)
+                    self.assertIn('Read the changed files directly', prompt)
+                    self.assertIn('a.txt', prompt)
+        step = self._step('s1', review=True, review_provider='codex/test-model')
+        run = orch.Run(self._plan([step], self.root), self.root / 'state.json', 'rbrief')
+        self.assertIn('git diff', run.review_brief(step, dict(changed=['a.txt'])))
+
+    def test_current_terminates_orphan_on_crashed_liveness(self):
+        store = rt.WorkerStore(None, 'rcrash', 'wcrash')
+        store.write_state(dict(status=rt.RUNNING, attempt_id='a1',
+                               pid=4321, pid_start_time='start-token'))
+        with patch.object(orch, '_terminate_saved_child') as terminate:
+            state = orch.current(store, {'attempt_id': 'a1'})
+        self.assertEqual(state['status'], rt.CRASHED)
+        self.assertEqual(store.read_state()['status'], rt.CRASHED)
+        terminate.assert_called_once()
+        self.assertEqual(terminate.call_args.args[0]['pid'], 4321)
 
     def _review_flow_script(self, log=None):
         return self._script('''
@@ -956,8 +1022,9 @@ class RunAndBatchTests(OrchestrationTestBase):
         FakeAdapter.script = str(self._review_flow_script(log=log))
         plan = self._plan([
             self._step('s1', allow=['a.txt'], verify_cmd=self._verify_script(verify_log),
-                       review=True, review_provider='fake'),
+                       review=True, review_provider='claude'),
         ], repo, 'flow_plan.json')
+        orch.ADAPTERS['claude'] = FakeAdapter
         state_path = self.root / 'flow_state.json'
         run = orch.Run(plan, state_path, run_id='rflow')
         code, out, err = self._capture(run.execute)
@@ -976,6 +1043,12 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertEqual(row['review_status'], 'pass')
         self.assertEqual(row['rereview_agent_id'], row['review_agent_id'])
         self.assertTrue(row['rereview_done'])
+        self.assertTrue(row['read_only'])
+        reviewer = orch.lookup(row['review_agent_id'])
+        launches = list(reviewer.worker_dir.glob('launch-*.json'))
+        self.assertEqual(len(launches), 2)
+        for path in launches:
+            self.assertTrue(json.loads(path.read_text())['spec']['read_only'])
         self.assertEqual(verify_log.read_text(encoding='utf-8').splitlines(),
                          ['verify', 'verify'])
         records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
@@ -992,8 +1065,9 @@ class RunAndBatchTests(OrchestrationTestBase):
         FakeAdapter.script = str(self._review_flow_script(log=log))
         plan = self._plan([
             self._step('s1', allow=['a.txt'], verify_cmd=self._verify_script(verify_log),
-                       review=True, review_provider='fake'),
+                       review=True, review_provider='claude'),
         ], repo, 'fallback_plan.json')
+        orch.ADAPTERS['claude'] = FakeAdapter
         state_path = self.root / 'fallback_state.json'
         run = orch.Run(plan, state_path, run_id='rfallback')
         original = orch.Run.start_rereview
@@ -1049,6 +1123,9 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.launcher.wait_idle()
 
     def test_run_verify_cmd_timeout_and_missing_executable(self):
+        with patch('subprocess.Popen') as spawn:
+            self.assertEqual(orch.run_verify(['dir/unsafe'], self.root)[0], 127)
+            spawn.assert_not_called()
         rc, out = orch.run_verify([sys.executable, '-c', 'import time; time.sleep(5)'],
                                   self.root, timeout=0.1)
         self.assertEqual(rc, 124)

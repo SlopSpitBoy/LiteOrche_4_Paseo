@@ -78,6 +78,93 @@ class CliTests(unittest.TestCase):
                 else:
                     self.assertRegex(proc.stdout.strip(), r'^r\d{14}-[0-9a-f]{4}$')
 
+    def onboarding(self):
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.root)
+        home = self.root / 'config'
+        env = patch.dict(os.environ, LITEORCHE_HOME=str(home), PATH='')
+        env.start()
+        self.addCleanup(env.stop)
+        return home / 'profiles.json'
+
+    def test_init_preview_exclusive_and_workflow(self):
+        config = self.onboarding()
+        self.mock(cli, 'resolve_safe_executable', side_effect=lambda name: '/bin/' + name)
+        spawn = self.mock(subprocess, 'Popen', side_effect=AssertionError)
+        preview = self.invoke('init', '--workflow', '--dry-run')
+        self.assertIn('claude, codex, pi, gemini', preview)
+        self.assertIn('omp', preview)
+        self.assertFalse(config.parent.exists())
+        workflow = self.root / 'workflow'
+        self.assertFalse(workflow.exists())
+        self.invoke('init')
+        self.assertFalse(workflow.exists())
+        self.assertEqual(json.loads(config.read_text())['profiles'],
+                         {p: {'provider': p} for p in ('claude', 'codex', 'pi', 'gemini')})
+        self.assertRegex(self.invoke('profiles'), r'codex\s+codex\s+default')
+        config.write_text('preserve')
+        workflow.mkdir()
+        board = workflow / 'BOARD.md'
+        board.write_text('in progress')
+        self.assertIn('kept unchanged', self.invoke('init', '--workflow'))
+        self.assertEqual(config.read_text(), 'preserve')
+        self.assertEqual(board.read_text(), 'in progress')
+        self.assertTrue((workflow / 'PLAN.md').is_file())
+        spawn.assert_not_called()
+
+    def test_init_ignores_current_and_relative_path(self):
+        config = self.onboarding()
+        Path('bin').mkdir()
+        for folder in (Path.cwd(), Path('bin')):
+            exe = folder / ('pi.exe' if os.name == 'nt' else 'pi')
+            exe.touch()
+            exe.chmod(0o755)
+        os.environ['PATH'] = os.pathsep.join((str(Path.cwd()), '.', 'bin'))
+        self.assertIn('No supported CLI', self.invoke('init'))
+        self.assertEqual(json.loads(config.read_text())['profiles'], {})
+
+    def test_doctor_local_auth_and_invalid_config(self):
+        config = self.onboarding()
+        self.mock(Path, 'home', return_value=self.root)
+        auth = self.root / '.codex' / 'auth.json'
+        auth.parent.mkdir()
+        auth.write_text('private-data')
+        with patch.dict(os.environ, OPENAI_API_KEY='', CODEX_API_KEY=''):
+            out = self.invoke('doctor')
+        self.assertIn('credentials file present', out)
+        self.assertNotIn('private-data', out)
+        self.assertFalse(config.exists())
+        Path('.liteorche.json').write_text('{"profiles":{"bad":{"executable":"tool"}}}')
+        self.invoke('doctor', code=2)
+        self.assertIn('executable', self.error)
+
+    def test_doctor_offline_and_explicit_smoke(self):
+        config = self.onboarding()
+        self.mock(cli, 'resolve_safe_executable', return_value='/bin/provider')
+        self.invoke('init')
+        os.environ['OPENAI_API_KEY'] = 'secret-value'
+        self.mock(subprocess, 'Popen', side_effect=AssertionError)
+        dispatch = self.mock(cli.engine, 'dispatch', return_value='worker')
+        probes = self.mock(cli.usage, 'load_and_run_usage_probes')
+        out = self.invoke('doctor')
+        self.assertIn('Profile codex (codex): OK; auth: environment present', out)
+        self.assertNotIn('secret-value', out)
+        self.invoke('doctor', '--smoke', code=2)
+        self.invoke('doctor', '--profile', 'codex')
+        self.invoke('doctor', '--smoke', '--profile', 'unknown', code=2)
+        dispatch.assert_not_called()
+        probes.assert_not_called()
+        self.mock(cli, 'cmd_wait', return_value=0)
+        self.mock(cli.engine, 'extract_reply', return_value='OK')
+        self.mock(cli.engine, 'archive_quietly')
+        self.invoke('doctor', '--smoke', '--profile', 'codex')
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[1], {'provider': 'codex', 'read_only': True})
+        config.write_text('{"profiles":{"bad":{"provider":"unknown"}}}')
+        self.invoke('doctor', code=2)
+        self.assertIn('invalid profile', self.error)
+
     def test_profiles_and_usage(self):
         load = self.mock(cli.profiles, 'load_profiles', return_value=[])
         table = self.mock(cli.profiles, 'format_profiles_table', return_value='table')
@@ -91,7 +178,7 @@ class CliTests(unittest.TestCase):
         summary.assert_called_once_with(self.root, 1.5)
 
     def test_pi_and_gemini_launch(self):
-        self.mock(cli.engine, 'shutil').which.return_value = None
+        self.mock(cli.rt, 'resolve_safe_executable', side_effect=lambda name: name)
         start = self.mock(cli.engine, 'start')
         with patch.dict(os.environ, {'LITEORCHE_HOME': str(self.root)}):
             for provider in ('pi', 'gemini'):
@@ -103,6 +190,11 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(data['cmd'][0], provider)
                     self.assertIn('test-model', data['cmd'])
                     self.assertEqual((data['cmd'] + [data['prompt']]).count('first\nsecond\n'), 1)
+
+    def test_lock_rejects_relative_executable(self):
+        with patch('liteorche.orchestration.subprocess.run') as run:
+            self.invoke('lock', 'key', '--', './unsafe', code=2)
+            run.assert_not_called()
 
     def test_launch_send(self):
         dispatch = self.mock(cli.engine, 'dispatch', return_value='w')
@@ -245,6 +337,7 @@ class CliTests(unittest.TestCase):
         archive = self.mock(cli.engine, 'archive_quietly')
         self.mock(tempfile, 'gettempdir', return_value=str(self.root))
         output = self.invoke(*args, '@' + str(self.file)).rstrip('\n')
+        self.assertTrue(dispatch.call_args.args[1]['read_only'])
         self.assertIn('Question: first\nsecond', dispatch.call_args.args[2])
         wait.assert_called_once_with(store, 180)
         archive.assert_called_once_with('w')

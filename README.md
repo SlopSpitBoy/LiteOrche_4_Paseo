@@ -32,7 +32,7 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 | `pi` | Yes | No | No | Yes | Print-mode JSON; prompt over stdin |
 | `gemini` | Yes | No | No | Yes | Not measured against a local CLI; adapter follows the documented stream-json contract |
 
-`pi` has no interactive permission approval. By default, `ask` and `review` run in read-only mode with `--no-mcp --tools read,grep,find,ls` after profile arguments. This disables MCP, file edits, and shell commands. Reviewers read changed files directly.
+`ask` and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`); unsafe profile arguments are rejected. `gemini` cannot enforce read-only mode and is blocked for read-only sessions. Reviewers read changed files directly.
 
 ## Quick Setup (1 Minute)
 
@@ -56,15 +56,22 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
      ```
    - Make sure at least one supported CLI works in your terminal (`claude --version`, `codex --version`, `pi --version`, or `gemini --version`).
 
-2. **Initialize workflow files in your project (minimum 2 files):**
-   Copy `templates/PLAN.md` and `templates/BOARD.md` (plus optional `NOTES.md`) into your project's `workflow/` folder:
+2. **Discover CLIs and check your setup.** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche/scripts/orche_helper.py"` and `python` instead of `python3`.
    ```bash
-   mkdir -p workflow
-   cp templates/PLAN.md templates/BOARD.md templates/NOTES.md workflow/
+   H="$HOME/.agents/skills/orche/scripts/orche_helper.py"
+   python3 "$H" init --dry-run
+   python3 "$H" init
+   python3 "$H" profiles
+   python3 "$H" doctor
    ```
+   `init` searches absolute PATH directories other than the current directory without running any CLI. It creates `~/.liteorche/profiles.json` (or `$LITEORCHE_HOME/profiles.json`) only if absent. Each detected CLI gets a same-name profile with just `provider`; `MODEL` = `default` leaves model selection to the CLI. `omp` is not a built-in provider. If none are detected, install a supported CLI and add an entry such as `"pi": {"provider": "pi"}` inside the empty `profiles` object. Repeating `init` never updates an existing file.
 
-3. **Configure LiteOrche profiles (recommended):**
-   Create `~/.liteorche/profiles.json` (or set `LITEORCHE_HOME` to another directory). Define a lean roster of 5–8 profiles with clear `description` fields:
+   `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini) cannot run it.
+
+   **Optional workflow:** `init --workflow` creates missing `workflow/PLAN.md`, `BOARD.md` and `NOTES.md` starters without replacing existing files. Add `--dry-run` to preview. For full templates see [templates/](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/tree/main/templates) in the repository or extracted kit, not the installed skill folder. Put the plan and board in `workflow/branches/<branch-with-slashes-replaced-by-dashes>/` for feature branches.
+
+3. **Customize profiles (optional):**
+   Edit the global file to name roles or pin a model. Use clear `description` fields:
    - **Lead / Deep Review:** Top-tier model
    - **Precision Implementation:** High-accuracy coding model at `low`–`medium` thinking
    - **Standard Implementation & Cross-Review (2 families):** Mid-tier models from two different providers
@@ -117,6 +124,8 @@ First, ask your coordinator (a top-tier session) to write the steps into `workfl
 
 ## Helper Commands
 
+- `init` — discover supported CLIs and create user-global `profiles.json` if absent (`--dry-run`, `--workflow`)
+- `doctor` — check PATH, profiles and local auth hints without model calls (`--smoke --profile NAME` for an explicit read-only test)
 - `profiles` — print merged profiles table
 - `usage [--since-hours N]` — summarize the usage ledger and run user-global `usage_probes`
 - `run-id` — generate a run ID
@@ -130,6 +139,68 @@ First, ask your coordinator (a top-tier session) to write the steps into `workfl
 - `peek` — bounded line-numbered file view (max 200 lines / 8 KB)
 - `archive` / `cleanup` — release idle workers or clean up a run's workers
 - `launch` / `send` / `wait` / `snapshot` / `check-files` / `lock` — low-level primitives
+
+### Batch reference
+
+Run the helper from the project root. Save `run-id` once per run. Write UTF-8 briefs and JSON literally, not via shell interpolation. Keep unique brief/spec/state files outside the worktree, e.g. in the system temporary directory. Use literal paths and IDs if your shell does not persist variables.
+
+```json
+{
+  "batch_index": 1,
+  "steps": [{
+    "step_id": "S1", "title": "Update parser", "provider": "standard",
+    "kind": "impl", "brief_file": "/absolute/path/to/brief.txt", "allow": ["src/parser.py"]
+  }]
+}
+```
+
+```bash
+python3 "$H" run-batch --run-id "$RUN_ID" --spec "$SPEC" --state "$STATE" --timeout 540
+```
+
+- Use 1–3 independent steps with unique IDs. `provider` accepts a profile name or `provider/model`. Optional fields: `cwd`, `mode`, `thinking`, `reuse_id`, `no_commit` (default true), `require_change` and `keep` (both default true for implementation, false for review). No `depends_on`. Count implementation batches only in `batch_index`.
+- `allow` names exact editable paths relative to `cwd`. A shared directory gets a combined check, not per-worker attribution. Non-Git directories skip Git checks. Serialize competing builds with `lock KEY -- COMMAND ARGS...` using the same key.
+- `inspect ID` before reuse: only completed, unarchived workers from the same run, same directory/provider/model and related files. Rotate after 2–3 steps or Claude idle time ≥ 3000 seconds. Never elevate read-only sessions.
+- Exit codes: 0 passed, 1 failed/input needed, 2 invalid spec/state, 124 timed out. File checks: `rc: 3` out of scope, `4` no required change, `5` unexpected commit. Stop on nonzero checks. After timeout or resolved input, repeat the identical command and state. For a new retry use a new ID, brief, spec and state.
+
+### Sequential plans
+
+```json
+{
+  "cwd": "/absolute/project",
+  "steps": [{
+    "step_id": "S1", "title": "Update parser", "provider": "standard",
+    "brief": "Fix empty input handling without changing other results.",
+    "allow": ["src/parser.py"], "verify_cmd": ["python3", "-m", "unittest"],
+    "review": true, "review_provider": "review", "checkpoint": true
+  }]
+}
+```
+
+Preview `run --plan PLAN --state STATE --dry-run`; after approval omit `--dry-run`. `cwd` and each step's first five fields above are required. Optional: `thinking`, `mode`, `timeout` (540 seconds), `no_commit` (true), `require_change` (true for nonempty `allow`), `verify_cmd` (string or argv), `review` (requires `review_provider`) and `checkpoint`. Inspect commands before approval: the engine runs verification itself and rechecks files. Review permits one fix, re-verification and re-review. Resume with the identical plan/state; missing worker labels stop recovery rather than duplicating work. `--run-id` sets the run ID; `--notify-agent ID` sends a summary to an existing worker.
+
+### Parallel plans and integration
+
+`run-parallel --plan PLAN --state STATE --dry-run` previews independent Git worktrees and setup commands. Each step requires `step_id`, `title`, `provider`, `brief` and **`allow`**. **`allow: []` = no edits allowed**, not unrestricted access. Checks detect changes; they are not a filesystem sandbox.
+
+```json
+{"cwd":"/absolute/project","max_parallel":2,"steps":[
+  {"step_id":"A","title":"Docs","provider":"standard","brief":"Clarify setup.","allow":["README.md"]},
+  {"step_id":"B","title":"Audit","provider":"review","brief":"Report issues only.","allow":[]}
+]}
+```
+
+Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `env`. Plan options: `max_parallel` (3), `branch_prefix` (`liteorche`), `worktree_root`. No `depends_on`. After approval omit `--dry-run`; optional flags: `--run-id`, `--max-parallel`, `--timeout`. Resolve `NEEDS_INPUT` before resuming with the same state. Conflict prediction uses `git merge-tree` or changed-path overlap.
+
+- `merge --state STATE` previews drift/conflicts; `--approve` applies, `--commit` also commits. Resolve drift, conflicts or a dirty main tree first.
+- `clean --state STATE` previews removal of worktrees and branches; `--approve` applies. `--force` can discard unmerged or dirty work and requires separate explicit permission. Both commands accept repeatable `--step ID`.
+
+### Workers and permissions
+
+- `inspect ID` shows status, context, idle seconds and pending requests. For `live_permission` or `retry_with_approval`, confirm the exact scope first. Use `approve ID --attempt-id ATTEMPT --request-id REQUEST --decision allow|deny`. Codex retry allowance requires `--sandbox read-only|workspace-write` for one retry, not one command.
+- `reply ID --expect STEP_ID --kind impl|review` validates the response. `cancel ID` stops a worker. `archive RUN_ID ID` releases a finished worker; `cleanup RUN_ID` skips non-idle workers.
+- `peek FILE [--start 1] [--lines 200]` returns numbered UTF-8 text. `ask --run-id RUN_ID --provider PROFILE --question TEXT` accepts `@file`, `--cwd`, `--thinking`, `--timeout` (180 seconds). It requests `file:line` evidence and an `Unverified:` line.
+- Low-level: `launch --run-id RUN_ID --title TITLE --provider PROFILE --brief-file FILE`, `send ID --brief-file FILE`, `wait ID [--timeout 540]`, `snapshot FILE`, `check-files --snapshot FILE --allow PATH... [--require-change] [--no-commit]`. See each command's `--help` for options.
 
 ## Folder Structure
 

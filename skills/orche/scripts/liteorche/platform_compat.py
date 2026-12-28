@@ -4,6 +4,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -78,6 +79,37 @@ def atomic_write_json(path, data):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def resolve_safe_executable(executable, cwd=None):
+    """Only search absolute PATH entries, never the caller or target cwd."""
+    name = os.fspath(executable)
+    if not Path(name).is_absolute():
+        if os.path.dirname(name) or name in ('', '.', '..'):
+            raise ValueError('Relative executable paths are not allowed: ' + name)
+        excluded = {Path.cwd().resolve()}
+        if cwd is not None:
+            excluded.add(Path(cwd).resolve())
+        for folder in os.get_exec_path():
+            if not Path(folder).is_absolute():
+                continue
+            folder_resolved = Path(folder).resolve()
+            if folder_resolved in excluded:
+                continue
+            # Search each safe folder explicitly so Windows PATHEXT still applies.
+            resolved = shutil.which(name, path=folder)
+            if not resolved or not Path(resolved).is_absolute():
+                continue
+            parent = Path(resolved).parent.resolve()
+            # Windows shutil.which may return a match from os.curdir instead.
+            if parent != folder_resolved or parent in excluded:
+                continue
+            return resolved
+        raise FileNotFoundError('Executable not found on safe PATH: ' + name)
+    resolved = shutil.which(name)
+    if resolved and Path(resolved).is_absolute():
+        return resolved
+    raise FileNotFoundError('Executable not found on safe PATH: ' + name)
+
+
 def detached_popen_kwargs():
     if os.name == 'nt':
         return dict(close_fds=True, creationflags=(subprocess.DETACHED_PROCESS |
@@ -98,13 +130,46 @@ def detached_popen(args, **kwargs):
     return subprocess.Popen(args, **options, **kwargs)
 
 
+def run_process_group(cmd, *, cwd, timeout, env=None, combine_output=False):
+    """Capture a setup or verification command and stop its entire group on timeout."""
+    if isinstance(cmd, list):
+        if not cmd:
+            raise ValueError('Expected a non-empty command')
+        cmd = [resolve_safe_executable(cmd[0], cwd=cwd), *cmd[1:]]
+    options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt'
+               else dict(start_new_session=True))
+    with subprocess.Popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str),
+                          stdout=subprocess.PIPE, encoding='utf-8', errors='replace',
+                          stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
+                          **options) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                terminate_process_tree(proc.pid)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def terminate_process_tree(pid):
     """Terminate a detached group whose leader has the given PID."""
     if type(pid) is not int or pid <= 0:
         raise ValueError('Expected a positive PID')
     if os.name == 'nt':
         try:
-            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], check=True)
+            executable = resolve_safe_executable('taskkill')
+        except (OSError, ValueError):
+            return
+        try:
+            subprocess.run([executable, '/PID', str(pid), '/T', '/F'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 128:
                 raise
@@ -128,13 +193,17 @@ def terminate_process_tree(pid):
         except PermissionError:
             pass
         # Signal 0 also sees unreaped zombies. Check without reaping the child.
-        result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'stat='],
-                                capture_output=True, text=True)
-        if result.stdout.strip().startswith('Z'):
-            return
-        if result.returncode == 1:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+        try:
+            result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'stat='],
+                                    capture_output=True, text=True)
+        except OSError:
+            result = None
+        if result is not None:
+            if result.stdout.strip().startswith('Z'):
                 return
+            if result.returncode == 1:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
         raise

@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
 from liteorche.platform_compat import acquire_lock
+from liteorche.runtime import prepare_launch
+from liteorche.supervisor import _redact, main, process_start_time
 from liteorche.providers.base import Capabilities, Event, ProviderAdapter
 from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL, RUNNING,
                                STARTING, WAITING_INPUT, WAITING_PERMISSION, WorkerStore)
@@ -285,6 +287,361 @@ assert sys.stdin.read() == ''
             reply.assert_called_once_with(0, 'allow', {'x': 1})
             self.assertEqual(self.store.read_state()['status'], COMPLETED)
 
+    def test_profile_home_and_adapter_default_are_independent_of_store(self):
+        home = self.root / 'profiles'
+        home.mkdir()
+        profile = dict(provider='fake', env={'WORKER_TOKEN': 'private-value'})
+        (home / 'profiles.json').write_text(json.dumps({'profiles': {'custom': profile}}),
+                                            encoding='utf-8')
+        spec = dict(provider='custom', cwd=str(self.root))
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), patch.dict(
+                    os.environ, LITEORCHE_HOME=str(self.root if explicit else home)), \
+                    patch.dict('liteorche.runtime.ADAPTERS', fake=FakeAdapter), \
+                    patch.object(FakeAdapter, 'build_launch_cmd',
+                                 side_effect=lambda *a, **kw: [sys.executable]), \
+                    patch('liteorche.supervisor.run_supervisor', return_value={'status': COMPLETED}) as run:
+                data = prepare_launch(self.store, 'a', 'task', spec,
+                                      profile_home=home if explicit else None)
+                data['store_root'] = str(self.root)
+                config = self._write('launch.json', json.dumps(data))
+                self.assertEqual(main([str(config)]), 0)
+                self.assertEqual(run.call_args.kwargs['profile_env'], profile['env'])
+                data['cmd'][0] = 'different-executable'
+                config = self._write('launch.json', json.dumps(data))
+                with self.assertRaisesRegex(ValueError, 'executable changed'):
+                    main([str(config)])
+                run.assert_called_once()
+
+    def test_parse_and_usage_exceptions_redact_profile_env(self):
+        secret = 'private-exception-value'
+        script = self._write('output.py', '''
+import os
+print(os.environ['WORKER_TOKEN'])
+print('{"kind":"usage","input_tokens":1}')
+''')
+        adapter = FakeAdapter()
+        parse = adapter.parse_line
+
+        def parse_line(line):
+            if line == secret:
+                raise ValueError('invalid: ' + line)
+            return parse(line)
+
+        with patch.object(adapter, 'parse_line', side_effect=parse_line), \
+                patch('liteorche.supervisor.record_usage', side_effect=ValueError(secret)):
+            run_supervisor(self.store, adapter, [sys.executable, str(script)], 'task',
+                           self.root, 'a', profile_env={'WORKER_TOKEN': secret})
+        errors = {e['data']['reason']: e['data'] for e in self.store.read_events()
+                  if e['type'] == 'ERROR'}
+        self.assertEqual(errors['parse_line_failed']['line'], '[REDACTED]')
+        self.assertEqual(errors['parse_line_failed']['message'], 'invalid: [REDACTED]')
+        self.assertEqual(errors['record_usage_failed']['message'], '[REDACTED]')
+        self.assertNotIn(secret, self.store.events_path.read_text(encoding='utf-8'))
+
+    def test_short_env_values_are_redacted_and_protocol_ids_preserved(self):
+        env_secret = 'abcd'
+        script = self._write('ids.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'session', 'session_id': 'sess-abcd-1'}), flush=True)
+print(json.dumps({'kind': 'permission', 'request_id': 'req-abcd-1',
+                  'tool_input': {'id': 'abcd', 'tok': 'abcd'}}), flush=True)
+assert sys.stdin.readline().strip() == 'ALLOW req-abcd-1'
+print(json.dumps({'kind': 'message', 'text': 'flag=1 secret=abcd'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        profile_env = {'ENABLE_FOO': '1', 'SECRET': env_secret}
+        thread, errors = self._start(FakeAdapter(live=True), script, 'ids', 'ids',
+                                     live_permission=True, poll_interval=0.02,
+                                     permission_timeout=5, profile_env=profile_env)
+        self._wait_status(WAITING_PERMISSION)
+        req_id = 'req-abcd-1'
+        req_path = self.store.control_dir / 'ids' / f'perm-{req_id}.req.json'
+        self.assertTrue(req_path.exists())
+        req_data = json.loads(req_path.read_text(encoding='utf-8'))
+        self.assertEqual(req_data['raw_request_id'], req_id)
+        self.assertEqual(req_data['data']['tool_input']['id'], '[REDACTED]')
+        self.assertEqual(req_data['data']['tool_input']['tok'], '[REDACTED]')
+        events = self.store.read_events()
+        request_event = [e for e in events if e['type'] == 'PERMISSION_REQUEST'][0]
+        self.assertEqual(request_event['data']['request_id'], req_id)
+        self.assertEqual(request_event['data']['tool_input']['id'], '[REDACTED]')
+        self.store.write_permission_response(req_id, 'allow', attempt_id='ids')
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        state = self.store.read_state()
+        self.assertEqual(state['session_id'], 'sess-abcd-1')
+        self.assertEqual(state['last_message'], 'flag=1 secret=[REDACTED]')
+
+    def test_plain_env_values_do_not_corrupt_answer_or_protocol_ids(self):
+        script = self._write('plain_env.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'session', 'session_id': 'sess-1'}), flush=True)
+print(json.dumps({'kind': 'permission', 'request_id': 'req-1',
+                  'tool_input': {'command': 'echo 1'}}), flush=True)
+assert sys.stdin.readline().strip() == 'ALLOW req-1'
+print(json.dumps({'kind': 'message', 'text': 'ID: S1'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        thread, errors = self._start(FakeAdapter(live=True), script, 'plain', 'plain-env',
+                                     live_permission=True, poll_interval=0.02,
+                                     permission_timeout=5,
+                                     profile_env={'DEBUG': '1', 'LOG_LEVEL': 'error'})
+        self._wait_status(WAITING_PERMISSION)
+        req_path = self.store.control_dir / 'plain-env' / 'perm-req-1.req.json'
+        self.assertTrue(req_path.exists())
+        self.assertEqual(json.loads(req_path.read_text(encoding='utf-8'))['raw_request_id'],
+                         'req-1')
+        self.store.write_permission_response('req-1', 'allow', attempt_id='plain-env')
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        events = self.store.read_events()
+        request_event = [e for e in events if e['type'] == 'PERMISSION_REQUEST'][0]
+        self.assertEqual(request_event['data']['request_id'], 'req-1')
+        self.assertEqual(request_event['data']['tool_input']['command'], 'echo 1')
+        messages = [e['data']['text'] for e in events if e['type'] == 'MESSAGE']
+        self.assertIn('ID: S1', messages)
+        state = self.store.read_state()
+        self.assertEqual(state['status'], COMPLETED)
+        self.assertEqual(state['session_id'], 'sess-1')
+        self.assertEqual(state['last_message'], 'ID: S1')
+
+    def test_short_secret_key_value_and_error_id_are_redacted(self):
+        secret = 'xyzw'
+        script = self._write('leak.py', '''
+print('leak')
+''')
+        adapter = FakeAdapter()
+        parse = adapter.parse_line
+
+        def parse_line(line):
+            if line == 'leak':
+                return [Event('ERROR', {'id': secret, 'detail': secret})]
+            return parse(line)
+
+        with patch.object(adapter, 'parse_line', side_effect=parse_line):
+            run_supervisor(self.store, adapter, [sys.executable, str(script)], 'task',
+                           self.root, 'leak', profile_env={'API_KEY': secret},
+                           poll_interval=0.02)
+        errors = [e for e in self.store.read_events() if e['type'] == 'ERROR']
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]['data']['id'], '[REDACTED]')
+        self.assertEqual(errors[0]['data']['detail'], '[REDACTED]')
+        self.assertNotIn(secret, self.store.events_path.read_text(encoding='utf-8'))
+
+    def test_env_value_does_not_corrupt_is_error_key(self):
+        script = self._write('is_error.py', '''
+import json
+print(json.dumps({'kind': 'completed', 'is_error': True}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'is-error', poll_interval=0.02,
+                               profile_env={'SECRET': 'error', 'LOG_LEVEL': 'error'})
+        self.assertEqual(final['status'], FAILED)
+        events = [e for e in self.store.read_events() if e['type'] == 'COMPLETED']
+        self.assertEqual(len(events), 1)
+        self.assertIs(events[0]['data'].get('is_error'), True)
+        self.assertNotIn('is_[REDACTED]', events[0]['data'])
+
+    def test_allow_response_uses_original_tool_input(self):
+        secret = 'abcd'
+        script = self._write('allow.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'permission', 'request_id': 'p-abcd',
+                  'tool_input': {'id': 'abcd', 'command': 'echo abcd'}}), flush=True)
+assert sys.stdin.readline().strip() == 'ALLOW p-abcd'
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        adapter = FakeAdapter(live=True)
+        with patch.object(adapter, 'format_permission_response',
+                          wraps=adapter.format_permission_response) as reply:
+            thread, errors = self._start(adapter, script, 'allow', 'allow',
+                                         live_permission=True, poll_interval=0.02,
+                                         permission_timeout=5,
+                                         profile_env={'SECRET': secret})
+            self._wait_status(WAITING_PERMISSION)
+            req_path = self.store.control_dir / 'allow' / 'perm-p-abcd.req.json'
+            req_data = json.loads(req_path.read_text(encoding='utf-8'))
+            self.assertEqual(req_data['data']['tool_input']['id'], '[REDACTED]')
+            self.assertEqual(req_data['data']['tool_input']['command'], 'echo [REDACTED]')
+            self.store.write_permission_response('p-abcd', 'allow', attempt_id='allow')
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            reply.assert_called_once_with('p-abcd', 'allow',
+                                          {'id': 'abcd', 'command': 'echo abcd'})
+        self.assertEqual(self.store.read_state()['status'], COMPLETED)
+
+    def test_profile_env_only_reaches_worker_and_read_only_denials_do_not_retry(self):
+        key = 'LITEORCHE_TEST_CREDENTIAL'
+        secret = 'test-private-value'
+        script = self._write('provider.py', '''
+import json, os
+value = os.environ['LITEORCHE_TEST_CREDENTIAL']
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':value}]}}))
+print(json.dumps({'type':'result','permission_denials':[{'detail':value}]}))
+''')
+        profile = dict(provider='claude', executable=sys.executable, args=[], env={key: secret})
+        profiles = self._write('profiles.json', json.dumps({'profiles': {'test': profile}}))
+        spec = dict(provider='test', cwd=str(self.root), read_only=True)
+        with patch.dict(os.environ, LITEORCHE_HOME=str(self.root)):
+            data = prepare_launch(self.store, 'a', 'task', spec)
+            data['cmd'] = [sys.executable, str(script)]
+            config = self._write('launch.json', json.dumps(data))
+            self.assertEqual(main([str(config)]), 0)
+            self.assertNotIn(key, os.environ)
+        state = self.store.read_state()
+        self.assertEqual(state['status'], COMPLETED)
+        self.assertEqual(state['last_message'], '[REDACTED]')
+        self.assertEqual(state['supervisor_pid'], os.getpid())
+        self.assertEqual(state['supervisor_start_time'], process_start_time(os.getpid()))
+        self.assertIn('pid_start_time', state)
+        for path in self.root.rglob('*'):
+            if path.is_file() and path != profiles:
+                self.assertNotIn(secret.encode(), path.read_bytes(), path)
+
+    def test_segment_matching_keeps_max_tokens_and_plain_settings(self):
+        script = self._write('plain_settings.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'session', 'session_id': 'sess-1'}), flush=True)
+print(json.dumps({'kind': 'message', 'text': 'ID: S1 production'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        thread, errors = self._start(FakeAdapter(), script, 'plain', 'plain-settings',
+                                     poll_interval=0.02,
+                                     profile_env={'MAX_TOKENS': '1', 'NODE_ENV': 'production'})
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        events = self.store.read_events()
+        messages = [e['data']['text'] for e in events if e['type'] == 'MESSAGE']
+        self.assertIn('ID: S1 production', messages)
+        state = self.store.read_state()
+        self.assertEqual(state['status'], COMPLETED)
+        self.assertEqual(state['last_message'], 'ID: S1 production')
+
+    def test_secret_values_skip_pwd_config_suffixes_and_short_values(self):
+        script = self._write('secret_filter.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'message', 'text':
+                  'pwd=/tmp/work mode=oauth host=api.example path=/tmp/tokenfile '
+                  'key=1 short=abc secret=valid-secret'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'secret-filter', poll_interval=0.02,
+                               profile_env={
+                                   'PWD': '/tmp/work',
+                                   'AUTH_MODE': 'oauth',
+                                   'AUTH_HOST': 'api.example',
+                                   'TOKEN_PATH': '/tmp/tokenfile',
+                                   'API_KEY': '1',
+                                   'SECRET': 'abc',
+                                   'API_TOKEN': 'valid-secret',
+                               })
+        self.assertEqual(final['status'], COMPLETED)
+        self.assertEqual(
+            final['last_message'],
+            'pwd=/tmp/work mode=oauth host=api.example path=/tmp/tokenfile '
+            'key=1 short=abc secret=[REDACTED]')
+        self.assertNotIn('valid-secret',
+                         self.store.events_path.read_text(encoding='utf-8'))
+
+    def test_segment_suffix_and_exact_secret_key_matching(self):
+        script = self._write('secret_keys.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'message',
+                  'text': 'a=keyvalue b=patvalue c=maxvalue d=bypassvalue e=nodevalue'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'secret-keys', poll_interval=0.02,
+                               profile_env={
+                                   'OPENAI_APIKEY': 'keyvalue',
+                                   'GITHUB_PAT': 'patvalue',
+                                   'MAX_TOKENS': 'maxvalue',
+                                   'BYPASS_CACHE': 'bypassvalue',
+                                   'NODE_ENV': 'nodevalue',
+                               })
+        self.assertEqual(final['status'], COMPLETED)
+        self.assertEqual(final['last_message'],
+                         'a=[REDACTED] b=[REDACTED] c=maxvalue d=bypassvalue e=nodevalue')
+
+    def test_single_pass_redaction_does_not_corrupt_short_secret(self):
+        script = self._write('short_secret.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'message', 'text': 'flag=AAAA'}), flush=True)
+print(json.dumps({'kind': 'completed'}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'short-secret', poll_interval=0.02,
+                               profile_env={'API_KEY': 'AAAA'})
+        self.assertEqual(final['status'], COMPLETED)
+        messages = [e['data']['text'] for e in self.store.read_events()
+                    if e['type'] == 'MESSAGE']
+        self.assertEqual(messages, ['flag=[REDACTED]'])
+        self.assertEqual(final['last_message'], 'flag=[REDACTED]')
+        self.assertNotIn('[RED[REDACTED]CTED]',
+                         self.store.events_path.read_text(encoding='utf-8'))
+
+    def test_redact_secret_containing_redacted_marker(self):
+        secrets = ['[REDACTED]xyz']
+        once = _redact('API_KEY="[REDACTED]xyz"', secrets)
+        self.assertEqual(once, 'API_KEY="[REDACTED]"')
+        self.assertEqual(_redact(once, secrets), once)
+
+    def test_redact_multiple_secrets_is_single_pass_and_idempotent(self):
+        secrets = ['xyz', 'A']
+        once = _redact('key=A token=xyz [REDACTED]', secrets)
+        self.assertEqual(once, 'key=[REDACTED] token=[REDACTED] [REDACTED]')
+        self.assertEqual(_redact(once, secrets), once)
+        self.assertNotIn('[RED[REDACTED]CTED]', once)
+
+    def test_multiple_secret_values_are_not_corrupted_on_permission_denial(self):
+        script = self._write('multi_secret.py', '''
+import json, sys
+sys.stdin.readline()
+print(json.dumps({'kind': 'permission', 'request_id': 'p1',
+                  'tool_input': {'command': 'echo xyzw AAAA'}}), flush=True)
+''')
+        final = run_supervisor(self.store, FakeAdapter(), [sys.executable, str(script)],
+                               'task', self.root, 'multi', poll_interval=0.02,
+                               profile_env={'API_KEY': 'AAAA', 'AUTH_TOKEN': 'xyzw'})
+        self.assertEqual(final['status'], RETRY_WITH_APPROVAL)
+        denials = [e for e in self.store.read_events() if e['type'] == 'PERMISSION_DENIED']
+        self.assertEqual(len(denials), 1)
+        self.assertEqual(denials[0]['data']['request']['tool_input']['command'],
+                         'echo [REDACTED] [REDACTED]')
+        self.assertNotIn('[RED[REDACTED]CTED]',
+                         self.store.events_path.read_text(encoding='utf-8'))
+
+    @patch('liteorche.supervisor.terminate_process_tree')
+    def test_orphan_requires_matching_start_time(self, terminate):
+        for status in (RUNNING, WAITING_PERMISSION, CRASHED):
+            for saved, actual in ((None, None), ('original', None), ('original', 'other'),
+                                  ('original', 'original')):
+                terminate.reset_mock()
+                self.store.write_state(dict(status=status, pid=123, pid_start_time=saved))
+                with patch('liteorche.supervisor.process_start_time', return_value=actual), \
+                     patch.object(os, 'getpgid', create=True, return_value=123):
+                    if status == CRASHED:
+                        cancel_worker(self.store)
+                    else:
+                        self.assertEqual(wait_worker(self.store)['status'], CRASHED)
+                if saved and saved == actual:
+                    terminate.assert_called_once_with(123)
+                else:
+                    terminate.assert_not_called()
+
     def test_completion_flags_override_zero_exit(self):
         for data, expected in [({'is_error': True}, FAILED),
                                ({'permission_denials': [{'tool': 'read'}]}, RETRY_WITH_APPROVAL)]:
@@ -323,12 +680,40 @@ assert sys.stdin.read() == ''
         def terminate(pid):
             self.assertEqual(self.store.read_state()['status'], CANCELLED)
             raise PermissionError()
-        with acquire_lock(self.store.lock_path), patch(
+        with acquire_lock(self.store.lock_path), patch.object(os, 'getpgid', create=True,
+                return_value=123), patch('liteorche.supervisor.process_start_time',
+                return_value='original'), patch(
                 'liteorche.supervisor.terminate_process_tree', side_effect=terminate) as kill:
-            self.store.write_state(dict(status=RUNNING, pid=123))
+            self.store.write_state(dict(status=RUNNING, pid=123, pid_start_time='original'))
             self.assertEqual(cancel_worker(self.store)['status'], CANCELLED)
             self.assertEqual(cancel_worker(self.store)['status'], CANCELLED)
             kill.assert_called_once_with(123)
+
+    @patch('liteorche.supervisor.terminate_process_tree')
+    def test_cancel_live_worker_without_start_time_uses_pgid_fallback(self, terminate):
+        with acquire_lock(self.store.lock_path), \
+             patch.object(os, 'getpgid', create=True, return_value=123), \
+             patch('liteorche.supervisor.process_start_time', return_value=None):
+            self.store.write_state(dict(status=RUNNING, pid=123, pid_start_time=None))
+            self.assertEqual(cancel_worker(self.store)['status'], CANCELLED)
+        terminate.assert_called_once_with(123)
+
+    @patch('liteorche.supervisor.terminate_process_tree')
+    def test_cancel_live_worker_fallback_requires_matching_pgid(self, terminate):
+        with acquire_lock(self.store.lock_path), \
+             patch.object(os, 'getpgid', create=True, return_value=999), \
+             patch('liteorche.supervisor.process_start_time', return_value=None):
+            self.store.write_state(dict(status=RUNNING, pid=123, pid_start_time=None))
+            self.assertEqual(cancel_worker(self.store)['status'], CANCELLED)
+        terminate.assert_not_called()
+
+    @patch('liteorche.supervisor.terminate_process_tree')
+    def test_crashed_orphan_never_uses_live_pgid_fallback(self, terminate):
+        with patch.object(os, 'getpgid', create=True, return_value=123), \
+             patch('liteorche.supervisor.process_start_time', return_value=None):
+            self.store.write_state(dict(status=CRASHED, pid=123, pid_start_time=None))
+            cancel_worker(self.store)
+        terminate.assert_not_called()
 
     def test_unsupported_permission_denied(self):
         cli = self._write('unsupported_cli.py', UNSUPPORTED_CLI)
