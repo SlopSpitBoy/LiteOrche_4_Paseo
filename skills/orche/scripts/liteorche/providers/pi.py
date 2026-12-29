@@ -8,7 +8,8 @@ from .base import Capabilities, Event, ProviderAdapter
 
 class PiAdapter(ProviderAdapter):
     name = 'pi'
-    capabilities = Capabilities(supports_resume=True, supports_usage_stream=True)
+    capabilities = Capabilities(supports_resume=True, supports_usage_stream=True,
+                                supports_steer=True)
 
     def __init__(self):
         self._totals = {}

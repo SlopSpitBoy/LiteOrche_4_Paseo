@@ -307,6 +307,45 @@ def _patch(root, base, tree, env):
                 '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', base, tree, '--', env=env).stdout
 
 
+def _moved_message(state, drift, expected, head, conflicts, dirty, step_ids=None, staged=False):
+    moved = ' and '.join(name for name in ('HEAD', 'index') if name in drift)
+    if moved:
+        text = (f'Drift detected, merge refused: the main repository {moved} changed after the worktrees were '
+                'predicted, so the prediction no longer applies. Nothing was merged by this command.')
+    else:
+        text = ('Merge refused: the main repository index has staged changes that are not committed. '
+                'Nothing was merged by this command.')
+    if 'HEAD' in drift:
+        text += f' Expected HEAD {expected[:12]}, found {head[:12]}.'
+    # Keep the caller's --step selection so no command merges unapproved steps.
+    only = ''.join(f' --step {sid}' for sid in step_ids or ())
+    chosen = f' for only the selected steps ({", ".join(step_ids)})' if step_ids else ''
+    rerun = (f'`run-parallel --plan PLAN --state NEW_STATE`{chosen} (a new state file and no old --run-id; '
+             'workers run again)')
+    merged = state.get('merged_steps')
+    if merged:
+        if drift == ['index'] and not conflicts:
+            return (f'{text} Next: save a copy of anything staged that differs from the file on disk, '
+                    f'run `git read-tree {state.get("merge_index")}` (files on disk stay), then move away '
+                    'new files and restore edited ones until `git status` lists only staged changes, '
+                    f'and run `merge --state STATE --approve{only}` again.')
+        which = 'selected' if step_ids else 'remaining'
+        return (f'{text} Next: review and commit the changes already merged '
+                f'({", ".join(merged)}), put only the {which} steps in a new PLAN, then run {rerun}.')
+    others = [name for name in drift if name not in ('HEAD', 'index')]
+    if others or conflicts:
+        detail = ', '.join(others) or 'merge conflicts'
+        first = 'commit or move away the staged changes, then ' if staged and not moved else ''
+        return f'{text} Also blocking: {detail}. Next: {first}run {rerun}.'
+    if not moved:
+        return (f'{text} Next: run `git stash push -u`, then `merge --state STATE --approve --commit{only}`, '
+                'then `git stash pop --index` (if it reports conflicts, the stash is kept; resolve them by hand).')
+    clean = 'commit or move away uncommitted files, then ' if dirty else ''
+    return (f'{text} Next: {clean}either run `git switch -c NEW_BRANCH {expected}`, then '
+            f'`merge --state STATE --approve --commit{only}`, then switch back and `git merge NEW_BRANCH`; '
+            f'or start over on the current HEAD with {rerun}.')
+
+
 def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, commit: bool = False,
                     step_ids: list[str] | None = None, save=None, home=None) -> dict:
     prediction, plan = _selection(state, step_ids, merging=True)
@@ -366,7 +405,14 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
         if not state.get('merged_steps'):
             dirty = dirty or _text(repo_root, 'status', '--porcelain', '-uall')
         if drift or conflicts or dirty:
-            exc = WorktreeError('Drift, conflicts or dirty main worktree; predict and approve again')
+            message = 'Drift, conflicts or dirty main worktree; predict and approve again'
+            staged = (not state.get('merged_steps')
+                      and _git(repo_root, 'diff', '--cached', '--quiet', 'HEAD', '--',
+                               allowed=(0, 1)).returncode)
+            if 'HEAD' in drift or 'index' in drift or staged:
+                message = _moved_message(state, drift, expected, head, bool(conflicts), bool(dirty),
+                                         step_ids, bool(staged))
+            exc = WorktreeError(message)
             exc.drift = list(drift)
             exc.conflicts = list(current.get('conflicts') or [])
             exc.dirty = bool(dirty)

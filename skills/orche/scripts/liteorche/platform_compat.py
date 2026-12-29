@@ -203,10 +203,17 @@ def detached_popen_kwargs():
     return dict(close_fds=True, start_new_session=True)
 
 
-def detached_popen(args, **kwargs):
-    """Try to leave a Windows job, falling back if the job forbids it."""
+def detached_popen(args, no_window=False, **kwargs):
+    """Try to leave a Windows job, falling back if the job forbids it.
+
+    ``no_window`` gives a Windows child a hidden console instead of none, so the
+    console programs it starts do not open windows.
+    """
     options = detached_popen_kwargs()
     if os.name == 'nt':
+        if no_window:
+            options['creationflags'] = (subprocess.CREATE_NO_WINDOW |
+                                        subprocess.CREATE_NEW_PROCESS_GROUP)
         flags = options['creationflags'] | subprocess.CREATE_BREAKAWAY_FROM_JOB
         try:
             return subprocess.Popen(args, close_fds=True, creationflags=flags, **kwargs)
@@ -214,6 +221,60 @@ def detached_popen(args, **kwargs):
             if exc.winerror != 5:
                 raise
     return subprocess.Popen(args, **options, **kwargs)
+
+
+class _WindowsJob:
+    """Tracks descendants so they can be killed even after their parent has exited.
+
+    taskkill cannot walk the tree of an exited parent. The job has no
+    kill-on-close limit: closing it leaves running programs alone.
+    """
+
+    CREATE_SUSPENDED = 0x00000004
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.ntdll = ctypes.WinDLL('ntdll')
+        for function, argtypes, restype in (
+                (self.kernel.CreateJobObjectW, (ctypes.c_void_p, wintypes.LPCWSTR),
+                 wintypes.HANDLE),
+                (self.kernel.AssignProcessToJobObject, (wintypes.HANDLE, wintypes.HANDLE),
+                 wintypes.BOOL),
+                (self.kernel.TerminateJobObject, (wintypes.HANDLE, wintypes.UINT),
+                 wintypes.BOOL),
+                (self.kernel.CloseHandle, (wintypes.HANDLE,), wintypes.BOOL),
+                (self.ntdll.NtResumeProcess, (wintypes.HANDLE,), ctypes.c_long)):
+            function.argtypes, function.restype = argtypes, restype
+        self.assigned = False
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError('Cannot create a Windows job object')
+
+    def start(self, proc):
+        """Assign a suspended child to the job, then let it run."""
+        handle = getattr(proc, '_handle', None)
+        if handle is None:
+            return
+        # Assignment may be refused inside a restrictive outer job; run anyway.
+        self.assigned = bool(self.kernel.AssignProcessToJobObject(self.handle, handle))
+        if self.ntdll.NtResumeProcess(handle) < 0:
+            raise OSError('Cannot resume the started process')
+
+    def terminate(self):
+        """Return False when the caller must fall back to another method."""
+        return self.assigned and bool(self.kernel.TerminateJobObject(self.handle, 1))
+
+    def close(self):
+        self.kernel.CloseHandle(self.handle)
+
+
+def _windows_job():
+    try:
+        return _WindowsJob()
+    except (ImportError, AttributeError, OSError):
+        return None
 
 
 def run_process_group(cmd, *, cwd, timeout, env=None, combine_output=False):
@@ -227,22 +288,41 @@ def run_process_group(cmd, *, cwd, timeout, env=None, combine_output=False):
             cmd = [resolve_safe_executable(cmd[0], cwd=cwd), *cmd[1:]]
     options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt'
                else dict(start_new_session=True))
-    with subprocess.Popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str),
-                          stdout=subprocess.PIPE, encoding='utf-8', errors='replace',
-                          stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
-                          **options) as proc:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except BaseException:
+    job = _windows_job() if os.name == 'nt' else None
+    if job is not None:
+        options['creationflags'] |= job.CREATE_SUSPENDED
+    try:
+        with subprocess.Popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str),
+                              stdout=subprocess.PIPE, encoding='utf-8', errors='replace',
+                              stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
+                              **options) as proc:
             try:
-                terminate_process_tree(proc.pid)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-            raise
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+                if job is not None:
+                    job.start(proc)
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    if job is None or not job.terminate():
+                        terminate_process_tree(proc.pid)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except PermissionError:
+                            if os.name != 'nt':
+                                raise
+                            # Windows: it is already being terminated.
+                    if os.name == 'nt':
+                        # A surviving descendant keeps the reader threads blocked, and
+                        # closing a pipe they are reading would wait for it to exit.
+                        proc.stdout = proc.stderr = None
+                raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    finally:
+        if job is not None:
+            job.close()
 
 
 def terminate_process_tree(pid):

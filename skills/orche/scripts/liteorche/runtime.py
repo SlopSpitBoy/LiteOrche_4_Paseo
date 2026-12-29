@@ -5,14 +5,30 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
+import time
 
 from .platform_compat import (acquire_lock, atomic_write_json, env_value, expand_user,
                               resolve_safe_executable)
-from .profiles import ProfileError, _parse_spec, resolve_profile
+from .profiles import ProfileError, _parse_spec, load_providers, resolve_profile
 from .providers import AgyAdapter, ClaudeAdapter, CodexAdapter, GeminiAdapter, PiAdapter
+from .providers.generic import GenericAdapter
 
 ADAPTERS = {'claude': ClaudeAdapter, 'codex': CodexAdapter,
             'pi': PiAdapter, 'gemini': GeminiAdapter, 'agy': AgyAdapter}
+
+_READ_ONLY_MODES = ('read-only', 'readonly', 'read_only', 'plan')
+
+
+def make_adapter(provider, home=None):
+    """Built-in adapter, or one built from the user-global ``providers`` spec."""
+    if provider in ADAPTERS:
+        return ADAPTERS[provider]()
+    specs = load_providers(home)
+    if provider not in specs:
+        raise ProfileError('Unsupported provider: ' + str(provider))
+    return GenericAdapter(provider, specs[provider])
+
 
 STARTING = 'STARTING'
 RUNNING = 'RUNNING'
@@ -148,8 +164,15 @@ def _agy_validate_args(args, allow_dangerous):
         raise ProfileError('Unsafe profile argument in agy profile')
 
 
-def _read_only_extra(provider, profile, session):
+def _read_only_extra(provider, profile, session, home=None):
     """Return provider arguments that enforce read-only mode, or raise ProfileError."""
+    if provider not in ADAPTERS:
+        if 'read_only_args' not in make_adapter(provider, home).spec:
+            raise ProfileError('Cannot enforce read-only mode for ' + provider)
+        # Unknown CLI flags could override read_only_args, so none are accepted.
+        if profile.get('args'):
+            raise ProfileError('Unsafe profile argument in read-only mode')
+        return []
     extra = list(profile.get('args') or [])
     profile_extra = list(extra)
     if '--' in extra:
@@ -197,9 +220,73 @@ def _read_only_extra(provider, profile, session):
     return extra
 
 
-def validate_read_only_profile(provider, profile):
+def validate_read_only_profile(provider, profile, home=None):
     """Raise ProfileError unless read-only mode can be enforced for this provider/profile."""
-    _read_only_extra(provider, profile, session=False)
+    _read_only_extra(provider, profile, session=False, home=home)
+
+
+# Provider option and value for each global permission choice. pi and generic
+# providers have no such switch.
+_PERMISSION_OPTIONS = {
+    'claude': ('permission_mode', {'ask': 'default', 'auto': 'auto', 'bypass': 'bypassPermissions'}),
+    'codex': ('sandbox', {'ask': 'workspace-write', 'auto': 'workspace-write',
+                          'bypass': 'danger-full-access'}),
+    'gemini': ('approval_mode', {'ask': 'default', 'auto': 'auto_edit', 'bypass': 'yolo'}),
+    'agy': ('skip_permissions', {'ask': False, 'auto': False, 'bypass': True}),
+}
+_PERMISSION_FLAGS = {
+    'claude': ('--permission-mode', '--dangerously-skip-permissions',
+               '--allow-dangerously-skip-permissions'),
+    'codex': ('--sandbox', '--full-auto', '--yolo', '--dangerously-bypass-approvals-and-sandbox',
+              '--ask-for-approval', '--profile', '--approve-for-me', '--approvals-reviewer'),
+    'gemini': ('--approval-mode', '--yolo', '-y', '--sandbox', '-s'),
+    'agy': ('--mode', '-mode', '--sandbox', '-sandbox',
+            '--dangerously-skip-permissions', '-dangerously-skip-permissions'),
+}
+
+
+def has_permission_setting(provider, profile):
+    """True when the profile itself chooses permissions, by key or CLI flag."""
+    if profile.get('permission_explicit'):
+        return True
+    for arg in profile.get('args') or []:
+        if arg.split('=', 1)[0] in _PERMISSION_FLAGS.get(provider, ()):
+            return True
+        if provider == 'codex' and (arg.startswith(('-s', '-a', '-p'))
+                                    or 'sandbox_mode' in arg or 'approval_policy' in arg):
+            return True
+    return False
+
+
+def permission_notice(steps, profile_home=None):
+    """Tell a user with no stored choice how to set one, once before launching.
+
+    ``steps`` holds (provider spec, cwd, step mode) of pending implementation steps.
+    """
+    for name, cwd, mode in steps:
+        if mode:
+            continue
+        try:
+            profile = resolve_profile(name, home=profile_home, project_dir=cwd)
+        except (ProfileError, OSError, ValueError, KeyError, TypeError):
+            continue  # The launch itself reports configuration errors.
+        provider = profile['provider']
+        if (provider in _PERMISSION_OPTIONS and profile['global_permissions'] is None
+                and not has_permission_setting(provider, profile)):
+            sys.stderr.write(
+                'Notice: worker permissions are not set, so workers may stop on commands. '
+                'Set them once (ask, auto or bypass; auto is recommended): '
+                + permissions_command('auto') + '\n')
+            return
+
+
+def permissions_command(choice):
+    """The init command that works for this installation."""
+    helper = Path(__file__).resolve().parents[1] / 'orche_helper.py'
+    if helper.is_file() and Path(sys.argv[0]).stem != 'liteorche':
+        python = 'python' if os.name == 'nt' else 'python3'
+        return f'{python} "{helper}" init --permissions {choice}'
+    return f'liteorche init --permissions {choice}'
 
 
 def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sandbox=None,
@@ -216,10 +303,16 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         if inline_model and not profile.get('model'):
             profile['model'] = inline_model
     provider = profile['provider']
-    if provider not in ADAPTERS:
-        raise ProfileError('Unsupported provider: ' + str(provider))
-    adapter = ADAPTERS[provider]()
+    adapter = make_adapter(provider, profile_home)
+    generic = provider not in ADAPTERS
     mode = spec.get('mode')
+    if generic:
+        modes = [value for value in (mode, sandbox, profile.get('mode'), profile.get('sandbox'),
+                                     profile.get('permission_mode'), profile.get('approval_mode'))
+                 if value not in (None, '', 'default', 'workspace-write')]
+        if any(value not in _READ_ONLY_MODES for value in modes):
+            raise ProfileError('Unsupported mode for generic provider: ' + provider)
+        read_only = bool(read_only or modes)
     read_only = bool(read_only or is_read_only(spec) or (provider == 'pi' and mode == 'plan') or
                      (provider == 'agy' and (
                          mode == 'plan' or profile.get('mode') == 'plan'
@@ -232,12 +325,18 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     live = adapter.capabilities.supports_live_permission and not read_only
     options = dict(model=profile.get('model'), live_permission=live,
                    effort=spec.get('thinking') or profile.get('effort') or profile.get('thinking'))
+    choice = profile.get('global_permissions')
+    if choice == 'bypass' and profile.get('dangerous_refused'):
+        choice = None  # The profile's own allow_dangerous: false wins.
+    allow_dangerous = bool(profile.get('allow_dangerous')) or choice == 'bypass'
     extra = list(profile.get('args') or [])
     profile_extra = list(extra)
     if read_only:
-        extra = _read_only_extra(provider, profile, session)
+        extra = _read_only_extra(provider, profile, session, profile_home)
         if provider == 'agy':
             options['mode'] = 'plan'
+    elif generic:
+        pass
     elif provider == 'codex':
         options['sandbox'] = sandbox or mode or profile.get('sandbox')
     elif provider == 'gemini':
@@ -250,12 +349,21 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         if requested not in _AGY_MODES:
             raise ProfileError('Unsupported agy mode: ' + str(requested))
         options['mode'] = requested
-        _agy_validate_args(profile_extra, bool(profile.get('allow_dangerous')))
+        _agy_validate_args(
+            profile_extra,
+            allow_dangerous)
     else:
         options['permission_mode'] = mode or profile.get('permission_mode')
+    if (choice and provider in _PERMISSION_OPTIONS and not (read_only or mode or sandbox)
+            and not has_permission_setting(provider, profile)):
+        key, values = _PERMISSION_OPTIONS[provider]
+        options[key] = values[choice]
+    if generic:
+        options['read_only'] = read_only
+        options.pop('permission_mode', None)
     if provider == 'pi':
         options['thinking'] = options['effort']
-    if not profile.get('allow_dangerous') and (
+    if not allow_dangerous and (
             options.get('sandbox') == 'danger-full-access'
             or options.get('approval_mode') == 'yolo'
             or options.get('permission_mode') == 'bypassPermissions'):
@@ -274,7 +382,7 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
         else:
             cmd = adapter.build_launch_cmd(prompt, **options)
     except ValueError as exc:
-        if provider == 'agy':
+        if provider == 'agy' or generic:
             raise ProfileError(str(exc)) from exc
         raise
     exe = profile.get('executable') or cmd[0]
@@ -289,7 +397,14 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
     if store_root is None:
         store_root = runtime_root(home=home, env=env)
     root = str(Path(store_root).resolve())
+    # What the worker may do, comparable between a launch and its resume.
+    permissions = dict(granted=sandbox, args=profile_extra, read_only=read_only, live=live,
+                       allow_dangerous=allow_dangerous, options={
+                           key: options.get(key) for key in (
+                               'sandbox', 'permission_mode', 'approval_mode', 'mode',
+                               'skip_permissions')})
     return dict(run_id=store.run_id, worker_id=store.worker_id, attempt_id=attempt,
+                permissions=permissions,
                 store_root=root, usage_root=root, profile_home=profile_home,
                 provider_name=provider, model=options['model'],
                 adapter=type(adapter).__module__ + ':' + type(adapter).__name__, cmd=cmd,
@@ -306,8 +421,14 @@ def _component(value):
 
 
 def _read_json(path):
-    with path.open(encoding='utf-8') as stream:
-        return json.load(stream)
+    for attempt in range(6):
+        try:
+            with path.open(encoding='utf-8') as stream:
+                return json.load(stream)
+        except PermissionError:
+            if os.name != 'nt' or attempt == 5:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 def read_record(path):

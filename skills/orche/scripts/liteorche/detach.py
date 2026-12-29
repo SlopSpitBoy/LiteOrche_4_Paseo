@@ -1,0 +1,580 @@
+"""Run ``run``, ``run-parallel`` or ``run-batch`` in the background and report on it.
+
+``--detach`` validates in the caller, then starts this file as a detached child that
+calls the unchanged command. The child owns one lock per state path for as long as
+it runs, and keeps a private record and log next to the state file. ``status`` only
+reads them.
+"""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import re
+import os
+from pathlib import Path
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from types import SimpleNamespace
+
+if __name__ == '__main__':  # started by path, like the worker supervisor
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from liteorche import api, orchestration as engine, runtime as rt, steer, wake  # noqa: E402
+from liteorche.git_checks import git, git_root, in_git_repo  # noqa: E402
+from liteorche.platform_compat import (  # noqa: E402
+    acquire_lock, atomic_write_json, detached_popen, is_locked, terminate_process_tree)
+
+COMMANDS = ('run', 'run-parallel', 'run-batch')
+WAIT_CAP = 1200
+READY_TIMEOUT = 30
+WOKE = 'answer any new user message first, then run the same command again in this turn.'
+DUPLICATE_EXIT = 75
+LIVE_STEPS = ('launching', 'RUNNING', 'NEEDS_INPUT', 'checking', 'VERIFYING', 'VERIFY_PENDING')
+ARGUMENTS = ('plan', 'spec', 'state', 'run_id', 'notify_agent', 'max_parallel', 'timeout')
+PATHS = ('plan', 'spec', 'state')
+
+
+def record_path(state):
+    return state.with_name(state.name + '.detach.json')
+
+
+def _temp_lock(prefix, state):
+    digest = hashlib.sha256(str(state).encode()).hexdigest()
+    return Path(tempfile.gettempdir()) / ('orche-' + prefix + digest + '.lock')
+
+
+@contextmanager
+def _gate(state):
+    """Held only while the owner lock is touched, so a probe never looks like a run."""
+    with acquire_lock(_temp_lock('owner-gate-', state), blocking=True):
+        yield
+
+
+def _take_ownership(state):
+    """The one owner lock of a state path, or None at once if a run holds it."""
+    with _gate(state):
+        try:
+            return acquire_lock(_temp_lock('owner-', state))
+        except BlockingIOError:
+            return None
+
+
+def _owner_held(state):
+    with _gate(state):
+        return is_locked(_temp_lock('owner-', state))
+
+
+def _busy(command, state):
+    """Held by a detached or foreground run, or by a Python API run."""
+    return _owner_held(state) or _busy_inner(command, state)
+
+
+def _busy_inner(command, state):
+    """The command's own lock, which Python API runs also hold."""
+    prefix = {'run': 'lock-run-', 'run-batch': 'lock-batch-',
+              'run-parallel': 'lock-run-parallel-'}[command]
+    return is_locked(_temp_lock(prefix, state))
+
+
+def command_line(*args):
+    """A command that works for this installation."""
+    helper = Path(__file__).resolve().parents[1] / 'orche_helper.py'
+    if helper.is_file() and Path(sys.argv[0]).stem != 'liteorche':
+        parts = ['python' if os.name == 'nt' else 'python3', str(helper)]
+    else:
+        parts = ['liteorche']
+    parts.extend(str(item) for item in args)
+    if os.name == 'nt':
+        return subprocess.list2cmdline(parts)
+    return ' '.join(shlex.quote(item) for item in parts)
+
+
+def status_command(state, request_id=None):
+    args = ['status', '--state', state, '--wait', WAIT_CAP]
+    if request_id:
+        args += ['--request', request_id]
+    return command_line(*args)
+
+
+def _already_running(state):
+    return api.LiteOrcheError(
+        'This state is already running; nothing was started. Check it with: '
+        + status_command(state), code='already_running', exit_code=2)
+
+
+def owned(func):
+    """Wrap a foreground command so no second run can start on the same state."""
+    if func is None:
+        return None
+
+    def call(args):
+        state = Path(args.state).resolve()
+        handle = _take_ownership(state)
+        if handle is None:
+            raise _already_running(state)
+        with handle:
+            # An older detached result must not be reported for this run, but it
+            # stays if nothing ran (bad arguments, a changed plan).
+            record, before = _read_json(record_path(state)), _read_bytes(state)
+            if record is not None:
+                _remove(record_path(state))
+            try:
+                return func(args)
+            finally:
+                if record is not None and _read_bytes(state) == before:
+                    atomic_write_json(record_path(state), record)
+    return call
+
+
+def _remove(path):
+    for attempt in range(6):
+        try:
+            return path.unlink()
+        except FileNotFoundError:
+            return
+        except PermissionError:  # Windows: a ``status`` poll has it open
+            if os.name != 'nt' or attempt == 5:
+                raise
+            time.sleep(.05)
+
+
+def _read_bytes(path):
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _read_json(path):
+    """The object in a file, or None if absent or momentarily unreadable."""
+    for attempt in range(3):
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+            return value if isinstance(value, dict) else None
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            time.sleep(.02 * (attempt + 1))
+    return None
+
+
+# Starting
+
+def _validate(args, state):
+    """Report plan and argument errors the way the foreground command does."""
+    try:
+        if not state.parent.is_dir():
+            raise ValueError('The folder of --state does not exist: %s' % state.parent)
+        if args.cmd == 'run':
+            folders = [engine.Run(args.plan, state, args.run_id).cwd]
+        elif args.cmd == 'run-parallel':
+            folders = [engine.ParallelRun(args.plan, state, args.run_id, args.max_parallel,
+                                          args.timeout).cwd]
+        else:
+            batch = engine.Batch(args)
+            for spec in batch.config.values():
+                spec['brief_file'].read_text(encoding='utf-8')
+            folders = list(batch.groups)
+        _check_location(state, folders)
+    except Exception as exc:
+        raise api._api_error(exc) from exc
+
+
+def _check_location(state, folders):
+    """The record and log must not show up in a step's changed-file check."""
+    target = Path(os.path.realpath(state.parent)) / state.name
+    for folder in folders:
+        if not in_git_repo(cwd=folder):
+            continue
+        root = Path(git_root(cwd=folder))
+        if root not in target.parents:
+            continue
+        for name in ('.detach.json', '.detach-00000000.log'):
+            path = str(target) + name
+            if git('check-ignore', '-q', path, check=False, cwd=root).returncode:
+                raise ValueError(
+                    '--detach keeps a status record and a log next to the state file, and the '
+                    'file check would count them as changes. Put --state outside the work tree '
+                    'or in an ignored folder.')
+
+
+def start(args):
+    """Start the command in the background and return once it owns the state."""
+    state = Path(args.state).resolve()
+    if _busy(args.cmd, state):
+        raise _already_running(state)
+    _validate(args, state)
+    launch = secrets.token_hex(12)
+    log = state.with_name(state.name + '.detach-' + launch[:8] + '.log')
+    values = {}
+    for name in ARGUMENTS:
+        value = getattr(args, name, None)
+        values[name] = str(Path(value).resolve()) if name in PATHS and value else value
+    job = json.dumps(dict(command=args.cmd, launch_id=launch, log=str(log), args=values))
+    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        proc = detached_popen([sys.executable, str(Path(__file__).resolve()), job],
+                              no_window=True, stdin=subprocess.DEVNULL,
+                              stdout=descriptor, stderr=descriptor)
+    finally:
+        os.close(descriptor)
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        exited = proc.poll()  # before the read, so a fast finish is not missed
+        record = _read_json(record_path(state))
+        if record and record.get('launch_id') == launch:
+            break
+        if exited is None and time.monotonic() < deadline:
+            time.sleep(.05)
+            continue
+        if exited is None:
+            terminate_process_tree(proc.pid)
+            proc.wait(timeout=10)
+        output = log.read_text(encoding='utf-8', errors='replace').strip()
+        try:
+            log.unlink()
+        except OSError:
+            pass
+        if exited == DUPLICATE_EXIT:
+            raise _already_running(state)
+        raise api.LiteOrcheError(
+            'The background run did not start.' + (' ' + output[-1500:] if output else ''),
+            code='detach_failed', exit_code=1)
+    return dict(detached=True, status='running', state_path=str(state), log=str(log),
+                status_command=status_command(state))
+
+
+def cmd_detach(args):
+    result = start(args)
+    print('STARTED: %s is running in the background' % args.cmd)
+    print('STATE:', result['state_path'])
+    print('LOG:', result['log'])
+    print('CHECK:', result['status_command'])
+
+
+def json_detach(args):
+    return 0, start(args), None
+
+
+# The background child
+
+def _outcome(state, code):
+    """Status from the exit code and step rows of the command that just ran."""
+    data = _read_json(state)
+    if code == 0:
+        if not isinstance(data, dict):
+            return 'failed'
+        return 'checkpoint' if data.get('stop_reason') == 'checkpoint' else 'completed'
+    if code == 124:
+        return 'timeout'
+    data = data or {}
+    rows = data.get('steps') if isinstance(data.get('steps'), dict) else {}
+    if any(row.get('status') == 'NEEDS_INPUT' for row in rows.values()):
+        return 'needs_input'
+    return 'failed'
+
+
+def child(argv):
+    job = json.loads(argv[0])
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+    command = job['command']
+    values = job['args']
+    for name in PATHS:
+        if values.get(name):
+            values[name] = Path(values[name])
+    args = argparse.Namespace(cmd=command, dry_run=False, **values)
+    state = args.state
+    handle = _take_ownership(state)
+    if handle is None or _busy_inner(command, state):
+        return DUPLICATE_EXIT
+    with handle:
+        record = dict(launch_id=job['launch_id'], command=command, pid=os.getpid(),
+                      started_at=time.time(), log=job['log'], status='running',
+                      plan=str(values['plan']) if values.get('plan') else '')
+        old = _read_json(record_path(state))
+        if old:  # a waiting ``status`` must still learn how that run ended
+            record['previous'] = dict(
+                status='interrupted' if old.get('status') == 'running' else old.get('status'),
+                exit_code=old.get('exit_code'))
+        atomic_write_json(record_path(state), record)
+        func = {'run': engine.cmd_run, 'run-parallel': engine.cmd_run_parallel,
+                'run-batch': engine.cmd_run_batch}[command]
+        try:
+            code = func(args) or 0
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        except BaseException:
+            traceback.print_exc()
+            code = 1
+        sys.stdout.flush()
+        atomic_write_json(record_path(state), dict(
+            record, status=_outcome(state, code), exit_code=code, finished_at=time.time()))
+    return code
+
+
+# Status
+
+def _workers_dir(run_id):
+    return rt.runtime_root() / 'runs' / rt._component(run_id) / 'workers'
+
+
+def _steers(run_id, rows):
+    """Every filed ``steer`` request of the run's implementation workers."""
+    found = []
+    for row in rows.values():
+        worker = row.get('impl_worker_id')
+        if not worker:
+            continue
+        control = _workers_dir(run_id) / rt._component(worker) / 'control'
+        for path in control.glob('*/steer.json'):
+            item = _read_json(path)
+            if not item or item.get('run_id') != run_id:
+                continue
+            raw = item.get('status')
+            shown = ('queued' if raw in steer.OPEN else
+                     'refused' if raw == 'rejected' else raw)
+            found.append(dict(request_id=item.get('request_id'), step_id=item.get('step_id'),
+                              status=shown, reason=item.get('reason') or ''))
+    return found
+
+
+def _approvals(run_id, rows, redact):
+    found = []
+    for sid, row in rows.items():
+        worker = row.get('worker_id') or row.get('agent_id')
+        if row.get('status') != 'NEEDS_INPUT' or not worker:
+            continue
+        item = dict(step_id=sid, worker_id=worker, pending=None)
+        try:
+            # Not api.inspect: that marks a crashed worker and stops its processes.
+            store = engine.lookup(worker, run_id)
+            seen = api._describe(worker, store, store.read_state(), strict=False)
+            if redact:
+                seen = api._redact_inspection(seen, api._worker_secrets(store))
+            item['pending'] = seen['pending']
+        except (api.LiteOrcheError, OSError, ValueError, KeyError) as exc:
+            item['error'] = 'Cannot read the request: %s' % exc
+        found.append(item)
+    return found
+
+
+def snapshot(state, redact=False):
+    """One read-only look at a run. ``redact`` hides secrets, as ``--json`` does."""
+    record = _read_json(record_path(state))
+    if record and record.get('status') == 'running' and not _owner_held(state):
+        latest = _read_json(record_path(state))  # it may have just finished
+        if (latest and latest.get('launch_id') == record.get('launch_id')
+                and latest.get('status') == 'running'):
+            record = dict(latest, status='interrupted')
+        else:
+            record = latest
+    if record is None:
+        if not _owner_held(state):
+            raise ValueError('No background or running run is recorded for this state: %s'
+                             % state)
+        record = dict(status='running')  # a foreground run
+    data = _read_json(state) or {}
+    rows = data.get('steps') if isinstance(data.get('steps'), dict) else {}
+    run_id = data.get('run_id') or ''
+    status = record['status']
+    running = status == 'running'
+    approvals, steers = [], []
+    if run_id:
+        approvals = _approvals(run_id, rows, redact)
+        steers = _steers(run_id, rows)
+    if running and any(item['pending'] for item in approvals):
+        status = 'needs_input'  # other parallel steps may still be working
+    # A saved step error cuts a long request short; the structured one replaces it.
+    asking = {item['step_id'] for item in approvals if item['pending']}
+    steps = [dict(step_id=sid, status=row.get('status'), phase=row.get('phase'),
+                  error='' if sid in asking else row.get('error') or '')
+             for sid, row in rows.items()]
+    started = record.get('started_at')
+    end = record.get('finished_at') or (time.time() if running else None)
+    result = dict(
+        status=status, running=running, command=record.get('command'), state_path=str(state),
+        run_id=run_id, log=record.get('log'),
+        elapsed_sec=int(end - started) if started and end else None,
+        exit_code=record.get('exit_code'),
+        launch_id=record.get('launch_id'), previous=record.get('previous'),
+        current=[step['step_id'] for step in steps if step['status'] in LIVE_STEPS],
+        steps=steps, approvals=approvals, steer=steers, error='')
+    if status in ('failed', 'timeout', 'interrupted') and record.get('log'):
+        try:
+            tail = Path(record['log']).read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            tail = ''
+        if redact:  # before the cut, so a secret cannot straddle it
+            tail = _redacted(dict(run_id=run_id, error=tail), record.get('plan'), rows)['error']
+        result['error'] = tail.strip()[-600:]
+    if status == 'needs_input':
+        result['next'] = ('Answer with approve, then check status again.' if running else
+                          'Answer with approve, then rerun the same command and state.')
+    elif status == 'interrupted':
+        result['next'] = 'Inspect the files, then rerun the same command and state.'
+    if redact:
+        result = _redacted(result, record.get('plan'), rows)
+    return result
+
+
+def _redacted(result, plan, rows):
+    steps = (_read_json(Path(plan)) or {}).get('steps') if plan else None
+    envs = [step.get('env') for step in steps or [] if isinstance(step, dict)]
+    workers = {value for row in rows.values() for value in api._row_workers(row)}
+    if result['run_id']:
+        envs.extend(api._worker_envs(SimpleNamespace(run_id=result['run_id']), workers))
+    return api._redact_result(result, api._secrets(os.environ, *envs))
+
+
+def _marks(result):
+    """What changes only when the coordinator has something to do."""
+    failed = {step['step_id'] for step in result['steps'] if step['status'] == 'FAILED'}
+    resolved = {item['request_id'] for item in result['steer'] if item['status'] != 'queued'}
+    return failed, resolved
+
+
+def watch(state, wait=0, request_id=None, redact=False, wakeable=False):
+    """A snapshot, after at most ``wait`` seconds or as soon as it matters."""
+    if not math.isfinite(wait) or wait < 0:
+        raise ValueError('--wait must be zero or a positive number of seconds')
+    deadline = time.monotonic() + min(wait, wake.CAP if wakeable else WAIT_CAP)
+    state = Path(state).resolve()
+    result = snapshot(state, redact)
+    if request_id:
+        known = {item['request_id'] for item in result['steer']}
+        if request_id not in known:
+            raise ValueError('Unknown steer request: ' + request_id)
+    failed, resolved = _marks(result)
+    launch = result['launch_id']
+    detector = woke = None
+    early = False
+    if wakeable and wait and result['status'] == 'running':
+        detector = wake.Detector()
+    while result['status'] == 'running' and result['launch_id'] == launch:
+        if request_id and any(item['request_id'] == request_id and item['status'] != 'queued'
+                              for item in result['steer']):
+            break
+        now_failed, now_resolved = _marks(result)
+        if now_failed - failed or now_resolved - resolved:
+            break
+        # Only reached while the job has nothing to report, so its state always wins.
+        if woke == 'input' and detector.spend():
+            early = True
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        pause = detector.pause if detector else time.sleep
+        woke = pause(min(.5, remaining))
+        result = snapshot(state, redact)
+    if wait and result['running'] and (result['status'] == 'needs_input'
+                                       or _marks(result)[0] - failed):
+        time.sleep(.5)  # the run may be ending on this change
+        result = snapshot(state, redact)
+    if wakeable:
+        result['wake'] = ('early' if early else
+                          'unavailable' if detector and detector.failed else None)
+        if early:
+            result['next'] = WOKE
+    return result
+
+
+SCRIPT_OUTPUT = re.compile(r'(verify_cmd failed \(rc -?\d+\)|Setup failed \(-?\d+\)):.*', re.DOTALL)
+
+
+def format_status(result):
+    head = ['STATUS: ' + result['status']]
+    if result['command']:
+        head.append('command: ' + result['command'])
+    if result['elapsed_sec'] is not None:
+        head.append('elapsed: %ss' % result['elapsed_sec'])
+    if result['status'] == 'needs_input' and result['running']:
+        head.append('still running')
+    lines = [' | '.join(head)]
+    previous = result['previous']
+    if previous:
+        code = previous['exit_code']
+        lines.append('PREVIOUS run of this state: %s%s' % (
+            previous['status'], '' if code is None else ' (exit %s)' % code))
+    # A saved step error still holds a request that has since been answered.
+    settled = {item['step_id'] for item in result['approvals']
+               if not item['pending'] and not item.get('error')}
+    for step in result['steps']:
+        line = '%s %s' % (step['step_id'], step['status'])
+        if step['status'] in LIVE_STEPS and step['phase']:
+            line += ' (%s)' % step['phase']
+        if step['error'] and step['step_id'] not in settled:
+            error, cut = SCRIPT_OUTPUT.subn(r'\1', step['error'])
+            line += ': ' + error
+            if cut and result.get('state_path'):
+                path_of = (engine.setup_log_path if 'Setup failed' in error
+                           else engine.verify_log_path)
+                log = path_of(result['state_path'], step['step_id'])
+                if log.is_file():
+                    line += '; log: %s' % log
+        lines.append(line)
+    for item in result['approvals']:
+        if item['pending']:  # the same line ``inspect`` prints
+            try:
+                directory = engine.lookup(item['worker_id'], result['run_id']).worker_dir
+            except (OSError, ValueError):
+                directory = None
+            lines.append(engine.format_permission(item['pending'], directory=directory))
+        else:
+            lines.append('%s: %s' % (item['step_id'],
+                                     item.get('error') or 'no unanswered approval request'))
+    for item in result['steer']:
+        line = 'STEER %s %s: %s' % (item['step_id'], item['request_id'], item['status'])
+        lines.append(line + (' (%s)' % item['reason'] if item['reason'] else ''))
+    if result['exit_code'] is not None:
+        lines.append('EXIT: %s' % result['exit_code'])
+    # The log tail repeats step reasons and requests; show it only when nothing else does.
+    if result['error'] and not (result['approvals']
+                                or any(step['error'] for step in result['steps'])):
+        lines.append('OUTPUT: ' + result['error'])
+    if result['status'] == 'needs_input':
+        then = 'check status again.' if result['running'] else 'rerun the same command and state.'
+        unread = [item['worker_id'] for item in result['approvals']
+                  if not item['pending'] and item.get('error')]
+        if any(item['pending'] for item in result['approvals']):
+            lines.append('NEXT: show each request to the user; after their decision run approve, '
+                         'then ' + then)
+        elif unread:
+            lines.append('NEXT: run inspect %s; the request could not be read.' % unread[0])
+        else:
+            lines.append('NEXT: nothing left to approve; ' + then)
+    elif result.get('next'):
+        lines.append('NEXT: ' + result['next'])
+    elif result['status'] == 'timeout':
+        lines.append('NEXT: Inspect the files, then rerun the same command and state.')
+    elif result['status'] == 'failed':
+        lines.append(engine.FAILED_NEXT)
+    if result['log']:
+        lines.append('LOG: ' + result['log'])
+    return '\n'.join(lines)  # never cut: each request line already points to its full text
+
+
+def cmd_status(args):
+    result = watch(args.state, args.wait, args.request, wakeable=args.wake)
+    if result.get('wake') == 'early':
+        print('STATUS: running | still running\nNEXT: ' + WOKE)
+        return
+    print(format_status(result))
+    if result.get('wake'):
+        print('wake: unavailable')
+
+
+def json_status(args):
+    return 0, watch(args.state, args.wait, args.request, redact=True, wakeable=args.wake), None
+
+
+if __name__ == '__main__':
+    sys.exit(child(sys.argv[1:]))

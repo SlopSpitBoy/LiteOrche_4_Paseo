@@ -18,8 +18,11 @@ import copy
 import json
 import os
 from pathlib import Path
+import stat
+import tempfile
 
 from .platform_compat import env_value, expand_user
+from .providers.generic import validate_spec
 
 HOME_ENV = "LITEORCHE_HOME"
 GLOBAL_FILENAME = "profiles.json"
@@ -53,8 +56,13 @@ FORBIDDEN_LOCAL_KEYS = frozenset(
 
 # Top-level metadata keys that are not profile entries.
 RESERVED_TOP_LEVEL = frozenset(
-    {"version", "default", "profile", "usage_probes", "settings", "probes"}
+    {"version", "default", "profile", "usage_probes", "settings", "probes",
+     "providers", "permissions"}
 )
+
+# The one user-global worker permission choice (top-level ``permissions``).
+PERMISSION_CHOICES = ("ask", "auto", "bypass")
+_PERMISSION_KEYS = ("permission_mode", "sandbox", "approval_mode", "mode")
 
 # Explicit allowlist for project-local configuration (security hard rule).
 LOCAL_TOP_LEVEL_ALLOWED = frozenset({"version", "default", "profile", "profiles"})
@@ -275,9 +283,27 @@ def _validate_local_against_global(local_doc, global_doc):
                     "sets %r" % (name.strip(), exec_key),
                 )
 
-    # Local config may not invent profiles named after built-in providers.
+    generic = global_doc.get("providers")
+    generic = set(generic) if isinstance(generic, dict) else set()
+
+    # A generic provider turns model/thinking into argv (possibly a config file
+    # that changes permissions), so only user-global config or the CLI may set them.
+    for name, override in local_profiles.items():
+        base = global_profiles.get(name)
+        provider = override.get("provider") or (
+            base.get("provider") if isinstance(base, dict) else None)
+        if provider in generic:
+            for key in ("model", "thinking"):
+                if key in override:
+                    raise ProfileSecurityError(
+                        "profiles.%s.%s" % (name, key),
+                        "project-local config may not set %r for a generic "
+                        "provider" % (key,),
+                    )
+
+    # Local config may not invent profiles named after providers.
     for name in local_profiles:
-        if name in BUILTIN_PROVIDERS and name not in global_profiles:
+        if name in BUILTIN_PROVIDERS | generic and name not in global_profiles:
             raise ProfileSecurityError(
                 "profiles.%s" % name,
                 "project-local config may not define built-in provider profile %r"
@@ -306,7 +332,8 @@ def _extract_profiles(doc):
     # Flat format: top-level keys (minus metadata) map to profiles.
     result = {}
     for key, value in doc.items():
-        if key in RESERVED_TOP_LEVEL:
+        # An object under "permissions" is an older profile with that name.
+        if key in RESERVED_TOP_LEVEL and not (key == "permissions" and isinstance(value, dict)):
             continue
         if isinstance(value, dict):
             result[key] = copy.deepcopy(value)
@@ -358,6 +385,65 @@ def load_usage_probes(home=None):
     home_path = _resolve_home(home)
     doc = _read_json(home_path / GLOBAL_FILENAME)
     return doc.get("usage_probes")
+
+
+def _permissions_of(doc):
+    value = doc.get("permissions")
+    if isinstance(value, dict):  # A profile, not a choice.
+        return None
+    if value is not None and value not in PERMISSION_CHOICES:
+        raise ProfileError("'permissions' must be one of: " + ", ".join(PERMISSION_CHOICES))
+    return value
+
+
+def load_permissions(home=None):
+    """Return the user-global permission choice, or ``None`` if unset."""
+    return _permissions_of(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
+
+
+def check_permissions_writable(doc):
+    """Refuse to replace an object stored under ``permissions`` (an older profile)."""
+    if isinstance(doc.get("permissions"), dict):
+        raise ProfileError(
+            "'permissions' in profiles.json holds a profile or other object; "
+            "rename it (and any default that uses it), then set the choice again")
+
+
+def save_permissions(path, choice):
+    """Set only ``permissions``, keeping other content and file mode; atomic."""
+    path = Path(os.path.realpath(path))  # Replace a symlink's target, not the link.
+    doc = _read_json(path)
+    check_permissions_writable(doc)
+    doc["permissions"] = choice
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def load_providers(home=None):
+    """Return validated generic providers from user-global config only."""
+    doc = _read_json(_resolve_home(home) / GLOBAL_FILENAME)
+    providers = doc.get("providers", {})
+    if not isinstance(providers, dict):
+        raise ProfileError("'providers' must be a JSON object")
+    for name, spec in providers.items():
+        if name in BUILTIN_PROVIDERS:
+            raise ProfileError("provider %r collides with a built-in provider" % name)
+        if not name or not all(c.isalnum() or c in "-_" for c in name):
+            raise ProfileError("invalid provider name: %r" % name)
+        try:
+            validate_spec(spec)
+        except ValueError as exc:
+            raise ProfileError("invalid provider %r: %s" % (name, exc)) from exc
+    return providers
 
 
 def _default_name(global_doc, local_doc):
@@ -447,6 +533,15 @@ def resolve_profile(
     if result.get("provider") is None:
         result["provider"] = DEFAULT_PROFILE["provider"]
 
+    # Recorded before DEFAULT_PROFILE's values hide what the user actually wrote.
+    result["permission_explicit"] = any(
+        source_map.get(key) not in (None, "")
+        for source_map in (chosen if isinstance(chosen, dict) else {}, explicit_map)
+        for key in _PERMISSION_KEYS)
+    result["dangerous_refused"] = any(
+        source_map.get("allow_dangerous") is False
+        for source_map in (chosen if isinstance(chosen, dict) else {}, explicit_map))
+    result["global_permissions"] = _permissions_of(global_doc)
     result["name"] = resolved_name
     result["source"] = source
     return result
@@ -463,6 +558,8 @@ AUTH_HINTS = {
 
 
 def auth_hint(provider, env=None):
+    if provider not in AUTH_HINTS:
+        return 'not checked'
     keys, filename = AUTH_HINTS[provider]
     if any(env_value(env or {}, key) or env_value(os.environ, key) for key in keys):
         return 'environment present'
@@ -477,13 +574,14 @@ def check_profiles(project_dir):
         if 'profiles' in doc and not isinstance(doc['profiles'], dict):
             raise ProfileError('profiles must be an object')
     roster = _merge_profiles(global_doc, local_doc)
+    generic = load_providers()
     for doc in (global_doc, local_doc):
         for key in ('default', 'profile'):
             if key in doc and (not isinstance(doc[key], str) or doc[key].strip() not in roster):
                 raise ProfileError('default profile not found')
     for name, entry in roster.items():
         if (not name.strip() or not isinstance(entry, dict)
-                or not isinstance(entry.get('provider'), str) or entry['provider'] not in AUTH_HINTS
+                or not isinstance(entry.get('provider'), str) or (entry['provider'] not in AUTH_HINTS and entry['provider'] not in generic)
                 or not isinstance(entry.get('allow_dangerous', False), bool)
                 or not isinstance(entry.get('env', {}), dict)
                 or not isinstance(entry.get('args', []), list)
@@ -492,6 +590,11 @@ def check_profiles(project_dir):
                        for key in ('model', 'executable', 'thinking'))):
             raise ProfileError('invalid profile: ' + name)
     return roster
+
+
+def _short(text, limit=60):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def format_profiles_table(profiles):
@@ -524,7 +627,7 @@ def format_profiles_table(profiles):
                 str(profile.get("provider") or "-"),
                 str(profile.get("model") or "default"),
                 "yes" if (name == default_name or profile.get("is_default")) else "",
-                str(profile.get("description") or ""),
+                _short(profile.get("description")),
             )
         )
     widths = [len(h) for h in headers]
@@ -542,6 +645,5 @@ def format_profiles_table(profiles):
         return "  ".join(cells).rstrip()
 
     lines = [_fmt(headers)]
-    lines.append("  ".join("-" * w for w in widths).rstrip())
     lines.extend(_fmt(row) for row in body)
     return "\n".join(lines)

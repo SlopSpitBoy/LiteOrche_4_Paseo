@@ -19,7 +19,7 @@ class ClaudeTests(unittest.TestCase):
         self.assertEqual(self.adapter.name, 'claude')
         self.assertEqual(self.adapter.capabilities, Capabilities(
             supports_resume=True, supports_live_permission=True, supports_retry_approval=True,
-            supports_pretool_hook=True, supports_usage_stream=True, approval_scope='command'))
+            supports_pretool_hook=True, supports_usage_stream=True, supports_steer=True, approval_scope='command'))
 
     def test_commands_and_stdin(self):
         prompt = 'Check & echo %PATH%\n"second line"'

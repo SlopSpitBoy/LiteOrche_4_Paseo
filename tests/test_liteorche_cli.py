@@ -172,9 +172,10 @@ class CliTests(unittest.TestCase):
         load.assert_called_once_with(project_dir=Path.cwd())
         table.assert_called_once_with([])
         summary = self.mock(cli.usage, 'summarize_usage', return_value={'count': 1})
-        self.mock(cli.usage, 'load_and_run_usage_probes', return_value=['ok'])
-        self.assertEqual(json.loads(self.invoke('usage', '--since-hours', '1.5')),
-                         {'count': 1, 'probes': ['ok']})
+        self.mock(cli.usage, 'load_and_run_usage_probes', return_value=[
+            {'name': 'q', 'status': 'error', 'provider': 'claude', 'error': 'exit code 1: secret'}])
+        self.assertEqual(self.invoke('usage', '--since-hours', '1.5'),
+                         'q claude ERROR: exit code 1\nledger: empty\n')
         summary.assert_called_once_with(self.root, 1.5)
 
     def test_pi_and_gemini_launch(self):

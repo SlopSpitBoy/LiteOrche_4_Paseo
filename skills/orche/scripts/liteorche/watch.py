@@ -1,0 +1,394 @@
+"""Read-only live view of workers for ``watch``.
+
+Only reads the run records: no writes, no locks, no launches. Records may be
+missing, partial or malformed while workers are writing them.
+"""
+
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import unicodedata
+
+from . import runtime as rt
+from .supervisor import process_start_time
+
+REFRESH_SECONDS = 2
+KEEP_SECONDS = 300
+_STATE_BYTES = 4 * 1024 * 1024
+_TAIL_BYTES = 64 * 1024
+
+_ACTIVE = (rt.STARTING, rt.RUNNING, rt.WAITING_PERMISSION)
+_WAITING = (rt.WAITING_PERMISSION, rt.RETRY_WITH_APPROVAL, rt.WAITING_INPUT)
+_ORDER = ('waiting', 'starting', 'running', 'stale', 'failed', 'crashed', 'cancelled', 'done')
+_TOOL_NAME_RE = re.compile(r'[A-Za-z0-9_.:-]{1,40}')
+_VERBS = {
+    'read': ('read', 'read_file', 'view_file', 'view', 'read_many_files', 'notebookread'),
+    'edit': ('edit', 'multiedit', 'write', 'write_file', 'write_to_file', 'replace',
+             'replace_file_content', 'multi_replace_file_content', 'notebookedit',
+             'apply_patch', 'file_change'),
+    'run command': ('bash', 'shell', 'powershell', 'run_command', 'run_shell_command',
+                    'command_execution', 'exec_command'),
+    'search': ('grep', 'glob', 'search', 'find', 'grep_search', 'search_file_content',
+               'find_by_name', 'codebase_search'),
+}
+_PATH_KEYS = ('file_path', 'path', 'absolute_path', 'notebook_path', 'filename',
+              'target_file', 'TargetFile', 'AbsolutePath')
+
+
+def _text(value):
+    return value if isinstance(value, str) else ''
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _clean(value):
+    """One printable line: no control, format or line separator characters."""
+    value = unicodedata.normalize('NFC', str(value))
+    return ''.join(' ' if c in '\t\r\n' else c for c in value
+                   if c in '\t\r\n' or unicodedata.category(c)[0] != 'C'
+                   and unicodedata.category(c) not in ('Zl', 'Zp'))
+
+
+def _columns(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+
+
+def _fit(text, width, pad=False):
+    text = _clean(text)
+    used = sum(map(_columns, text))
+    if used > width:
+        mark = '..' if width > 2 else ''
+        used, kept = len(mark), []
+        for char in text:
+            if used + _columns(char) > width:
+                break
+            kept.append(char)
+            used += _columns(char)
+        text = ''.join(kept) + mark
+    return text + ' ' * max(0, width - used) if pad else text
+
+
+def _load(path):
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(_STATE_BYTES + 1)
+        return _dict(json.loads(data.decode('utf-8'))) if len(data) <= _STATE_BYTES else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _tail_events(path):
+    try:
+        with path.open('rb') as stream:
+            start = max(0, stream.seek(0, os.SEEK_END) - _TAIL_BYTES)
+            stream.seek(start)
+            lines = stream.read(_TAIL_BYTES).split(b'\n')
+    except OSError:
+        return []
+    events = []
+    # The last piece is unfinished; the first one may start mid-line.
+    for line in lines[1 if start else 0:-1]:
+        try:
+            events.append(_dict(json.loads(line.decode('utf-8'))))
+        except (ValueError, RecursionError):
+            continue
+    return events
+
+
+def _time(value):
+    try:
+        parsed = datetime.datetime.fromisoformat(_text(value).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
+
+
+def _pid_alive(pid):
+    if os.name == 'nt':  # os.kill would terminate the process here.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        handle = wintypes.HANDLE(handle)
+        try:
+            code = wintypes.DWORD()
+            return (not kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+                    or code.value == 259)
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False  # The supervisor ran as this user, so EPERM means a reused PID.
+    except (OSError, OverflowError):
+        pass
+    return True
+
+
+def _mac_start_time(pid):
+    """Start time in the saved ``ps lstart`` form, without running ``ps``."""
+    import ctypes
+    info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+    try:
+        libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+        if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) != len(info):
+            return None
+    except (OSError, AttributeError):
+        return None
+    seconds = ctypes.c_uint64.from_buffer(info, 120).value  # pbi_start_tvsec
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _start_changed(pid, saved):
+    """Whether the PID now belongs to another process. Never launches one."""
+    if sys.platform == 'darwin':
+        current = _mac_start_time(pid)
+        try:
+            saved = datetime.datetime.strptime(_text(saved), '%a %b %d %H:%M:%S %Y')
+        except ValueError:
+            return False
+    elif sys.platform.startswith('linux') or os.name == 'nt':
+        current = process_start_time(pid)
+    else:
+        return False
+    return current is not None and current != saved
+
+
+def _supervisor_dead(state):
+    pid = state.get('supervisor_pid')
+    if type(pid) is not int or not 0 < pid < 2 ** 31:
+        return False
+    if not _pid_alive(pid):
+        return True
+    saved = state.get('supervisor_start_time')
+    return bool(saved) and _start_changed(pid, saved)
+
+
+def _describe_tool(name, tool_input):
+    """Tool verb and file base name only; never command text or other inputs."""
+    name = _text(name)
+    if not _TOOL_NAME_RE.fullmatch(name):
+        name = ''
+    verb = next((verb for verb, names in _VERBS.items() if name.lower() in names), None)
+    if verb == 'run command':
+        return verb
+    verb = verb or name or 'tool'
+    for key in _PATH_KEYS:
+        path = _text(_dict(tool_input).get(key))
+        base = re.split(r'[\\/]', path.rstrip('\\/'))[-1]
+        if base:
+            return '%s: %s' % (verb, base)
+    return verb
+
+
+def _tool_of(data):
+    if data.get('type') == 'command_execution' or ('command' in data and not data.get('tool_name')):
+        return 'run command'
+    return _describe_tool(data.get('tool_name'), data.get('tool_input'))
+
+
+def _action(worker_dir, state, label):
+    status = state.get('status')
+    if status == rt.WAITING_INPUT:
+        return 'needs input'
+    started = _text(state.get('started_at'))
+    events = [event for event in _tail_events(worker_dir / 'events.jsonl')
+              if _text(event.get('ts')) >= started]
+    if label == 'waiting':
+        for event in reversed(events):
+            data = _dict(event.get('data'))
+            denials = data.get('permission_denials')
+            if event.get('type') == 'PERMISSION_DENIED':
+                data = _dict(data.get('request'))
+            elif isinstance(denials, list) and denials:
+                data = _dict(denials[0])
+            elif event.get('type') != 'PERMISSION_REQUEST':
+                continue
+            # Claude's raw control request nests the tool under "request".
+            data = _dict(data.get('request')) or data
+            if 'input' in data:
+                data = dict(data, tool_input=data['input'])
+            return 'needs permission: ' + _tool_of(data)
+        return 'needs permission'
+    if label not in ('starting', 'running'):
+        return ''
+    for event in reversed(events):
+        if event.get('type') == 'TOOL_CALL':
+            return _tool_of(_dict(event.get('data')))
+    return ''
+
+
+def _retried(worker_dir, attempt):
+    try:
+        return (worker_dir / 'control' / ('retry-' + rt._component(attempt))).stat().st_size > 0
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _worker(worker_dir):
+    state = _load(worker_dir / 'state.json')
+    status = _text(state.get('status'))
+    if not status:
+        return None
+    attempt = _text(state.get('attempt_id'))
+    if status in _ACTIVE and _supervisor_dead(state):
+        label = 'stale'
+    elif status == rt.RETRY_WITH_APPROVAL and _retried(worker_dir, attempt):
+        label = 'done'  # The approval was already given.
+    elif status in _WAITING:
+        label = 'waiting'
+    else:
+        label = {rt.COMPLETED: 'done'}.get(status, status.lower())
+    if label not in _ORDER:
+        return None
+    return dict(dir=worker_dir, state=state, label=label, attempt=attempt,
+                started=_time(state.get('started_at')),
+                ended=_time(state.get('ended_at')) or _time(state.get('updated_at')))
+
+
+def collect(root, watch_started, now):
+    """Visible workers, most urgent first."""
+    rows = []
+    try:
+        runs = list((root / 'runs').iterdir())
+    except OSError:
+        return rows
+    for run in runs:
+        try:
+            directories = list((run / 'workers').iterdir())
+        except OSError:
+            continue
+        workers = [worker for worker in map(_worker, directories) if worker]
+        live = any(w['label'] in ('starting', 'running', 'waiting') for w in workers)
+        ends = [w['ended'] for w in workers if w['ended']]
+        old_run = not live and (not ends or max(ends) < watch_started)
+        for worker in workers:
+            label, ended = worker['label'], worker['ended']
+            age = (now - ended).total_seconds() if ended else None
+            if label == 'done' and (age is None or age > KEEP_SECONDS):
+                continue
+            if label in ('failed', 'crashed', 'cancelled') and old_run:
+                continue
+            rows.append(worker)
+    rows.sort(key=lambda w: (_ORDER.index(w['label']),
+                             w['started'].timestamp() if w['started'] else 0, str(w['dir'])))
+    for row in rows:
+        launch = {}
+        try:
+            launch = _load(row['dir'] / ('launch-%s.json' % rt._component(row['attempt'])))
+        except ValueError:
+            pass
+        spec = _dict(launch.get('spec'))
+        provider = _text(launch.get('provider_name')) or _text(row['state'].get('provider'))
+        name = _text(spec.get('provider')) or provider or '?'
+        model = _text(launch.get('model'))
+        if name == provider and model:
+            name = provider + '/' + model
+        end = row['ended'] if row['label'] not in ('starting', 'running', 'waiting') else now
+        elapsed = '--:--'
+        if row['started'] and end:
+            elapsed = '%02d:%02d' % divmod(max(0, int((end - row['started']).total_seconds())), 60)
+        row.update(name=name, step=_text(spec.get('step_id')) or '-', elapsed=elapsed,
+                   action=_action(row['dir'], row['state'], row['label']))
+    return rows
+
+
+def render(rows, width, height=None):
+    counts = [sum(r['label'] in labels for r in rows)
+              for labels in (('starting', 'running'), ('waiting',), ('done',))]
+    lines = ['LiteOrche watch  %s  running %d, waiting %d, done %d'
+             % ((datetime.datetime.now().strftime('%H:%M:%S'),) + tuple(counts))]
+
+    def row(*cells):
+        sizes = (max(12, min(28, width // 4)), 8, 9, 7)
+        return ' '.join([_fit(c, n, True) for c, n in zip(cells, sizes)] + [_clean(cells[4])])
+
+    lines.append(row('WORKER', 'STEP', 'STATUS', 'TIME', 'ACTION'))
+    shown = rows
+    if height and len(rows) > height - 3:
+        shown = rows[:max(0, height - 4)]
+    lines += [row(r['name'], r['step'], r['label'], r['elapsed'], r['action']) for r in shown]
+    if len(shown) < len(rows):
+        lines.append('... %d more' % (len(rows) - len(shown)))
+    elif not rows:
+        lines.append('no workers to show')
+    lines.append('view only, Ctrl+C to exit')
+    return [_fit(line, width).rstrip() for line in lines]
+
+
+def _console():
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    return ctypes, wintypes, kernel, wintypes.HANDLE(kernel.GetStdHandle(-11))
+
+
+def _enable_ansi():
+    if os.name != 'nt':
+        return True
+    ctypes, wintypes, kernel, handle = _console()
+    mode = wintypes.DWORD()
+    return bool(kernel.GetConsoleMode(handle, ctypes.byref(mode))
+                and kernel.SetConsoleMode(handle, mode.value | 4))
+
+
+def _clear_console():
+    """Clear a Windows console without ANSI support, without running ``cls``."""
+    ctypes, wintypes, kernel, handle = _console()
+
+    class Info(ctypes.Structure):  # CONSOLE_SCREEN_BUFFER_INFO
+        _fields_ = [('size', wintypes._COORD), ('cursor', wintypes._COORD),
+                    ('attributes', wintypes.WORD), ('window', wintypes.SMALL_RECT),
+                    ('maximum', wintypes._COORD)]
+
+    info = Info()
+    if not kernel.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+        return
+    origin, written = wintypes._COORD(0, 0), wintypes.DWORD()
+    kernel.FillConsoleOutputCharacterW(handle, wintypes.WCHAR(' '),
+                                       wintypes.DWORD(info.size.X * info.size.Y),
+                                       origin, ctypes.byref(written))
+    kernel.SetConsoleCursorPosition(handle, origin)
+
+
+def watch(once=False):
+    try:
+        # Legacy console code pages cannot print every file name.
+        if hasattr(sys.stdout, 'reconfigure'):
+            sys.stdout.reconfigure(errors='replace')
+        root = rt.runtime_root()
+        started = datetime.datetime.now(datetime.timezone.utc)
+        once = once or not sys.stdout.isatty()
+        ansi = not once and _enable_ansi()
+        if ansi:
+            sys.stdout.write('\x1b[2J')
+        while True:
+            size = shutil.get_terminal_size((100, 24))
+            rows = collect(root, started, datetime.datetime.now(datetime.timezone.utc))
+            # One column spare, so a full line never wraps in Windows consoles.
+            lines = render(rows, max(20, (size.columns or 100) - 1),
+                           None if once else (size.lines or 24) - 1)
+            if once:
+                print('\n'.join(lines))
+                return 0
+            if ansi:
+                sys.stdout.write('\x1b[H' + ''.join(l + '\x1b[K\n' for l in lines) + '\x1b[J')
+            else:
+                _clear_console()
+                print('\n'.join(lines))
+            sys.stdout.flush()
+            time.sleep(REFRESH_SECONDS)
+    except KeyboardInterrupt:
+        return 0

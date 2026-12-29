@@ -19,7 +19,7 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(adapter.capabilities, Capabilities(
                 supports_resume=True, supports_live_permission=False,
                 supports_retry_approval=True, supports_pretool_hook=False,
-                supports_usage_stream=True, approval_scope='sandbox'))
+                supports_usage_stream=True, supports_steer=True, approval_scope='sandbox'))
         self.assertFalse(self.server.capabilities.supports_live_permission)
 
     def test_launch(self):

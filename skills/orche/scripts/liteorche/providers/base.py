@@ -17,6 +17,7 @@ class Capabilities:
     supports_retry_approval: bool = False
     supports_pretool_hook: bool = False
     supports_usage_stream: bool = False
+    supports_steer: bool = False  # interrupt, then resume
     approval_scope: ApprovalScope = 'none'
 
     def __post_init__(self):

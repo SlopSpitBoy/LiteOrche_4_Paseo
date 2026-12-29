@@ -6,39 +6,26 @@ disable-model-invocation: true
 argument-hint: "[close | pause]"
 ---
 
-# Handoff-Orche — Minimal-Token Session Wrap-Up
+# Handoff-Orche
 
-Clean up workbench files after an `orche` run (or before rotating a coordinator session) so the next session restarts with minimal tokens.
+Clean up after an `orche` run (or before rotating the coordinator) so the next session restarts cheaply.
 
-## Workflow Layout
+Files: the workbench is `workflow/` on `main`, or `workflow/branches/<slug>/` on a branch/worktree: `BOARD.md` (≤20 lines), `PLAN.md`, `NOTES.md`. Permanent in `workflow/`: `history/YYYY-MM-DD-<slug>.md` (one per task; `-2` on same-day collision), optional `BACKLOG.md` (follow-ups) and `DEAD_ENDS.md` (no-retry constraints).
 
-- **Workbench (`workflow/` on `main`, or `workflow/branches/<slug>/` on a feature branch/worktree):**
-  - `BOARD.md` (<= 20 lines live baton)
-  - `PLAN.md` (active step specs)
-  - `NOTES.md` (temporary blockers / review notes)
-- **Permanent (`workflow/`):**
-  - `history/YYYY-MM-DD-<slug>.md` (1 concise log per completed task; append `-2` on same-day collision)
-  - Optional: `BACKLOG.md` (deferred follow-ups), `DEAD_ENDS.md` (permanent no-retry constraints)
+Workers: `python3 ~/.agents/skills/orche/scripts/orche_helper.py cleanup RUN_ID` (or `inspect ID` / `archive RUN_ID ID`). Archive only idle, unarchived workers of this run or workspace (on a branch: its `cwd`); never touch running workers or other projects.
 
-## Wrap-Up on `main` (or Non-Git Repos)
+Never run `git commit` or `git push` unless explicitly requested.
 
-0. **Archive lingering `[Orche]` workers for this workspace:** Use the standalone LiteOrche helper (`python3 ~/.agents/skills/orche/scripts/orche_helper.py cleanup <RUN_ID>` for this run, or `inspect <ID>` / `archive <RUN_ID> <ID>` for specific workers). Archive ONLY idle, non-archived workers belonging to this workspace or run — never touch running workers or other projects.
-1. Read `workflow/BOARD.md` and any active `workflow/PLAN.md` / `workflow/NOTES.md`.
-2. Write `workflow/history/YYYY-MM-DD-<slug>.md`:
-   - `# YYYY-MM-DD <topic> (<keywords>, <agent>)`
-   - `Completed:` (or `Paused: <reason>`)
-   - `Key notes:` (1–2 bullets worth remembering from `NOTES.md` or reviews)
-   - `Verification:` (commands run and result)
-   - `Commits:` (commit hashes or `none`)
-3. **If closing:** delete `workflow/PLAN.md` (if pausing mid-plan, keep `PLAN.md` or move remaining steps to `workflow/BACKLOG.md`).
-4. Reset `workflow/NOTES.md` to `- none`. Move any permanent constraints to `workflow/DEAD_ENDS.md` if used.
-5. Update `workflow/BACKLOG.md` (if present): remove finished items, add deferred follow-ups.
-6. Rewrite `workflow/BOARD.md` (strictly <= 20 lines):
-   - Idle: `- Status: idle`, `- Last completed: <1-line + history path>`, `- Waiting on User: <items or none>`.
-   - Paused: `- Status: paused`, remaining checklist, `- Next Baton: <tier/profile>`, `- Waiting on User: <items>`.
-7. Verify `wc -l workflow/BOARD.md` <= 20. Never run `git commit` or `git push` unless explicitly requested.
+## On `main` (or non-Git)
 
-## On a Feature Branch / Worktree (`WF=workflow/branches/<slug>`)
+1. Archive lingering `[Orche]` workers. Read `BOARD.md` and any `PLAN.md` / `NOTES.md`.
+2. Write the history file: `# YYYY-MM-DD <topic> (<keywords>, <agent>)`, `Completed:` (or `Paused: <reason>`), `Key notes:` (1–2 bullets), `Verification:` (commands and result), `Commits:` (hashes or `none`).
+3. Closing: delete `PLAN.md`. Pausing: keep it or move remaining steps to `BACKLOG.md`.
+4. Reset `NOTES.md` to `- none`, moving permanent constraints to `DEAD_ENDS.md`. In `BACKLOG.md` remove finished items and add follow-ups.
+5. Rewrite `BOARD.md`. Idle: `- Status: idle`, `- Last completed: <1 line + history path>`, `- Waiting on User: <items or none>`. Paused: `- Status: paused`, remaining checklist, `- Next Baton: <tier/profile>`, `- Waiting on User: <items>`.
+6. Verify `wc -l workflow/BOARD.md` ≤ 20.
 
-- **Pause / Refresh:** Archive idle workers belonging to this worktree's `cwd` via the LiteOrche helper (never touch running or other-project workers). Keep `$WF/` (`BOARD.md` <= 20 lines with `Merge target: <branch>`, `PLAN.md`, `NOTES.md`). Do not touch root `workflow/` files.
-- **Close & Merge (only with explicit approval):** Archive idle workers belonging to this worktree's `cwd`. Read `Merge target: <branch>` from `$WF/BOARD.md` (if missing, ask — never assume `main`), merge target into the branch, write `workflow/history/YYYY-MM-DD-<slug>.md`, update `BACKLOG.md`/`DEAD_ENDS.md`, remove `$WF/`, and fast-forward the target branch.
+## On a branch / worktree (`WF=workflow/branches/<slug>`)
+
+- **Pause:** archive its idle workers. Keep `$WF/` (`BOARD.md` ≤20 lines with `Merge target: <branch>`, `PLAN.md`, `NOTES.md`). Do not touch root `workflow/` files.
+- **Close and merge (only with explicit approval):** archive its idle workers. Read `Merge target:` from `$WF/BOARD.md` (if missing, ask; never assume `main`), merge the target into the branch, write the history file, update `BACKLOG.md`/`DEAD_ENDS.md`, remove `$WF/`, fast-forward the target.

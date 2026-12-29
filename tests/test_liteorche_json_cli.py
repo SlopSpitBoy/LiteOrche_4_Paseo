@@ -201,7 +201,7 @@ class JsonCliTests(unittest.TestCase):
         self.assertEqual(self.invoke('inspect', 'w', '--json')['result']['pending']['request_id'],
                          'p')
         store.write_permission_response('p', 'allow', attempt_id='a')
-        for step, request_id in (('recorded', 'p'), ('consumed', '')):
+        for step in ('recorded', 'consumed'):
             with self.subTest(step=step):
                 if step == 'consumed':
                     store.consume_permission_response('p')
@@ -211,14 +211,13 @@ class JsonCliTests(unittest.TestCase):
                     self.assertEqual(data['result']['attempt_id'], 'a')
                     if code:
                         self.assertEqual(data['error']['code'], 'approval_submitted')
-                self.assertIn('--request-id ' + request_id + ' scope=',
-                              self.text('inspect', 'w')[1])
+                self.assertNotIn('WAITING_INPUT', self.text('inspect', 'w')[1])
 
     def test_answered_retry_request_is_not_offered(self):
         store = self.pending({})
         (store.control_dir / 'retry-a').write_text('b', encoding='utf-8')
         self.assertIsNone(self.invoke('inspect', 'w', '--json')['result']['pending'])
-        self.assertIn('--request-id p ', self.text('inspect', 'w')[1])
+        self.assertNotIn('WAITING_INPUT', self.text('inspect', 'w')[1])
 
     def test_worker_completing_after_an_observed_approval_wait(self):
         self.worker(cli.rt.COMPLETED)

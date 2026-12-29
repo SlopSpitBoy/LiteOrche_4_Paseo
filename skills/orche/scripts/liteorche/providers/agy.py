@@ -14,7 +14,8 @@ Verified against agy 1.6.4 help/changelog:
 - The prompt travels only in argv via ``--print``; stdin is never written.
 - A missing or malformed ``result`` event is a failure even when the CLI exits 0.
 - The final ``result.response`` replaces intermediate ``text_delta`` text.
-- ``--dangerously-skip-permissions`` is never passed implicitly.
+- ``--dangerously-skip-permissions`` is added only for the user's global
+  ``bypass`` permission choice (``skip_permissions`` option).
 """
 
 import json
@@ -124,6 +125,8 @@ class AgyAdapter(ProviderAdapter):
             cmd.extend(['--mode', 'plan'])
         elif mode in ('accept-edits', 'auto'):
             cmd.extend(['--mode', mode])
+        if options.get('skip_permissions'):
+            cmd.append('--dangerously-skip-permissions')
         cmd.extend(['--print', str(prompt)])
         return cmd
 

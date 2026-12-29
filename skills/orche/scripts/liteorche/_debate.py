@@ -190,7 +190,7 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
         for participant in participants:
             profile = profiles.resolve_profile(participant, home=profile_home,
                                                project_dir=cwd_path)
-            rt.validate_read_only_profile(profile['provider'], profile)
+            rt.validate_read_only_profile(profile['provider'], profile, home=profile_home)
             for term in (participant, profile.get('name'), profile.get('provider'),
                          profile.get('model')):
                 if isinstance(term, str) and term.strip():

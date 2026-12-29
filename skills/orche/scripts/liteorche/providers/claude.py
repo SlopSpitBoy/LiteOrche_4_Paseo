@@ -35,6 +35,7 @@ class ClaudeAdapter(ProviderAdapter):
     capabilities = Capabilities(
         supports_resume=True, supports_live_permission=True, supports_retry_approval=True,
         supports_pretool_hook=True, supports_usage_stream=True, approval_scope='command',
+        supports_steer=True,
     )
 
     def build_launch_cmd(self, prompt: str, **options) -> list[str]:

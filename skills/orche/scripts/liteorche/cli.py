@@ -12,10 +12,11 @@ import secrets
 import sys
 import tempfile
 
-from . import api, orchestration as engine, profiles, runtime as rt, usage
+from . import api, detach, orchestration as engine, profiles, runtime as rt, steer, usage
 from .api import build_ask_prompt, parse_iso_utc
 from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
+from .watch import watch
 from .platform_compat import resolve_safe_executable
 
 
@@ -51,9 +52,63 @@ def cmd_init(args):
         print('or add a profile manually if it already exists.')
     config = profiles.default_home() / profiles.GLOBAL_FILENAME
     create_once(config, json.dumps({'profiles': roster}, indent=2) + '\n', args.dry_run)
+    init_permissions(config, args)
     if args.workflow:
         for filename, title in [('PLAN.md', 'Plan'), ('BOARD.md', 'Progress'), ('NOTES.md', 'Notes')]:
             create_once(Path('workflow') / filename, '# ' + title + '\n', args.dry_run)
+
+
+NO_PERMISSION_SWITCH = ('pi and generic providers have no permission switch; '
+                        'this choice does not change them.')
+
+
+def ask_permissions():
+    """Prompt until the user picks; end of input leaves the choice unset."""
+    print('Worker permissions for implementation steps:')
+    print('  1 ask    - stop for each risky command')
+    print('  2 auto   - routine work proceeds, risky actions are blocked or asked (recommended)')
+    print('  3 bypass - never asks; destructive commands run without confirmation')
+    choices = dict(zip('123', profiles.PERMISSION_CHOICES))
+    while True:
+        try:
+            answer = input('Choose 1, 2 or 3: ').strip().lower()
+        except EOFError:
+            print()
+            return None
+        if answer in choices or answer in profiles.PERMISSION_CHOICES:
+            return choices.get(answer, answer)
+
+
+def permissions_hint():
+    # No "a|b|c": pasted into a shell, those would be pipes.
+    return rt.permissions_command('CHOICE') + '  (CHOICE: ask, auto or bypass)'
+
+
+def init_permissions(config, args):
+    choice = args.permissions
+    if choice:
+        if args.dry_run:
+            print('Would set permissions:', choice)
+        else:
+            profiles.save_permissions(config, choice)
+            print('Permissions set:', choice)
+    else:
+        try:
+            stored = profiles.load_permissions()
+            if not stored and config.exists():
+                profiles.check_permissions_writable(json.loads(config.read_text(encoding='utf-8')))
+        except profiles.ProfileError as exc:
+            print('Permissions not set:', exc)
+            return
+        if not stored and not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty():
+            stored = ask_permissions()
+            if stored:
+                profiles.save_permissions(config, stored)
+        if stored:
+            print('Permissions:', stored)
+        else:
+            print('Permissions: still unset. Set with:', permissions_hint())
+    print(NO_PERMISSION_SWITCH)
 
 
 def cmd_doctor(args):
@@ -61,12 +116,21 @@ def cmd_doctor(args):
     for name in profiles.AUTH_HINTS:
         print(f"  {name}: {detect_cli(name) or 'not found'}; auth: {profiles.auth_hint(name)}")
     roster = profiles.check_profiles(Path.cwd())
+    generic = profiles.load_providers()
+    for name, spec in generic.items():
+        print(f"  {name} (generic): {detect_cli(spec['command'][0]) or 'not found'}; "
+              f"read-only: {'yes' if 'read_only_args' in spec else 'no'}; "
+              f"resume: {'yes' if 'resume_args' in spec else 'no'}")
+    print('Permissions:', profiles.load_permissions()
+          or 'unset; set with: ' + permissions_hint())
+    print(NO_PERMISSION_SWITCH)
     if not roster:
         print('Profiles: none. Run init or add a profile to profiles.json.')
     missing = set()
     for name, entry in roster.items():
         provider = entry['provider']
-        if not detect_cli(entry.get('executable') or provider):
+        default = generic[provider]['command'][0] if provider in generic else provider
+        if not detect_cli(entry.get('executable') or default):
             missing.add(name)
         status = 'executable unavailable' if name in missing else 'OK'
         print(f"Profile {name} ({provider}): {status}; auth: {profiles.auth_hint(provider, entry.get('env'))}")
@@ -94,8 +158,35 @@ def cmd_profiles(args):
 
 def cmd_usage(args):
     summary = usage.summarize_usage(rt.runtime_root(), args.since_hours)
-    summary['probes'] = usage.load_and_run_usage_probes()
-    print(engine.cap_output(json.dumps(summary, ensure_ascii=False, indent=2)))
+    print(format_usage(summary, usage.load_and_run_usage_probes()))
+
+
+def format_usage(summary, probes):
+    def short(value, limit=60):
+        return engine._one_line(str(value))[:limit]
+
+    lines = []
+    for probe in probes:
+        line = ' '.join(short(value) for value in
+                        (probe.get('name'), probe.get('provider'), probe.get('label')) if value)
+        if probe.get('status') == 'ok':
+            left = probe.get('remaining_percent')
+            line += ' remaining=' + ('unknown' if left is None else '%s%%' % left)
+            if probe.get('reset_at'):
+                line += ' reset=' + short(probe['reset_at'])
+        else:
+            # A probe's stderr may hold anything, so only its exit code is shown.
+            line += ' ERROR: ' + short(str(probe.get('error')).split(':')[0], 80)
+        lines.append(line)
+    if not probes:
+        lines.append('probes: none (no quota data)')
+    total = summary.get('total') or {}
+    parts = ['%s=%s' % (label, total[key]) for label, key in (
+        ('runs', 'runs'), ('in', 'input_tokens'), ('out', 'output_tokens'),
+        ('cached', 'cached_tokens'), ('cost_usd', 'cost_usd'))
+        if total.get(key) is not None]
+    lines.append('ledger: ' + (' '.join(parts) or 'empty'))
+    return '\n'.join(lines)
 
 
 def cmd_launch(args):
@@ -112,8 +203,8 @@ def print_inspection(result):
     ctx = result['context_tokens']
     print('status:', result['status'], 'ctx:', 'unknown' if ctx is None else ctx,
           'idle_sec:', result['idle_sec'])
-    if result.text_pending:
-        print(engine.cap_output(engine.format_permission(result.text_pending)))
+    if result['pending']:
+        print(engine.format_permission(result['pending']))
 
 
 def text_call(func, *args, **kwargs):
@@ -154,6 +245,26 @@ def cmd_wait(args):
 def cmd_approve(args):
     api.approve(args.agent_id, args.attempt_id, args.request_id,
                 args.decision, args.sandbox, out=sys.stdout, redact_output=False)
+
+
+def steer_worker(args):
+    message = args.message_file.read_text(encoding='utf-8-sig')
+    try:
+        return steer.request_steer(args.state, message, args.step)
+    except steer.Refused as exc:
+        raise api.LiteOrcheError(str(exc), code='steer_refused') from exc
+
+
+def cmd_steer(args):
+    result = steer_worker(args)
+    if result['delivery'] == 'delivered':
+        print(f"DELIVERED {result['step_id']}: the worker session was resumed with the instruction.")
+    else:
+        print(f"QUEUED {result['step_id']}: not delivered yet; the run output reports the outcome.")
+    print('REQUEST:', result['request_id'])
+    # A resolved request would make every repeated wait return at once.
+    pending = None if result['delivery'] == 'delivered' else result['request_id']
+    print('CHECK:', detach.status_command(args.state.resolve(), pending))
 
 
 def cmd_cancel(args):
@@ -251,6 +362,7 @@ def cmd_debate(args):
     print(format_debate(result))
 
 
+DETACH_HELP = 'Run in the background and return at once; follow it with status'
 PEEK_MAX_LINES = 200
 PEEK_MAX_BYTES = 8192
 ASK_LIMIT = 2048
@@ -397,6 +509,10 @@ def json_wait(args):
 def json_approve(args):
     return 0, api.approve(args.agent_id, args.attempt_id, args.request_id,
                           args.decision, args.sandbox), None
+
+
+def json_steer(args):
+    return 0, steer_worker(args), None
 
 
 def json_cancel(args):
@@ -560,6 +676,8 @@ def main(argv=None):
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
     init.add_argument('--dry-run', action='store_true', help='Preview without writing files')
     init.add_argument('--workflow', action='store_true', help='Also create missing workflow files')
+    init.add_argument('--permissions', choices=profiles.PERMISSION_CHOICES,
+                      help='Set or change the worker permission choice')
     init.set_defaults(func=cmd_init)
     doctor = sub.add_parser('doctor', allow_abbrev=False, help='Check CLIs, profiles and local auth hints')
     doctor.add_argument('--smoke', action='store_true', help='Send one model request (uses tokens)')
@@ -585,7 +703,28 @@ def main(argv=None):
     cancel.set_defaults(func=cmd_cancel)
     add_json(cancel, json_cancel)
 
+    p_steer = sub.add_parser('steer', help="Redirect a running run step without restarting it")
+    p_steer.add_argument('--state', type=Path, required=True)
+    p_steer.add_argument('--step')
+    p_steer.add_argument('--message-file', type=Path, required=True)
+    p_steer.set_defaults(func=cmd_steer)
+    add_json(p_steer, json_steer)
+
+    p_status = sub.add_parser('status', help='Read-only progress of a run')
+    p_status.add_argument('--state', type=Path, required=True)
+    p_status.add_argument('--wait', type=float, default=0,
+                          help='Seconds to wait for something to act on, at most 1200')
+    p_status.add_argument('--wake', action='store_true',
+                          help='Experimental: also return early on user input; waits at most 270 s')
+    p_status.add_argument('--request', help='Also return once this steer request is resolved')
+    p_status.set_defaults(func=detach.cmd_status)
+    add_json(p_status, detach.json_status)
+
     sub.add_parser("run-id").set_defaults(func=cmd_run_id)
+
+    p_watch = sub.add_parser('watch', help='Live read-only view of workers')
+    p_watch.add_argument('--once', action='store_true', help='Print one snapshot and exit')
+    p_watch.set_defaults(func=lambda args: watch(args.once))
 
     launch = sub.add_parser("launch")
     for name in ("run-id", "title", "provider"):
@@ -649,6 +788,7 @@ def main(argv=None):
     batch.add_argument("--spec", type=Path, required=True)
     batch.add_argument("--state", type=Path, required=True)
     batch.add_argument("--timeout", type=int, default=540)
+    batch.add_argument('--detach', action='store_true', help=DETACH_HELP)
     batch.set_defaults(func=engine.cmd_run_batch)
 
     p_peek = sub.add_parser("peek")
@@ -684,6 +824,7 @@ def main(argv=None):
     p_run.add_argument("--run-id")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--notify-agent")
+    p_run.add_argument('--detach', action='store_true', help=DETACH_HELP)
     p_run.set_defaults(func=engine.cmd_run)
     add_json(p_run, json_run)
 
@@ -695,6 +836,7 @@ def main(argv=None):
     p_rp.add_argument("--max-parallel", type=int)
     p_rp.add_argument("--timeout", type=int)
     p_rp.add_argument("--dry-run", action="store_true")
+    p_rp.add_argument('--detach', action='store_true', help=DETACH_HELP)
     p_rp.set_defaults(func=engine.cmd_run_parallel)
     add_json(p_rp, json_run_parallel)
 
@@ -726,10 +868,16 @@ def main(argv=None):
             raise
         emit_json(command, 2, error=error_info('usage', message))
         return 2
+    func, json_func = getattr(args, 'func', None), getattr(args, 'json_func', None)
+    if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
+        if args.detach:
+            func, json_func = detach.cmd_detach, detach.json_detach
+        else:
+            func, json_func = detach.owned(func), detach.owned(json_func)
     if getattr(args, 'json', False):
-        return run_json(args.cmd, lambda: args.json_func(args))
+        return run_json(args.cmd, lambda: json_func(args))
     try:
-        return args.func(args) or 0
+        return func(args) or 0
     except api.LiteOrcheError as exc:
         prefix = '' if exc.code == 'git_error' else f'{args.cmd}: '
         print(f'{prefix}{exc.message}', file=sys.stderr)

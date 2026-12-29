@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1061,6 +1062,7 @@ class ParallelRunTests(WorktreeTestBase):
             wt.merge_worktrees(repo, resumed.state, approve=True)
         self.assertEqual((repo / 'step-s1.txt').exists(), False)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows files have no executable bit to change')
     def test_parallel_verify_resume_rejects_mode_change(self):
         repo = self._git_repo()
         FakeAdapter.script = str(self._parallel_script(self.root / 'events_mode'))
@@ -1126,7 +1128,8 @@ class ParallelRunTests(WorktreeTestBase):
         run = orch.ParallelRun(plan, self.root / 'nb_state.json', 'rnb')
         started = time.monotonic()
         code, _, _ = self._capture(run.execute, out=self._out)
-        self.assertLess(time.monotonic() - started, 4.0)
+        # Windows starts the many git and Python child processes much more slowly.
+        self.assertLess(time.monotonic() - started, 12.0 if os.name == 'nt' else 4.0)
         self.assertEqual(code, 124)
         rows = run.state['steps']
         self.assertEqual(rows['a']['status'], 'DONE')
@@ -1411,7 +1414,12 @@ class ParallelRunTests(WorktreeTestBase):
         run.state['worktrees'] = infos
         for sid in ('s1', 's2'):
             run.state['steps'][sid]['status'] = 'DONE'
-        (Path(infos[0]['path']) / '.git').write_text('gitdir: /nonexistent\n', encoding='utf-8')
+        dot_git = Path(infos[0]['path']) / '.git'
+        # Git for Windows can mark it read-only or hidden: clear the former to unlink,
+        # and recreate it because a hidden file cannot be overwritten.
+        dot_git.chmod(dot_git.stat().st_mode | stat.S_IWRITE)
+        dot_git.unlink()
+        dot_git.write_text('gitdir: /nonexistent\n', encoding='utf-8')
         code, _, _ = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 1)
         rows = run.state['steps']
@@ -1601,11 +1609,13 @@ class CliMergeCleanTests(WorktreeTestBase):
         code, out, err = self._capture(cli.main, args + ['--approve', '--step', 's1'])
         self.assertEqual(code, 0, err)
         self.assertEqual(self._head(repo), base)
-        self.assertEqual([i['step_id'] for i in json.loads(self._capture(cli.main, args)[1])['plan']], ['s2'])
+        preview = self._capture(cli.main, args)[1]
+        self.assertIn('s2: b.txt', preview)
+        self.assertNotIn('s1:', preview)
         code, out, err = self._capture(cli.main, args + ['--approve', '--step', 's2', '--commit'])
         self.assertEqual(code, 0, err)
         self.assertNotEqual(self._head(repo), base)
-        self.assertEqual(self._head(repo), json.loads(out)['commit_sha'])
+        self.assertIn('commit: ' + self._head(repo), out)
         self.assertEqual(json.loads(path.read_text())['merged_steps'], ['s1', 's2'])
         self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
         self.assertEqual((repo / 'a.txt').read_text(), 'one')
@@ -1654,7 +1664,8 @@ class CliMergeCleanTests(WorktreeTestBase):
         self.assertEqual(code, 0, err)
         code, out, err = self._capture(cli.main, ['merge', *args])
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['merged_steps'], ['s2', 's3'])
+        self.assertIn('MERGE applied', out)
+        self.assertIn('s2: a.txt\ns3: b.txt', out)
         git = wt._git
 
         def fail_last(root, *cmd, **kwargs):
@@ -1668,7 +1679,7 @@ class CliMergeCleanTests(WorktreeTestBase):
         self.assertEqual(json.loads(path.read_text())['cleaned_steps'], ['s1', 's2'])
         code, out, err = self._capture(cli.main, ['clean', *args])
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)['cleaned_steps'], ['s3'])
+        self.assertEqual(out.strip(), 'CLEANED: s3')
 
     def test_merge_and_clean_lock_parallel_state_from_load_through_save(self):
         repo = self._git_repo()
@@ -1711,18 +1722,14 @@ class CliMergeCleanTests(WorktreeTestBase):
 
         code, out, err = self._capture(cli.main, ['merge', '--state', str(state)])
         self.assertEqual(code, 0, out + err)
-        dry = json.loads(out)
-        self.assertFalse(dry['approved'])
-        self.assertFalse(dry['applied'])
+        self.assertTrue(out.startswith('MERGE preview'), out)
         self.assertFalse((repo / 'step-s1.txt').exists())
         self.assertEqual(self._head(repo), base)
         self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
 
         code, out, err = self._capture(cli.main, ['merge', '--state', str(state), '--approve'])
         self.assertEqual(code, 0, out + err)
-        applied = json.loads(out)
-        self.assertTrue(applied['approved'])
-        self.assertTrue(applied['applied'])
+        self.assertTrue(out.startswith('MERGE applied'), out)
         self.assertEqual((repo / 'step-s1.txt').read_text(encoding='utf-8'), 's1\n')
         self.assertEqual(self._head(repo), base)
         saved = json.loads(state.read_text(encoding='utf-8'))
@@ -1730,16 +1737,12 @@ class CliMergeCleanTests(WorktreeTestBase):
 
         code, out, err = self._capture(cli.main, ['clean', '--state', str(state)])
         self.assertEqual(code, 0, out + err)
-        cdry = json.loads(out)
-        self.assertFalse(cdry['approved'])
-        self.assertFalse(cdry['cleaned'])
+        self.assertTrue(out.startswith('CLEAN preview'), out)
         self.assertTrue(worktree_path.exists())
 
         code, out, err = self._capture(cli.main, ['clean', '--state', str(state), '--approve'])
         self.assertEqual(code, 0, out + err)
-        cleaned = json.loads(out)
-        self.assertTrue(cleaned['cleaned'])
-        self.assertEqual(cleaned['cleaned_steps'], ['s1'])
+        self.assertEqual(out.strip(), 'CLEANED: s1')
         self.assertFalse(worktree_path.exists())
         self.assertNotIn('liteorche/rcli/s1', self._git(repo, 'branch', '--list').stdout)
         saved = json.loads(state.read_text(encoding='utf-8'))

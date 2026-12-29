@@ -19,6 +19,9 @@ from .platform_compat import (atomic_write_json, clean_env, env_value, is_locked
 from .profiles import ProfileError
 
 
+SETUP_OUTPUT = re.compile(r"Setup failed \((-?\d+)\): (.*)", re.DOTALL)
+
+
 class ParallelRun:
     def __init__(self, plan_path, state_path, run_id=None, max_parallel=None, timeout=None,
                  *, home=None, env=None, process_env=None):
@@ -638,6 +641,10 @@ class ParallelRun:
         self.state['prediction'] = None
         pending = [s for s in self.steps if rows[s['step_id']]['status'] == 'pending']
         by_id = {s['step_id']: s for s in self.steps}
+        rt.permission_notice(
+            ((s['provider'], str(self.cwd), s.get('mode')) for s in pending
+             if not s.get('read_only')),
+            orch.profile_home_for(self.home, self.env))
         for step in self.steps:
             step.setdefault('timeout', timeout or self.default_timeout or 540)
         live = ('launching', 'RUNNING', 'NEEDS_INPUT')
@@ -778,6 +785,7 @@ class ParallelRun:
             f"PARALLEL RUN: {self.run_id} | base_sha: {self.base_sha[:12]} | "
             f"max_parallel: {self.max_parallel}"
         ]
+        keep = []
         for step in self.steps:
             sid = step["step_id"]
             row = self.state["steps"][sid]
@@ -788,8 +796,23 @@ class ParallelRun:
                 reason = row["error"]
                 if sid not in self._step_errors:
                     reason = self.reason_scrub(sid, row, reason)
+                setup = SETUP_OUTPUT.search(self._step_errors.get(sid) or "")
+                if out is sys.stdout and setup:  # output stays in a log
+                    reason = f"Setup failed (rc {setup[1]})"
+                    log = orch.setup_log_path(self.state_path, sid)
+                    try:
+                        orch.write_private(log, self.scrub(setup[2]).encode("utf-8", "backslashreplace"))
+                        reason += f"; log: {log}"
+                    except OSError:
+                        pass
+                if (out is sys.stdout and row.get("verify_rc") not in (None, 0)
+                        and "verify_cmd failed" in reason):  # output stays in a log
+                    reason = orch.verify_failure(self.state_path, sid, row["verify_rc"],
+                                                 row.get("verify_output", ""))
                 parts.append(self.scrub(reason, mask_trailing=True, reason=True))
             lines.append(" ".join(parts))
+            if row["status"] in ("NEEDS_INPUT", "FAILED"):
+                keep.append(lines[-1].split("\n", 1)[0])
             if row['status'] == 'FAILED' and row.get('worktree_path'):
                 lines.append(f"Inspect failed worktree: {row['worktree_path']}. "
                              f"Preview cleanup: clean --state {self.state_path} --step {sid}. "
@@ -805,8 +828,12 @@ class ParallelRun:
             else:
                 lines.append("PREDICTION: clean")
 
-        lines.append(f"NEXT: merge --state {self.state_path} --approve [--commit] [--step <id>]")
-        lines.append(f"      clean --state {self.state_path} --approve [--force] [--step <id>]")
+        if any(self.state["steps"][s["step_id"]]["status"] == "NEEDS_INPUT" for s in self.steps):
+            lines.append(orch.APPROVAL_NEXT)
+        else:
+            lines.append(f"NEXT: merge|clean --state {self.state_path} (preview; "
+                         "add --approve only with user approval)")
+        keep.append(lines[-1])
         output = "\n".join(lines)
         self.last_output = output
         if timed_out and not self.failure_detail:
@@ -814,6 +841,7 @@ class ParallelRun:
         text = orch.cap_output(
             self.scrub(output), orch.OUTPUT_LIMIT,
             self.state_path.with_name(self.state_path.name + ".log"),
+            [self.scrub(line) for line in keep],
         )
         sink = out if out is not None else emit
         orch._emit(sink, text)
@@ -865,12 +893,48 @@ def cmd_run_parallel(args):
     sys.exit(0)
 
 
+def format_merge(result, args):
+    plan = result.get('plan') or []
+    head = ['MERGE ' + ('applied' if result.get('applied') else
+                        'done (no changes)' if result.get('approved') else 'preview'),
+            'conflicts: ' + ('yes' if result.get('has_conflicts') else 'none')]
+    if result.get('drift'):
+        head.append('drift: ' + ', '.join(result['drift']))
+    if result.get('commit_sha'):
+        head.append('commit: ' + result['commit_sha'])
+    lines = [' | '.join(head)]
+    lines.extend('%s: %s' % (item['step_id'], ', '.join(item.get('changed_files') or []) or 'no changes')
+                 for item in plan)
+    lines.extend('CONFLICT %s' % ', '.join(item.get('files') or []) if item.get('files')
+                 else 'CONFLICT %s' % item for item in result.get('conflicts') or [])
+    if result.get('error'):
+        lines.append('ERROR: %s' % result['error'])
+    elif not result.get('approved'):
+        lines.append('NEXT: with user approval, add --approve [--commit]')
+    return '\n'.join(lines)
+
+
+def format_clean(result, args):
+    done = result.get('cleaned_steps') or []
+    if result.get('approved'):
+        lines = ['CLEANED: ' + (', '.join(done) or 'none')]
+    else:
+        lines = ['CLEAN preview']
+        lines.extend('%s: %s (%s)' % (item['step_id'], item.get('path'), item.get('branch'))
+                     for item in result.get('targets') or [])
+    if result.get('error'):
+        lines.append('ERROR: %s' % result['error'])
+    elif not result.get('approved'):
+        lines.append('NEXT: with user approval, add --approve (--force discards unmerged changes)')
+    return '\n'.join(lines)
+
+
 def cmd_merge(args):
     from . import api
     try:
         result = api.merge(args.state, approve=args.approve, commit=args.commit,
                            step_ids=args.step, legacy=True)
-        sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
+        sys.stdout.write(orch.cap_output(format_merge(result, args)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
     except api.LiteOrcheError as exc:
@@ -886,7 +950,7 @@ def cmd_clean(args):
     try:
         result = api.clean(args.state, approve=args.approve, force=args.force,
                            step_ids=args.step, legacy=True)
-        sys.stdout.write(orch.cap_output(json.dumps(result, ensure_ascii=False, indent=2)) + "\n")
+        sys.stdout.write(orch.cap_output(format_clean(result, args)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
     except api.LiteOrcheError as exc:

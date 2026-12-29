@@ -54,6 +54,8 @@ RECORD_FIELDS = (
 )
 
 DELTA_FIELDS = TOKEN_FIELDS + ("cost_usd",)
+# Stored and summed only when reported, so other records keep their shape.
+OPTIONAL_FIELDS = ("total_tokens",)
 
 
 def _utcnow():
@@ -187,7 +189,7 @@ def _find_previous_values(usage_dir, run_id, worker_id, exclude_path):
     candidates.sort(key=_record_sort_key)
     previous = {}
     for _, data in candidates:
-        for field in DELTA_FIELDS:
+        for field in DELTA_FIELDS + OPTIONAL_FIELDS:
             value = data.get(field)
             if value is not None:
                 previous[field] = value
@@ -196,7 +198,7 @@ def _find_previous_values(usage_dir, run_id, worker_id, exclude_path):
 
 def _compute_delta(current, previous):
     delta = {}
-    for field in DELTA_FIELDS:
+    for field in DELTA_FIELDS + tuple(f for f in OPTIONAL_FIELDS if f in current):
         cur = current.get(field)
         if cur is None:
             delta[field] = None
@@ -261,6 +263,9 @@ def record_usage(root, entry):
     record["retries"] = entry.get("retries")
     for field in TOKEN_FIELDS:
         record[field] = entry.get(field)
+    for field in OPTIONAL_FIELDS:
+        if entry.get(field) is not None:
+            record[field] = entry[field]
     record["cost_usd"] = entry.get("cost_usd")
     record["cost_estimated"] = bool(entry.get("cost_estimated", False))
     raw_cumulative = bool(entry.get("raw_cumulative", False))
@@ -322,6 +327,10 @@ def _build_bucket(records):
     bucket["runs"] = len(records)
     for field in TOKEN_FIELDS + ("cost_usd", "retries"):
         bucket[field] = _sum_known([_effective_value(r, field) for r in records])
+    for field in OPTIONAL_FIELDS:
+        value = _sum_known([_effective_value(r, field) for r in records])
+        if value is not None:
+            bucket[field] = value
     bucket["cost_estimated"] = any(bool(r.get("cost_estimated")) for r in records)
     return bucket
 

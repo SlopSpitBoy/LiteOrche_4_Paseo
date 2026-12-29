@@ -24,21 +24,23 @@ try:
     from .platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
                                   redact_literal as _redact, resolve_safe_executable,
                                   secret_values as _secret_values, terminate_process_tree)
-    from .runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
+    from .runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                           WAITING_INPUT, WorkerStore)
     from .profiles import resolve_profile
     from .usage import record_usage
+    from . import steer
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from liteorche.platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
                                            redact_literal as _redact, resolve_safe_executable,
                                            secret_values as _secret_values, terminate_process_tree)
-    from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
+    from liteorche.runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                                    WAITING_INPUT, WorkerStore)
     from liteorche.profiles import resolve_profile
     from liteorche.usage import record_usage
+    from liteorche import steer
 
 
 def process_start_time(pid):
@@ -214,6 +216,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         def append_event(event):
             with event_lock:
                 keep = _PROTOCOL_KEEP_KEYS.get(event.get('type'), ())
+                if getattr(adapter, 'redact_session_id', False):
+                    keep = ()
                 data = _redact(event['data'], secrets, keep)
                 store.append_event(dict(event, data=data))
                 return data
@@ -238,7 +242,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             try:
                 for raw in proc.stdout:
                     line = raw.rstrip('\r\n')
-                    if not line:
+                    if not line and not getattr(adapter, 'keep_blank_lines', False):
                         continue
                     try:
                         events = adapter.parse_line(line) or []
@@ -259,6 +263,10 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                             sid = raw_data.get('session_id')
                             if sid is None:
                                 sid = raw_data.get('id')
+                            # A redacted ID is unusable, so save none rather than a secret.
+                            if (getattr(adapter, 'redact_session_id', False)
+                                    and data.get('session_id') != sid):
+                                sid = None
                             if sid is not None:
                                 with shared_lock:
                                     shared['session_id'] = sid
@@ -268,7 +276,9 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                                 text = data.get('content')
                             if text is None:
                                 text = data.get('message')
-                            if text is not None:
+                            if text is not None and not (
+                                    completed.is_set()
+                                    and getattr(adapter, 'completion_is_final', False)):
                                 with shared_lock:
                                     shared['last_message'] = text
                         elif etype == 'USAGE':
@@ -447,6 +457,33 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 state['updated_at'] = _now()
                 persist()
 
+        interrupted = None
+
+        def take_steer():
+            """Stop the CLI for a claimed instruction, unless it is finishing anyway."""
+            nonlocal interrupted
+            if (interrupted or completed.is_set() or retry_with_approval
+                    or not perm_queue.empty() or not state['session_id']):
+                return
+            record = steer.read(store, attempt_id)
+            if not record or record.get('status') != 'claimed' or proc.poll() is not None:
+                return
+            if not steer.move(store, attempt_id, record['request_id'], ('claimed',),
+                              status='interrupting'):
+                return
+            try:
+                terminate_process_tree(proc.pid)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # the outcome below decides, not the signal call
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                steer.move(store, attempt_id, record['request_id'], ('interrupting',),
+                           status='rejected', reason='The worker could not be stopped; it '
+                           'keeps running. Steer again, or let it finish.')
+                return
+            interrupted = record['request_id']
+
         last_shared = (state['session_id'], state['last_message'], state['usage'])
         while proc.poll() is None:
             while True:
@@ -463,6 +500,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 state['updated_at'] = _now()
                 persist()
                 last_shared = current
+            take_steer()
             time.sleep(max(0.01, poll_interval))
 
         for thread in (stdout_thread, stderr_thread):
@@ -478,7 +516,13 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 handle_permission(*event_dict)
 
         ended_at = _now()
-        if getattr(adapter, 'requires_completion_event', False) and not completed.is_set():
+        if getattr(adapter, 'keep_blank_lines', False):
+            text = adapter.final_text()
+            if text:
+                data = append_event(_event_to_dict({'type': 'MESSAGE', 'data': {'text': text}}))
+                with shared_lock:
+                    shared['last_message'] = data.get('text')
+        if getattr(adapter, 'requires_completion_event', False) and not completed.is_set() and not interrupted:
             append_event({
                 'type': 'ERROR',
                 'data': {
@@ -489,11 +533,18 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
             })
             completion['is_error'] = True
         sync_shared()
-        if not read_only and (retry_with_approval or completion.get('permission_denials')):
+        # Decided before the exit code: a CLI may exit 0 when told to stop.
+        # So is an error result printed while stopping: the interrupt is decisive.
+        # A successful result means the work finished before the stop took effect.
+        finished = completed.is_set() and not completion.get('is_error')
+        if interrupted and not finished:
+            final_status = CANCELLED
+            state['steer_request_id'] = interrupted
+        elif not read_only and (retry_with_approval or completion.get('permission_denials')):
             final_status = RETRY_WITH_APPROVAL
         elif completion.get('is_error'):
             final_status = FAILED
-        elif proc.returncode == 0:
+        elif proc.returncode == 0 or interrupted:
             final_status = COMPLETED
         elif proc.returncode is not None and proc.returncode < 0:
             final_status = CRASHED
@@ -536,6 +587,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 'cost_estimated': bool(usage_data.get('cost_estimated', False)),
                 'raw_cumulative': bool(usage_data.get('raw_cumulative', False)),
             }
+            if getattr(adapter, 'records_total_tokens', False):
+                entry['total_tokens'] = usage_data.get('total_tokens')
             try:
                 record_usage(usage_root, entry)
             except Exception as exc:
@@ -689,8 +742,12 @@ def main(argv=None):
         store = WorkerStore(store_cfg, config['run_id'], config['worker_id'])
     else:
         store = WorkerStore(config.get('store_root'), config['run_id'], config['worker_id'])
-    adapter = _load_adapter(config.get('adapter'))
     spec = config.get('spec') or {}
+    name = config.get('provider_name')
+    if 'provider' in spec and name and name not in ADAPTERS:
+        adapter = make_adapter(name, config.get('profile_home'))
+    else:
+        adapter = _load_adapter(config.get('adapter'))
     profile_env = None
     if 'provider' in spec:
         profile = resolve_profile(spec['provider'], home=config.get('profile_home'),

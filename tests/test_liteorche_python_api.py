@@ -1145,8 +1145,8 @@ class FinalReviewRegressionTests(PythonApiTestBase):
                                    cwd=self.root, env={'PATH': str(new_bin)})
         self.assertEqual(result['reply'], 'answer')
         data, passed = launches[0]
-        expected = str(new_bin / name)
-        self.assertEqual(data['cmd'][0], expected)
+        expected = os.path.normcase(str(new_bin / name))  # PATHEXT gives .EXE
+        self.assertEqual(os.path.normcase(data['cmd'][0]), expected)
         self.assertEqual(data['env']['PATH'], str(new_bin))
         self.assertEqual(passed['PATH'], str(new_bin))
         from liteorche import supervisor
@@ -1268,7 +1268,7 @@ class BoundaryAndRetryRegressionTests(BoundaryHelpers):
         with patch.dict(os.environ, {'PATH': str(old_bin)}):
             liteorche.approve('w', 'a1', 'a1', 'deny')
         data, passed = launches[0]
-        self.assertEqual(data['cmd'][0], str(exe))
+        self.assertEqual(os.path.normcase(data['cmd'][0]), os.path.normcase(str(exe)))
         self.assertEqual(passed, {'PATH': str(new_bin)})
 
     def test_failed_restart_can_be_approved_again(self):
@@ -1470,7 +1470,8 @@ class BoundaryAndRetryRegressionTests(BoundaryHelpers):
         code, out, err = self.capture(
             cli.main, ['run', '--plan', str(path), '--state', str(self.root / 'v.json')])
         self.assertEqual(code, 1, err)
-        self.assertEqual(out.count('marker-' + self.SECRET), 1)
+        self.assertNotIn('marker-', out)
+        self.assertIn('verify_cmd failed (rc 1); log: ', out)
         saved = json.loads((self.root / 'v.json').read_text(encoding='utf-8'))
         self.assertIn(self.SECRET, saved['steps']['add-tests']['error'])
         self.assertNotIn('request_id', saved['steps']['add-tests'])

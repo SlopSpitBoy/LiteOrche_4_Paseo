@@ -18,7 +18,7 @@ class PiTests(unittest.TestCase):
     def test_capabilities(self):
         self.assertEqual(self.adapter.name, 'pi')
         self.assertEqual(self.adapter.capabilities, Capabilities(
-            supports_resume=True, supports_usage_stream=True))
+            supports_resume=True, supports_usage_stream=True, supports_steer=True))
         self.assertIsNone(self.adapter.format_permission_response('r', 'allow'))
 
     def test_commands_keep_prompt_on_stdin(self):

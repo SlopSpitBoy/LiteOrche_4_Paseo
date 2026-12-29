@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from . import runtime as rt
+from . import steer
 from .git_checks import (GitError, check_files, cmd_check_files, cmd_snapshot,
                          committed_paths, git, git_head, git_root, git_status_paths,
                          in_git_repo, path_state, snapshot, staged_entries)
@@ -22,6 +23,7 @@ from .parallel_run import (ParallelRun, _load_parallel_state, _parallel_lock,
 from .platform_compat import (acquire_lock, atomic_write_json, clean_env, is_locked,
                               merge_env, resolve_safe_executable, run_process_group)
 from .profiles import ProfileError, resolve_profile
+from .run_stats import format_stats, step_stats
 from .runtime import ADAPTERS
 from .supervisor import (_request_id, _terminate_saved_child, cancel_worker,
                          launch_detached_supervisor, wait_worker)
@@ -110,7 +112,7 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
                              profile=profile, profile_home=profile_home, home=home, env=env)
 
 
-def start(store, data, env=None):
+def start(store, data, env=None, deadline=None):
     attempt = data['attempt_id']
     path = store.worker_dir / ('launch-' + attempt + '.json')
     if path.exists():
@@ -125,6 +127,15 @@ def start(store, data, env=None):
         exc.not_started = True
         raise
     script = str(Path(__file__).with_name('supervisor.py').resolve())
+    # The lock and the write above take time: a time limit is checked after them.
+    if deadline is not None and time.monotonic() >= deadline:
+        try:
+            path.unlink()
+        except OSError:
+            pass  # nothing was launched; a leftover file must not hide the timeout
+        error = TimeoutError('No time left to launch: ' + store.worker_id)
+        error.not_started = error.expired = True
+        raise error
     launch_detached_supervisor(sys.executable, script, path, store, env=env)
     if store.read_state().get('attempt_id') != attempt:
         # The launcher only returns without this attempt's state once the process exited.
@@ -164,8 +175,17 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
         row.update(worker_id=worker, attempt_id=attempt, status='launching', error='',
                    read_only=data['spec']['read_only'])
         row[key] = worker
+        attempts = row.get('attempts')
+        if isinstance(attempts, list):
+            attempts.append(dict(phase=phase, worker_id=worker, attempt_id=attempt))
         save()
-        start(store, data, env=env)
+        try:
+            start(store, data, env=env)
+        except Exception as exc:
+            if isinstance(attempts, list) and getattr(exc, 'not_started', False):
+                attempts.pop()  # it never ran, so there is nothing to measure
+                save()
+            raise
         row['status'] = 'RUNNING'
         save()
     return worker
@@ -328,16 +348,137 @@ def submitted(store, state):
     return bool(saved and saved['consumed'])
 
 
-def format_permission(pending, scrub=None):
+APPROVAL_NEXT = ('NEXT: show each request to the user; after their decision run approve, '
+                 'then rerun the same command and state.')
+FAILED_NEXT = 'NEXT: read the log or files and report to the user; do not just rerun.'
+COMMAND_LIMIT = 300
+# Words worth flagging when they fall in the part of a command that was cut off.
+RISK_PATTERNS = tuple((name, re.compile(pattern, re.IGNORECASE)) for name, pattern in (
+    ('delete', r'\b(rm|rmdir|unlink|del|erase|rd|shred|truncate|rimraf|rmtree|Remove-Item)\b'
+               r'|\bos\.remove\b|-delete\b|\bDROP\s+(TABLE|DATABASE)\b'),
+    ('kill', r'\b(kill|pkill|killall|taskkill|Stop-Process)\b'),
+    ('git', r'\bgit\b'),
+    ('network', r'\b(curl|wget|ssh|scp|sftp|ftp|rsync|nc|ncat|telnet|iwr|irm'
+                r'|Invoke-WebRequest|Invoke-RestMethod)\b|https?://'),
+))
+
+
+def _one_line(text):
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode('ascii')
+                   for c in text)
+
+
+def _request_parts(data):
+    """(tool, what it would do) for any provider's request shape."""
+    if not isinstance(data, dict):
+        return 'unknown', json.dumps(data, ensure_ascii=False)
+    tool = data.get('tool_name') or ('shell' if data.get('command') else 'unknown')
+    args = data.get('tool_input')
+    source = args if isinstance(args, dict) else data
+    command = source.get('command')
+    if not command:
+        return str(tool), json.dumps(args if args else data, ensure_ascii=False)
+    if not isinstance(command, str):
+        command = json.dumps(command, ensure_ascii=False)
+    if source is args:  # other arguments can widen what the command may do
+        extra = {k: v for k, v in args.items() if k not in ('command', 'description')}
+        if extra:
+            command += ' +' + json.dumps(extra, ensure_ascii=False)
+    return str(tool), command
+
+
+def _request_file(directory, data):
+    """Save the full request privately; None if that is not possible."""
+    body = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8', 'backslashreplace')
+    name = 'request-' + hashlib.sha256(body).hexdigest()[:12] + '.json'
+    if directory is not None:
+        try:
+            write_private(Path(directory) / name, body)
+            return Path(directory) / name
+        except OSError:
+            pass
+    try:  # an unused name in the temp directory, which others can write to
+        fd, path = tempfile.mkstemp(prefix='orche-request-', suffix='.json')
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(body)
+    except OSError:
+        return None
+    return Path(path)
+
+
+def write_private(path, body):
+    """Replace path with a new owner-only file; a link there is replaced, not followed."""
+    path = Path(path)
+    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)  # created 0600
+    tmp = Path(f.name)
+    try:
+        with f:
+            f.write(body)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows: a status query is reading it
+                if os.name != 'nt' or attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def format_permission(pending, scrub=None, directory=None):
+    """One line for a pending request; the full request goes to a private file."""
     # Secrets are hidden while the request is still data, before JSON escapes them.
     data = pending['request'] if scrub is None else scrub(pending['request'])
+    if directory is None:
+        try:
+            directory = lookup(pending['worker_id']).worker_dir
+        except (OSError, ValueError):
+            pass
+    path = _request_file(directory, data)
+    tool, raw = _request_parts(data)
+    command = _one_line(raw)
+    notes = ''
+    if len(command) > COMMAND_LIMIT:
+        # A word straddling the cut counts as cut.
+        # Blank out escapes: "\nrm" must not read as one word. Positions are unchanged.
+        scan = re.sub(r'\\[nrt]', '  ', command)
+        risks = [name for name, pattern in RISK_PATTERNS
+                 if any(m.end() > COMMAND_LIMIT - 20 for m in pattern.finditer(scan))]
+        notes = ' CUT(+%d chars)' % (len(command) - COMMAND_LIMIT)
+        if risks:
+            notes += ' CUT PART HAS: ' + ','.join(risks)
+        command = command[:COMMAND_LIMIT] + '...'
+    full = (' | full: %s' % path if path is not None else
+            ' | full request not saved; read it before deciding: inspect %s --json'
+            % pending['worker_id'])
     return (f"WAITING_INPUT {pending['worker_id']} {pending['track']} "
             f"--attempt-id {pending['attempt_id']} --request-id {pending['request_id']} "
-            f"scope={pending['scope']} {json.dumps(data, ensure_ascii=False)}")
+            f"scope={pending['scope']} tool={_one_line(tool)[:60]}{notes} "
+            f"cmd: {command}{full}")
 
 
 def permission_summary(store, state, scrub=None):
-    return format_permission(pending_permission(store, state), scrub)
+    return format_permission(pending_permission(store, state), scrub, store.worker_dir)
+
+
+def verify_log_path(state_path, sid):
+    return Path(state_path).with_name(f'{Path(state_path).name}.{safe_key(sid)}.verify.log')
+
+
+def setup_log_path(state_path, sid):
+    return Path(state_path).with_name(f'{Path(state_path).name}.{safe_key(sid)}.setup.log')
+
+
+def verify_failure(state_path, sid, rc, output):
+    """The text-output reason for a failed verify_cmd; its output goes to a private log."""
+    reason = f"{sid} verify_cmd failed (rc {rc}{', timeout' if rc == 124 else ''})"
+    path = verify_log_path(state_path, sid)
+    try:
+        write_private(path, (output + '\n').encode('utf-8', 'backslashreplace'))
+    except OSError:
+        return reason
+    return f'{reason}; log: {path}'
 
 
 def wait_response_taken(store, attempt, req):
@@ -411,7 +552,10 @@ def approve(store, attempt, req, decision, sandbox=None, *, out=None, emit=None,
         read_only = bool(state.get('read_only') or rt.is_read_only(previous['spec']))
         if read_only and (decision == 'allow' or sandbox):
             raise ValueError('Cannot grant permissions to a read-only session')
-        caps = ADAPTERS[previous['provider_name']]().capabilities
+        name = previous['provider_name']
+        adapter = (ADAPTERS[name]() if name in ADAPTERS
+                   else rt.make_adapter(name, previous.get('profile_home')))
+        caps = adapter.capabilities
         if live and not caps.supports_live_permission:
             raise ValueError('Provider does not support live approval')
         if not live and not caps.supports_retry_approval:
@@ -563,25 +707,35 @@ def archive_quietly(agent_id, *, home=None, env=None):
 OUTPUT_LIMIT = 3072
 
 
-def cap_output(text, limit=OUTPUT_LIMIT, log_path=None):
+def cap_output(text, limit=OUTPUT_LIMIT, log_path=None, keep=()):
+    """Shorten long output; lines listed in ``keep`` always survive whole."""
     data = text.encode("utf-8")
     if len(data) <= limit:
         return text
     if log_path is None:
         digest = hashlib.sha256(data).hexdigest()[:12]
         log_path = Path(tempfile.gettempdir()) / f"orche-output-{digest}.log"
-    else:
-        log_path = Path(log_path)
     try:
-        if not log_path.exists() or log_path.read_bytes() != data:
-            log_path.write_bytes(data)
+        write_private(log_path, data)
+        notice = f"\n[truncated; full log: {log_path}]\n"
     except OSError:
-        pass
-    notice = f"\n[truncated; full log: {log_path}]\n"
-    budget = limit - len(notice.encode("utf-8"))
-    if budget < 0:
+        notice = "\n[truncated; full log could not be saved]\n"
+    lines, keep = text.split("\n"), set(keep)
+    kept = sum(len(line.encode("utf-8")) + 1 for line in lines if line in keep)
+    budget = limit - len(notice.encode("utf-8")) - kept
+    if keep:
+        budget = max(budget, limit // 3)  # kept lines must not starve the rest
+    elif budget < 0:
         return notice.strip().encode("utf-8")[:limit].decode("utf-8", "ignore")
-    return data[:budget].decode("utf-8", "ignore") + notice
+    shown = []
+    for line in lines:
+        if line in keep:
+            shown.append(line)
+        elif budget > 0:
+            raw = line.encode("utf-8")
+            shown.append(raw[:budget].decode("utf-8", "ignore"))
+            budget -= len(raw) + 1
+    return "\n".join(shown) + notice
 
 
 STATUS_BY_KIND = {
@@ -595,6 +749,31 @@ VERIFY_LINE_RE = re.compile(r"(?i)^\s*-?\s*(?:검증|verification|verify)\s*:\s*
 
 def clean_lines(text):
     return [ln.replace("*", "").replace("`", "") for ln in text.splitlines()]
+
+
+STEP_MARKER_RE = re.compile(r"(?i)(\[STEP_ID:)[^\]\n]*\]")
+TEMPLATE_ID_RE = re.compile(
+    r"(?i)^([ \t>*`-]*(?:ID|STEP_ID)[*`]*[ \t]*:[ \t*`]*)([^*`\n]*[^\s*`])")
+TEMPLATE_STATUS_RE = re.compile(
+    r"(?i)^[ \t>-]*(?:상태|status)[ \t]*:[ \t]*(?:<[^>]*>|.*\||"
+    r"(?:done|blocked|pass|needs-fix|완료|막힘|통과|수정필요)[ \t]*(?:$|[./]|or\b))")
+
+
+def assign_step_id(text, tag):
+    """Replace fixed IDs in a user brief's STEP_ID markers and reply templates."""
+    lines = STEP_MARKER_RE.sub(lambda m: f"{m[1]} {tag}]", text).split("\n")
+    plain = [line.replace("*", "").replace("`", "") for line in lines]
+    is_id = [bool(TEMPLATE_ID_RE.match(line)) for line in lines]
+    is_status = [bool(TEMPLATE_STATUS_RE.match(line)) for line in plain]
+    # Only an ID line directly beside a status line is rewritten in place. Gapped
+    # layouts look like data samples; write_brief's closing line covers them.
+    linked = {i for i, line in enumerate(plain)
+              if is_id[i] and line.lstrip(" \t>-").upper().startswith("STEP_ID")}
+    for s in (i for i, found in enumerate(is_status) if found):
+        linked.update(j for j in (s - 1, s + 1) if 0 <= j < len(lines) and is_id[j])
+    for i in linked:
+        lines[i] = TEMPLATE_ID_RE.sub(lambda m: m[1] + tag, lines[i])
+    return "\n".join(lines)
 
 
 def matches_expected(text, step_id, kind="", scrub=None):
@@ -679,14 +858,7 @@ def cmd_lock(args):
 
 
 def atomic_write(path, text):
-    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    tmp = Path(f.name)
-    try:
-        with f:
-            f.write(text.encode("utf-8"))
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    write_private(path, text.encode("utf-8"))
 
 
 class Batch:
@@ -739,6 +911,11 @@ class Batch:
             self.saved = data
 
     def dispatch(self):
+        rt.permission_notice(
+            (spec['provider'], spec['cwd'], spec.get('mode'))
+            for sid, spec in self.config.items()
+            if self.steps[sid]['status'] == 'pending' and spec['kind'] == 'impl'
+            and not spec.get('read_only'))
         for sid, spec in self.config.items():
             row = self.steps[sid]
             if row['status'] != 'pending':
@@ -803,19 +980,43 @@ class Batch:
                 if row["status"] != "FAILED":
                     row["status"] = "FAILED" if row["error"] else "DONE"
 
+    def failure_log(self, sid, row):
+        """Where a failed step's details are: its reply, else the worker's events."""
+        if not row["reply_file"] and row["reply_summary"]:  # a short reply is all of it
+            path = Path(tempfile.gettempdir()) / (
+                f"orche-{safe_key(self.run_id)}-{safe_key(sid)}.reply.txt")
+            try:
+                atomic_write(path, row["reply_summary"])
+                row["reply_file"] = str(path)
+            except OSError:
+                pass
+        if row["reply_file"]:
+            return row["reply_file"]
+        try:
+            path = lookup(row["agent_id"], self.run_id).events_path
+        except (OSError, ValueError):
+            return ""
+        return str(path) if path.is_file() else ""
+
     def summary(self, rc, *, out=None, emit=None):
-        self.save()
-        lines = []
+        lines, keep, states = [], [], set()
         for sid, row in self.steps.items():
             status = "RUNNING" if row["status"] == "checking" else row["status"]
+            states.add(status)
             if status == "DONE":
                 lines.append(f"{sid} {status} {row['agent_id']} {self.config[sid]['kind']}")
-            else:
-                lines.append(f"{sid} {status} {row['agent_id']} {row['error']}")
-                if row["reply_summary"]:
-                    lines.append(row["reply_summary"])
-                if row["reply_file"]:
-                    lines.append(f"REPLY: {row['reply_file']}")
+                continue
+            reason = row["error"]
+            if status == "FAILED":
+                reason = _one_line(" ".join(reason.split()))
+                if len(reason) > COMMAND_LIMIT:
+                    reason = f"{reason[:COMMAND_LIMIT]}... (cut; full in {self.path})"
+                log = self.failure_log(sid, row)
+                if log:
+                    reason += f" | log: {log}"
+            lines.append(f"{sid} {status} {row['agent_id']} {reason}")
+            keep.append(lines[-1])
+        self.save()
         for cwd, members in self.groups.items():
             row = next((self.steps[s] for s in members if self.steps[s]["check_rc"] is not None), None)
             if row is not None:
@@ -824,9 +1025,15 @@ class Batch:
                 )
         if self.state["batch_index"] >= 3 and all(r["status"] in ("DONE", "FAILED") for r in self.steps.values()):
             lines.append("HANDOFF_RECOMMENDED: 3+ batches (or ~80k context); handoff at this boundary.")
+        next_lines = [text for state, text in (("NEEDS_INPUT", APPROVAL_NEXT), ("FAILED", FAILED_NEXT))
+                      if state in states]
+        if rc == 124 and not next_lines:
+            next_lines.append("NEXT: inspect the files, then rerun the same command and state.")
+        lines += next_lines
+        keep += next_lines
         sink = out if out is not None else emit
         _emit(sink, cap_output("\n".join(lines), OUTPUT_LIMIT,
-                               self.path.with_name(self.path.name + ".log")))
+                               self.path.with_name(self.path.name + ".log"), keep))
         return rc
 
     def wait(self, timeout, *, out=None, emit=None):
@@ -904,6 +1111,16 @@ def is_test_path(path):
     if name.startswith(("test_", "test.", "spec.")):
         return True
     return bool(re.search(r"[_.](?:test|spec)\.", name))
+
+
+def steer_lines(row, tag):
+    """Instructions the user added while the step ran, for later phases."""
+    if not row.get("steers"):
+        return []
+    lines = ["", "Later user instructions (they override the original brief where they differ; "
+                 "allowed paths are unchanged):"]
+    lines.extend("- " + assign_step_id(text, tag) for text in row["steers"])
+    return lines
 
 
 class Run:
@@ -1033,6 +1250,9 @@ class Run:
             for step in self.steps:
                 self.state["steps"].setdefault(step["step_id"], self._new_row())
             for row in self.state["steps"].values():
+                if row.get("status", "pending") != "pending":
+                    # Earlier attempts of an older state are unknown, not absent.
+                    row.setdefault("attempts", None)
                 for key, value in self._new_row().items():
                     row.setdefault(key, value)
             self.state.setdefault("snapshots", {})
@@ -1060,6 +1280,7 @@ class Run:
         self.failure_detail = ""
         self.full_errors = {}
         self.verify_outputs = {}
+        self.steer_notes = []
 
     @staticmethod
     def _new_row():
@@ -1073,7 +1294,7 @@ class Run:
             "review_status": "", "review_agent_id": "", "review_done": False,
             "review_reply": "", "fix_agent_id": "", "fix_done": False,
             "rereview_agent_id": "", "rereview_done": False, "rereview_reply": "",
-            "archived": False, "error": "",
+            "archived": False, "error": "", "attempts": [], "steers": [],
         }
 
     def save(self):
@@ -1105,7 +1326,8 @@ class Run:
 
     def write_brief(self, tag, brief, kind="impl"):
         text = brief.strip()
-        if "[STEP_ID:" not in text:
+        # Quoted replies may carry other markers, so look for this phase's own.
+        if not re.search(rf"(?m)^[ \t>*`-]*\[STEP_ID: {re.escape(tag)}\]", text):
             text = f"[STEP_ID: {tag}]\n{text}"
         if kind == "impl" and not (
                 "Verification: pass | fail | skipped" in text or "검증: 통과" in text):
@@ -1120,6 +1342,10 @@ class Run:
                 f"\n\nReply in <= 8 lines:\nID: {tag}\nStatus: pass | needs-fix\n"
                 "Findings: <critical bugs/regressions only, max 5, 1 line each>"
             )
+        text += (
+            f'\n\nUse {tag} as the only ID in your reply, on the "ID:" line; '
+            "it overrides any other reply ID shown above."
+        )
         path = (
             Path(tempfile.gettempdir())
             / f"orche-{safe_key(self.run_id)}-{safe_key(tag)}.brief.txt"
@@ -1157,17 +1383,19 @@ class Run:
         return dispatch(self.run_id, spec, prompt, row, self.save, reuse, key, phase,
                         env=self._child_env(step.get("env")), **self._dispatch_kwargs())
 
-    def review_brief(self, step, row, prior_findings=""):
+    def review_brief(self, step, row, prior_findings="", tag=None):
         sid = step["step_id"]
+        tag = tag or f"{sid}-rev1"
         head = self.state["snapshots"].get(sid, {}).get("head") or ""
         lines = [
             "Read-only review. Do NOT edit, create, or delete any files.",
             f"Review the implementation of step {sid}.",
             "",
-            f"Original brief:\n{step['brief'].strip()}",
+            f"Original brief:\n{assign_step_id(step['brief'].strip(), tag)}",
             "",
             f"Changed files: {', '.join(row['changed']) or 'none'}",
         ]
+        lines.extend(steer_lines(row, tag))
         if prior_findings:
             lines.extend([
                 "",
@@ -1180,7 +1408,7 @@ class Run:
             step['review_provider'],
             home=profile_home_for(self.home, self.env),
             project_dir=str(self.cwd))
-        if reviewer['provider'] in ('pi', 'claude', 'agy'):
+        if reviewer['provider'] in ('pi', 'claude', 'agy') or reviewer['provider'] not in ADAPTERS:
             lines.append('Read the changed files directly. Shell commands are unavailable.')
         else:
             lines.append(
@@ -1189,20 +1417,229 @@ class Run:
             )
         return "\n".join(lines)
 
-    def wait_worker(self, row, tag, timeout):
+    def wait_worker(self, row, tag, timeout, step=None):
         store = recover(self.run_id, row, **self._rt_kwargs())
         state = current(store, row)
-        if state['status'] not in rt.TERMINAL_STATES and state['status'] not in INPUT:
+        if step is not None:
+            self._wait_steerable(step, row, store, tag, timeout)
+            state = current(store, row)
+        elif state['status'] not in rt.TERMINAL_STATES and state['status'] not in INPUT:
             try:
                 wait_worker(store, timeout)
             except TimeoutError:
                 raise RunError(f'{tag} timeout after {timeout}s', code=124)
             state = current(store, row)
+        self.record_stats(row)
         self.save()
         if state['status'] in INPUT:
             raise RunError(permission_summary(store, state, self.scrub), status='NEEDS_INPUT')
         if state['status'] != rt.COMPLETED:
             raise RunError(f"{tag} worker status: {state['status']}")
+
+    def _wait_steerable(self, step, row, store, tag, timeout):
+        """Wait for an implementation worker, delivering ``steer`` requests."""
+        deadline = time.monotonic() + timeout  # one budget, however often it is steered
+        attempt = None
+        try:
+            while True:
+                state = current(store, row)
+                attempt = state.get('attempt_id')
+                if row.get('steers'):
+                    self._check_session(store, state, config(store, attempt))
+                record = steer.read(store, attempt) if attempt else None
+                if record and record.get('status') in steer.OPEN:
+                    self._apply_steer(step, row, store, record, deadline)
+                    continue
+                if state['status'] in rt.TERMINAL_STATES or state['status'] in INPUT:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RunError(f'{tag} timeout after {timeout}s', code=124)
+                try:
+                    wait_worker(store, min(.2, remaining))
+                except TimeoutError:
+                    pass
+        finally:
+            record = steer.read(store, attempt) if attempt else None
+            if record and record.get('status') in ('queued', 'claimed'):
+                self._reject_steer(store, record, 'The run stopped waiting for this worker '
+                                   'before the instruction was delivered.')
+
+    def _reject_steer(self, store, record, reason, outcome='not delivered'):
+        if steer.move(store, record['attempt_id'], record['request_id'], steer.OPEN,
+                      status='rejected', reason=reason):
+            self.steer_notes.append(f"STEER {record['step_id']}: {outcome}. {reason}")
+
+    def _apply_steer(self, step, row, store, record, deadline):
+        """Interrupt the worker and resume its session with the new instruction."""
+        sid = step['step_id']
+        attempt, request_id = record['attempt_id'], record['request_id']
+        receipt = store.control_dir / ('retry-' + attempt)
+        launch = None
+        with acquire_lock(store.worker_dir / 'dispatch.lock', blocking=True):
+            state = current(store, row)
+            if record['status'] == 'queued':
+                if (record.get('run_id'), record.get('step_id'),
+                        record.get('worker_id')) != (self.run_id, sid, store.worker_id):
+                    reason = 'The request belongs to a different step.'
+                elif deadline - time.monotonic() < 1:
+                    reason = 'The step is out of time. Rerun the same run command, then steer.'
+                else:
+                    reason = steer.blocker(state)
+                if not reason:
+                    # Build the resume first: a problem must not cost a running worker.
+                    try:
+                        launch = self._steered_launch(step, store, record, state)
+                    except Exception as exc:
+                        reason = ('The session cannot be resumed, so the worker was left '
+                                  'running: ' + str(self.scrub(str(exc))))
+                if reason:
+                    self._reject_steer(store, record, reason)
+                    return
+                if not steer.move(store, attempt, request_id, ('queued',), status='claimed'):
+                    return
+            while state['status'] not in rt.TERMINAL_STATES:
+                waiting = state['status'] in (rt.WAITING_PERMISSION, rt.WAITING_INPUT)
+                if waiting or time.monotonic() >= deadline:
+                    steer.move(store, attempt, request_id, ('claimed',), status='rejected',
+                               reason='The worker could not be interrupted (approval wait or '
+                                      'time limit). Answer any approval, rerun, then steer.')
+                if self._steer_refused(store, record):
+                    return
+                if time.monotonic() >= deadline + 10:
+                    # The request stays as it is, so a rerun can finish the delivery.
+                    raise RunError(f'{sid} timeout: the interrupted worker did not stop', code=124)
+                time.sleep(.05)
+                state = current(store, row)
+            with acquire_lock(store.lock_path, blocking=True):
+                state = store.read_state()  # the old supervisor has exited
+            if self._steer_refused(store, record):
+                return
+            if state['status'] != rt.CANCELLED or state.get('steer_request_id') != request_id:
+                self._reject_steer(store, record, 'The worker ended before it could be '
+                                   'interrupted. Put the instruction into a new step.')
+                return
+            if receipt.exists():
+                self._reject_steer(store, record, 'An earlier resume may already have started, '
+                                   'so it is not repeated. Inspect the worker and the files.',
+                                   'outcome uncertain')
+                return
+            if time.monotonic() >= deadline:
+                self._hold_steer(sid)
+            try:
+                # None only when an earlier owner claimed the request and then exited.
+                launch = launch or self._steered_launch(step, store, record, state)
+                launched = self._resume_steered(row, store, record, receipt, deadline,
+                                                *launch)
+            except TimeoutError:
+                self._reject_steer(store, record, 'The worker was stopped and the resumed one '
+                                   'did not report in time. Inspect it before doing anything.',
+                                   'outcome uncertain')
+                raise
+            except Exception as exc:
+                self._reject_steer(store, record, 'The worker was stopped and could not be '
+                                   'resumed: ' + str(self.scrub(str(exc))))
+                raise
+            if not launched:
+                self._hold_steer(sid)
+
+    def _hold_steer(self, sid):
+        """Time ran out with the worker stopped: leave the request open for a rerun."""
+        self.steer_notes.append(f"STEER {sid}: not delivered yet; the worker was "
+                                "stopped. Rerun the same run command to deliver it.")
+        raise RunError(f'{sid} timeout: no time left to resume the worker', code=124)
+
+    def _steered_launch(self, step, store, record, state):
+        """Build the resumed attempt without launching anything."""
+        sid = step['step_id']
+        attempt = record['attempt_id']
+        previous = config(store, attempt)
+        prompt = self.write_brief(sid, "\n".join([
+            "The user redirected this task while you were working. You were interrupted.",
+            "Before continuing, check the current files and the results of your earlier "
+            "commands; work may be half done. Do not repeat an external action whose outcome "
+            "is unclear; report it instead.",
+            "Allowed paths are unchanged: " + (", ".join(step['allow']) or 'none') + ".",
+            "",
+            "New instruction (it overrides earlier instructions where they differ):",
+            assign_step_id(record['message'], sid),
+        ])).read_text(encoding='utf-8')
+        new = secrets.token_hex(12)
+        env = previous.get('env')
+        permissions = previous.get('permissions') or {}
+        data = prepare_launch(
+            store, new, prompt, dict(previous['spec'], read_only=bool(state.get('read_only'))),
+            state['session_id'], attempt, permissions.get('granted'), previous=previous,
+            profile_home=previous.get('profile_home'), home=self.home,
+            env=launch_env(env, self.env))
+        if data['cmd'][0] != previous['cmd'][0]:
+            raise ValueError("The profile's executable changed since the worker started. "
+                             'Restore it to steer this worker.')
+        if data['permissions'] != permissions:
+            raise ValueError('The permission settings changed since the worker started '
+                             '(profile or global permissions). Restore them to steer it.')
+        data.update(steer=record['request_id'], steer_session=state['session_id'])
+        return data, env
+
+    def _steer_refused(self, store, record):
+        """True, with a note, once the request has been rejected."""
+        latest = steer.read(store, record['attempt_id'])
+        if (not latest or latest.get('request_id') != record['request_id']
+                or latest.get('status') != 'rejected'):
+            return False
+        self.steer_notes.append(
+            f"STEER {record['step_id']}: not delivered. {latest.get('reason')}")
+        return True
+
+    def _check_session(self, store, state, launch):
+        """A resumed worker must be the same conversation; stop it otherwise."""
+        expected, session = launch.get('steer_session'), state.get('session_id')
+        if expected and (session != expected if session else state['status'] == rt.COMPLETED):
+            cancel_worker(store)
+            raise RunError('The resumed worker did not continue the same session; '
+                           'it was stopped. Inspect the files before doing anything.')
+
+    def _resume_steered(self, row, store, record, receipt, deadline, data, env):
+        sid, attempt, new = record['step_id'], record['attempt_id'], data['attempt_id']
+        self.record_stats(row)  # keep the interrupted attempt's duration
+        self.save()
+        _write_retry_receipt(receipt, new)
+        row.setdefault('steers', []).append(record['message'])
+        self.save()
+        try:
+            start(store, data, env=env, deadline=deadline)
+        except Exception as exc:
+            if getattr(exc, 'not_started', False):
+                _remove_receipt(receipt)
+                row['steers'].pop()
+                self.save()
+            if getattr(exc, 'expired', False):
+                return False
+            raise
+        current(store, row)
+        row['status'] = 'RUNNING'
+        self.save()
+        while True:  # delivered only once the same session is really back
+            state = current(store, row)
+            self._check_session(store, state, data)
+            status = state['status']
+            if state.get('session_id') and status not in (rt.FAILED, rt.CRASHED, rt.CANCELLED):
+                break
+            if status in rt.TERMINAL_STATES:
+                raise RunError(f'{sid} resumed worker status: {status}')
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'{sid} timeout: the resumed worker did not report in time')
+            time.sleep(.05)
+        steer.move(store, attempt, record['request_id'], steer.OPEN,
+                   status='delivered', new_attempt_id=new)
+        self.steer_notes.append(f"STEER {sid}: delivered; the same session was resumed")
+        return True
+
+    def record_stats(self, row):
+        try:
+            row['stats'] = step_stats(self.run_id, row, **self._rt_kwargs())
+        except (OSError, ValueError, KeyError, TypeError):
+            row['stats'] = None  # statistics never fail a run
 
     def run_review(self, step, row):
         sid = step["step_id"]
@@ -1239,6 +1676,7 @@ class Run:
             "Read-only re-review in the same session. Do NOT edit, create, or delete any files.",
             f"The implementer fixed your previous findings for step {sid}.",
         ]
+        lines.extend(steer_lines(row, sid + '-rev2'))
         if fix_changed:
             lines.append(f"Fix-changed files (inspect first): {', '.join(fix_changed)}")
         lines.append(f"All changed files: {', '.join(row['changed']) or 'none'}")
@@ -1263,7 +1701,8 @@ class Run:
             except (ValueError, OSError):
                 pass
         brief = (self.rereview_brief(step, row) if reuse else
-                 self.review_brief(step, row, prior_findings=row['review_reply']))
+                 self.review_brief(step, row, prior_findings=row['review_reply'],
+                                   tag=sid + '-rev2'))
         self.start_worker_phase(step, row, 'rereview', sid + '-rev2', f'[Orche] re-review {sid}',
                                 step['review_provider'], brief, 'review', reuse=reuse)
 
@@ -1301,9 +1740,11 @@ class Run:
         archive_quietly(agent_id, **self._rt_kwargs())
         return reply, row["review_status"] == "needs-fix"
 
-    def fix_brief(self, step, review_reply):
+    def fix_brief(self, step, row, review_reply):
+        tag = f"{step['step_id']}-fix1"
         return (
-            step["brief"].strip()
+            assign_step_id(step["brief"].strip(), tag)
+            + "".join("\n" + line for line in steer_lines(row, tag))
             + "\n\nReview findings (needs-fix):\n"
             + review_reply.strip()
             + "\n\nAddress the review findings above. Edit only allowed paths: "
@@ -1437,8 +1878,14 @@ class Run:
         sid = step["step_id"]
         if step["verify_cmd"] is None:
             return
-        rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"],
-                                env=self._child_env(step.get("env")))
+        phase = row.get("phase", "impl")
+        if row.get("verify_started") == phase:  # it may still be running
+            raise RunError(f"{sid} verify_cmd interrupted; refusing to rerun")
+        env = self._child_env(step.get("env"))
+        row["verify_started"] = phase
+        self.save()
+        rc, output = run_verify(step["verify_cmd"], self.cwd, step["timeout"], env=env)
+        row.pop("verify_started")
         self.verify_outputs[sid] = output
         output = self.scrub(output)
         row["verify_rc"] = rc
@@ -1476,9 +1923,9 @@ class Run:
         if row.get("phase", "impl") == "impl":
             if row['status'] == 'pending':
                 self.start_worker_phase(step, row, 'impl', sid, step['title'], step['provider'],
-                                        step['brief'], 'impl', step.get('mode'), step.get('thinking'))
+                                        assign_step_id(step['brief'], sid), 'impl', step.get('mode'), step.get('thinking'))
             row['agent_id'] = row.get('worker_id') or row['agent_id']
-            self.wait_worker(row, sid, step['timeout'])
+            self.wait_worker(row, sid, step['timeout'], step=step)
             reply = extract_reply(row["agent_id"], 60, **self._rt_kwargs())
             ok, reason = matches_expected(reply, sid, "impl", self.scrub)
             if not ok:
@@ -1516,7 +1963,7 @@ class Run:
             fix_id = f"{sid}-fix1"
             self.start_worker_phase(
                 step, row, "fix", fix_id, f"[Orche] fix {sid}",
-                step["provider"], self.fix_brief(step, review_reply), "impl",
+                step["provider"], self.fix_brief(step, row, review_reply), "impl",
                 mode=step.get("mode"), thinking=step.get("thinking"))
         if row.get("phase") == "fix":
             self.run_fix(step, row)
@@ -1555,6 +2002,14 @@ class Run:
             out.append("REVIEW: " + rev)
         return out
 
+    def _brief_line(self, line):
+        for sid, row in self.state["steps"].items():
+            if row.get("verify_rc") not in (None, 0) and line.startswith(f"{sid} FAILED: {sid} verify_cmd failed"):
+                return "%s FAILED: %s" % (sid, verify_failure(
+                    self.state_path, sid, row["verify_rc"],
+                    self.scrub(self.verify_outputs.get(sid, ""))))
+        return line
+
     def notify(self, agent_id, summary, reason):
         if self.state.get("notified"):
             return
@@ -1571,10 +2026,18 @@ class Run:
     def execute(self, notify_agent=None, *, out=None, emit=None):
         if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input"):
             self.state["notified"] = False
+        rt.permission_notice(
+            ((step["provider"], str(self.cwd), step.get("mode")) for step in self.steps
+             if self.state["steps"][step["step_id"]]["status"] == "pending"
+             and not step.get("read_only")),
+            profile_home_for(self.home, self.env))
         lines = []
         rc = 0
         stop_reason = "completed"
         checkpoint_hit = ""
+        # Steps finished by an earlier call keep their saved statistics.
+        saved = {sid for sid, row in self.state["steps"].items()
+                 if row["status"] == "DONE" and row.get("stats")}
         for step in self.steps:
             sid = step["step_id"]
             row = self.state["steps"][sid]
@@ -1601,7 +2064,7 @@ class Run:
                     lines.append(f"{sid} FAILED: {shown}")
                     if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
                         archive_quietly(row["review_agent_id"], **self._rt_kwargs())
-                row["error"] = shown[:300]
+                row["error"] = shown if exc.status == "NEEDS_INPUT" else shown[:300]
                 self.save()
                 rc = exc.code
                 break
@@ -1624,6 +2087,7 @@ class Run:
                 row["error"] = self.scrub(detail, reason=True)[:300]
                 self.state["finished"] = False
                 self.state["stop_reason"] = "failed"
+                self.record_stats(row)
                 self.save()
                 if row.get("review_agent_id") and row.get("review_done") and not row.get("rereview_done"):
                     archive_quietly(row["review_agent_id"], **self._rt_kwargs())
@@ -1657,6 +2121,16 @@ class Run:
         )
         self.state["finished"] = bool(all_done and rc == 0)
         self.state["stop_reason"] = stop_reason
+        stats_lines = []
+        for step in self.steps:
+            sid = step["step_id"]
+            row = self.state["steps"][sid]
+            if row["status"] == "pending" and not row.get("attempts"):
+                continue
+            if sid not in saved:
+                self.record_stats(row)
+            if row.get("stats"):
+                stats_lines.append(format_stats(sid, row["stats"]))
         self.save()
         lines.append(
             f"RUN: {self.run_id} | {stop_reason} | steps: {done_count}/{len(self.steps)}"
@@ -1665,14 +2139,31 @@ class Run:
             lines.append(f"CHECKPOINT: {checkpoint_hit}")
         if all_done and rc == 0:
             lines.append("ALL_DONE")
+        if stop_reason == "needs_input":
+            lines.append(APPROVAL_NEXT)
+        elif stop_reason == "timeout":
+            lines.append("NEXT: inspect the files, then rerun the same command and state.")
+        elif stop_reason == "failed":
+            lines.append(FAILED_NEXT)
+        lines.extend(self.steer_notes)
+        lines.extend(stats_lines)  # last, so truncation never hides the outcome
         output = "\n".join(lines)
         self.last_output = output
+        sink = out if out is not None else emit
+        shown_lines = lines
+        if sink is sys.stdout:  # CLI text: script output stays in a log file
+            shown_lines = [self._brief_line(line) for line in lines]
+            output = "\n".join(shown_lines)
+        heads = ("NEXT:", "RUN:") + tuple(
+            f"{sid} {status}:" for sid, row in self.state["steps"].items()
+            for status in ("NEEDS_INPUT", "FAILED", row["status"]))
+        keep = [self.scrub(line.split("\n", 1)[0]) for line in shown_lines
+                if line.startswith(heads)]
         output = cap_output(
             self.scrub(output), OUTPUT_LIMIT,
-            self.state_path.with_name(self.state_path.name + ".log"))
+            self.state_path.with_name(self.state_path.name + ".log"), keep)
         if notify_agent:
             self.notify(notify_agent, output, stop_reason)
-        sink = out if out is not None else emit
         _emit(sink, output)
         return rc
 

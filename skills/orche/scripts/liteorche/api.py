@@ -230,9 +230,7 @@ def build_ask_prompt(question):
 
 
 class Inspection(dict):
-    # For the text CLI only: the request as read, even if already answered,
-    # and a newer reading to show in place of this one.
-    text_pending = None
+    # For the text CLI only: a newer reading to show in place of this one.
     shown = None
     # With nothing pending: whether a response was recorded or consumed.
     submitted = False
@@ -337,7 +335,6 @@ def _redact_inspection(result, secrets):
         return result
     if isinstance(result, Inspection):
         out = Inspection(_redact_result(dict(result), secrets))
-        out.text_pending = _redact_result(result.text_pending, secrets)
         out.shown = _redact_inspection(result.shown, secrets)
         out.submitted = result.submitted
         return out
@@ -414,7 +411,7 @@ def _describe(worker_id, store, state, *, strict=True):
     result = _summarize(worker_id, state, strict)
     if state['status'] in engine.INPUT:
         try:
-            pending = result.text_pending = engine.pending_permission(store, state)
+            pending = engine.pending_permission(store, state)
             if not engine.answered(store, pending):
                 result['pending'] = pending
                 result['request_id'] = pending.get('request_id')
@@ -955,6 +952,7 @@ def _run_result(run, secrets=None):
         'output': getattr(run, 'last_output', '') or '',
         'log': _log_path(state_path),
         'notify_error': state.get('notify_error') or '',
+        'stats': {sid: (rows.get(sid) or {}).get('stats') for sid in order},
     }
     return result
 

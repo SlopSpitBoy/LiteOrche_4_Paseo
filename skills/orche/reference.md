@@ -1,0 +1,115 @@
+# Orche reference
+
+Read only the section you need. All rules in [SKILL.md](SKILL.md) still apply.
+
+## Setup
+
+- `init --dry-run`, then `init` with consent (`--workflow` adds starter files). `doctor` is free; `doctor --smoke --profile NAME` spends tokens and needs explicit approval.
+- If permissions are unset, ask once for `ask`, `auto` (recommended) or `bypass` (destructive commands run unconfirmed), then `init --permissions CHOICE`.
+- Plan format and templates: [repository](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo#helper-commands). For `run` review set `review` and `review_provider`.
+
+## Usage limits
+
+Check again before each review or fix you launch yourself (`run-batch`). Below the block limits in SKILL.md:
+
+- 5-hour window: from 50% used, lower thinking or use an approved same-tier peer; from 70%, reroute if possible. A reset within 30 minutes may be waited out.
+- Weekly window: from 75% used, prefer a peer. If it resets within 24 h, skip this and use that account first.
+- Unknown reset time: apply the normal limits. Stop if no approved route remains.
+
+## run-batch
+
+`run-batch --run-id ID --spec SPEC --state STATE --detach`: one step or 2–3 independent ones, with file and reply checks (combined only in a shared tree). Follow it with `status` as in SKILL.md.
+
+The spec is JSON:
+```json
+{"batch_index": 1, "steps": [
+  {"step_id": "S1", "kind": "impl", "title": "Fix parser", "provider": "PROFILE",
+   "brief_file": "/abs/tmp/S1.md", "cwd": "/abs/project", "allow": ["src/parser.py"]}
+]}
+```
+- Required: `batch_index`; per step a unique `step_id` (same as in its brief), `kind` (`impl` or `review`), `title`, `provider` (profile name), `brief_file`.
+- `allow`: exact file paths relative to the step's `cwd`; no directories or patterns. It defaults to `[]`, so list every file an `impl` step may edit; `impl` also fails if none changed (`require_change`, default true).
+- Optional: `cwd`, `thinking`, `require_change`, `no_commit` (default true), `reuse_id` (see Worker reuse). `depends_on` is rejected.
+
+Unlike `run`, you write each brief's ID and reply format, and you run the review yourself.
+
+Implementation brief: put `[STEP_ID: <unique ID>]` above the SKILL.md brief, and after it:
+```text
+Reply in at most eight lines:
+ID: <unique ID>
+Status: done | blocked
+Changed: <files>
+Verification: pass | fail | skipped
+Checks: <one line>
+Notes: <blocker or none>
+```
+`done` is accepted only with `Verification: pass`.
+
+Review brief (`kind: review`):
+```text
+[STEP_ID: <unique ID>]
+Read only. Never edit, create or delete files. Check <goal and invariants>.
+Changed files: <every changed and new file>. Base commit: <base SHA>.
+<how to inspect, see below>
+Report in at most eight lines:
+ID: <unique ID>
+Status: pass | needs-fix
+Findings: <up to five critical bugs or regressions, one per line, or none>
+```
+
+How to inspect, by reviewer provider:
+- `codex`: `Run git diff <base SHA> -- <targets>; read new files directly.`
+- All others (no shell): `Read the changed files directly. Shell commands are unavailable.` If old behavior matters, append the scoped diff to the brief file with a shell redirect, without printing it (Windows: from `cmd`, which keeps UTF-8).
+
+For the re-review, reuse the reviewer if eligible (see Worker reuse), else pass the prior findings.
+
+## Parallel runs
+
+- After approval replace `--dry-run` with `--detach` and follow with `status` as in SKILL.md.
+- `run-parallel --plan PLAN --state STATE --dry-run` uses one Git worktree per step.
+- Each step requires `allow` (exact editable paths; `[]` = no edits).
+- A failed `verify_cmd` keeps the step out of `merge`.
+- Preview `merge` and `clean` before asking approval.
+
+## ask, debate
+
+- `ask --run-id ID --provider P --question TEXT`: one read-only worker.
+- Second opinion: `debate --run-id ID --participants P1,P2[,P3] --question TEXT` (two anonymous rounds, quorum 2, one shared timeout). With `--json`, `rounds` holds answers and `labels` the names.
+
+## Answering permission requests
+
+After the user decides: `approve ID --attempt-id A --request-id R --decision allow|deny`. Codex retries also accept `--sandbox read-only|workspace-write`.
+
+## steer
+
+- Put the instruction literally in FILE, then `steer --state STATE [--step ID] --message-file FILE --json`.
+- Works only for the implementation worker of a running `run` step on `claude`, `codex`, `pi`.
+- While `delivery: queued`, add `--request REQUEST_ID` to the `status` wait until it shows delivered or refused, then drop it.
+- Report and follow any refusal reason; nothing changed unless it says the worker stopped.
+
+## Worker reuse
+
+- Reuse only a completed, unarchived session from the same run, with the same working folder (worktree), provider, model and settings, for related files and 2–3 steps.
+- A read-only session stays read-only: never reuse it to edit or grant it permissions.
+- Rotate Claude workers after 3000 idle seconds.
+
+## agy, gemini, generic providers
+
+- Providers: `claude`, `codex`, `pi`, `gemini`, `agy`, plus generic ones.
+- `gemini`, `agy` and generic providers have no live or retry approval.
+- `gemini` cannot enforce read-only mode: never give it `ask`, `debate`, review or `doctor --smoke`.
+- Generic providers do read-only work only if configured with `read_only_args`.
+- `agy` implementation defaults to `--mode auto`. In any other mode, including read-only (best effort), a shell command is denied and fails the whole worker: never ask it to run commands there.
+- `--dangerously-skip-permissions` needs `allow_dangerous` or the user's global `bypass`.
+
+## Scripting
+
+- `--notify-agent` does not wake the coordinator.
+- `--json` exists on `status`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, `steer`, `cancel`; use it when parsing (stdout only: `ok`, `exit_code`, `result`, `error`).
+- To chain or filter calls, script those commands (independent ones concurrently), save raw output outside the tree and print only needed values.
+- Record run IDs and state paths first. Check every `ok`/`exit_code`; continue after `run`/`run-parallel` only on the completed status (SKILL.md, Exit), else print IDs and state path and end.
+- A script never runs `approve`, `merge --approve` or `clean --approve` without user approval; launch approval still applies.
+
+## Exit codes
+
+`0` ok, `1` failed or input needed, `2` invalid request, `3` unexpected changed path, `4` required change missing, `5` unexpected commit, `124` timeout.
