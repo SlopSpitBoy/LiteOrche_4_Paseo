@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 try:
     from liteorche import cli
@@ -58,7 +58,7 @@ class CliTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 if arg == '--help':
-                    self.assertIn('Standalone LiteOrche coordinator.', proc.stdout)
+                    self.assertIn('Standalone Orche-lite coordinator.', proc.stdout)
                     self.assertIn('run-batch', proc.stdout)
                 else:
                     self.assertRegex(proc.stdout.strip(), r'^r\d{14}-[0-9a-f]{4}$')
@@ -73,7 +73,7 @@ class CliTests(unittest.TestCase):
                     env=env, capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 if arg == '--help':
-                    self.assertIn('Standalone LiteOrche coordinator.', proc.stdout)
+                    self.assertIn('Standalone Orche-lite coordinator.', proc.stdout)
                     self.assertIn('run-batch', proc.stdout)
                 else:
                     self.assertRegex(proc.stdout.strip(), r'^r\d{14}-[0-9a-f]{4}$')

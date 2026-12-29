@@ -1,8 +1,19 @@
-# LiteOrche (`orche`)
+# Orche-lite
 
-A lightweight, token-frugal, multi-provider orchestration skill kit for coding-agent CLIs — Python 3.9+ standard library only, zero MCP overhead, zero parent-chat context bleed, and `.md`-driven worker handoffs.
+Coordinate coding agents from one plan. Use one CLI for every step, or let one agent implement a change and another review it.
 
-LiteOrche directly orchestrates the `claude`, `codex`, `pi`, `gemini`, and `agy` CLIs with its own standalone engine (`skills/orche/scripts/orche_helper.py`). No external orchestration daemon or third-party CLI wrapper is required.
+Orche-lite works directly with Claude Code, Codex, Pi, Gemini CLI, and Antigravity. **Use another CLI?** [Connect it through configuration](#generic-providers) if it accepts prompts on standard input and returns text or JSON Lines. No engine changes are needed.
+
+```bash
+npx skills add SlopSpitBoy/Orche-lite
+```
+
+- **`/orche-lite`** runs planned steps, checks which files changed, and coordinates verification and review.
+- **`/handoff-lite`** records progress and open questions so the next session can pick up where you left off.
+
+The engine uses only the Python 3.9+ standard library. No MCP server or orchestration daemon is required.
+
+[Setup and upgrades](#quick-setup) · [Usage](#usage) · [Provider support](#provider-support) · [Download ZIP](https://github.com/SlopSpitBoy/Orche-lite/releases/latest)
 
 ## Why This Exists
 
@@ -12,8 +23,8 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 3. **MCP schema tax:** Keeping orchestration MCP tools enabled adds heavy tool schemas to every turn of every session, even when you aren't orchestrating.
 4. **Coordinator bloat:** Verbose worker logs and reasoning streams pile up in the coordinator's context.
 
-`orche` fixes all four:
-- **MCP off, CLI on:** A single Python helper (`orche_helper.py`) launches and supervises provider CLIs directly from the terminal only when invoked (`/orche`).
+How Orche-lite keeps the coordinator's workload small:
+- **MCP off, CLI on:** A single Python helper (`orche_helper.py`) launches and supervises provider CLIs directly from the terminal only when invoked (`/orche-lite`).
 - **`.md`-driven execution:** The coordinator writes exact step specs in `workflow/PLAN.md` and tracks progress in `workflow/BOARD.md` (<= 20 lines). Workers start in a clean room, read ONLY their step and listed files, and return a 5–8 line summary.
 - **Cross-provider tiering:** Mix Claude, Codex, pi, Gemini, and Antigravity (`agy`) profiles under one coordinator — always picking the lowest tier that fits, with cross-family code review.
 - **Smart cache TTL & worker rotation:** Reuses the same worker session across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies file scope and every reply strictly via `orche_helper.py`.
@@ -32,36 +43,39 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 | `pi` | Yes | No | No | Yes | Print-mode JSON; prompt over stdin |
 | `gemini` | Yes | No | No | Yes | Not measured against a local CLI; adapter follows the documented stream-json contract |
 | `agy` | Yes | No | No | Yes | Antigravity CLI 1.6.4 stream-json; prompt via `--print` only (stdin unused); read-only sessions use `--mode plan` (best effort); denials fail (no exact per-action retry grant) |
+| [Generic CLI](#generic-providers) | Optional | No | No | Optional | Configure `resume_args` and a session ID for resume and steering. Map usage events to track tokens. |
 
 `ask`, `debate`, and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`). `agy` read-only sessions use `--mode plan`, which is best effort: your own `agy` allow rules can still apply. `gemini` cannot enforce read-only mode and is blocked for read-only sessions (`ask`, `debate`, `review`, and `doctor --smoke`). Implementation workers use `agy --mode auto` by default, so they can run commands without asking (set the profile mode to `accept-edits` to limit them to file edits); `--dangerously-skip-permissions` requires `allow_dangerous` or your global `bypass` choice, and only allowlisted `agy` profile arguments are accepted. Unless the mode is `auto`, `agy` workers are told not to run shell commands, because a denied command fails the worker; use `verify_cmd` for checks. Reviewers read changed files directly.
 
-## Quick Setup (1 Minute)
+## Quick Setup
 
-1. **Install both skills (`orche` + `handoff-orche`):**
+1. **Install both skills (`orche-lite` + `handoff-lite`):**
+
+   Upgrading from v0.3.9 or earlier? Install both new skills and update your shortcuts to `/orche-lite` and `/handoff-lite`. The `liteorche` CLI, Python imports, and existing settings and run history in `~/.liteorche` are unchanged.
 
    - **One-line install (recommended):**
      ```bash
-     npx skills add SlopSpitBoy/LiteOrche_4_Paseo
+     npx skills add SlopSpitBoy/Orche-lite
      ```
    - **Download ZIP:**
-     Download the latest release ZIP from the [releases page](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/releases/latest), unzip it, and follow the manual install step below.
+     Download the latest release ZIP from the [releases page](https://github.com/SlopSpitBoy/Orche-lite/releases/latest), unzip it, and follow the manual install step below.
    - **Manual install:**
-     Copy `skills/orche/` and `skills/handoff-orche/` into your shared skills folder:
+     Copy `skills/orche-lite/` and `skills/handoff-lite/` into your shared skills folder:
      ```bash
-     cp -R skills/orche skills/handoff-orche ~/.agents/skills/
+     cp -R skills/orche-lite skills/handoff-lite ~/.agents/skills/
      ```
      If you use **Claude Code**, also symlink both:
      ```bash
-     ln -sfn ~/.agents/skills/orche ~/.claude/skills/orche
-     ln -sfn ~/.agents/skills/handoff-orche ~/.claude/skills/handoff-orche
+     ln -sfn ~/.agents/skills/orche-lite ~/.claude/skills/orche-lite
+     ln -sfn ~/.agents/skills/handoff-lite ~/.claude/skills/handoff-lite
      ```
-   - Make sure at least one supported CLI works in your terminal (`claude --version`, `codex --version`, `pi --version`, `gemini --version`, or `agy --version`).
+   - Make sure at least one coding CLI works in your terminal. Use a built-in provider or [configure your own](#generic-providers).
 
    - **Optional packaged CLI:** from a repository checkout you can install the CLI with `pip install .` (or `pip install -e .` for an editable install) and then run `liteorche ...` directly, e.g. `liteorche doctor`. The no-install `python3 "$H" ...` path keeps working unchanged.
 
-2. **Discover CLIs and check your setup.** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche/scripts/orche_helper.py"` and `python` instead of `python3`.
+2. **Discover CLIs and check your setup.** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python` instead of `python3`.
    ```bash
-   H="$HOME/.agents/skills/orche/scripts/orche_helper.py"
+   H="$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"
    python3 "$H" init --dry-run
    python3 "$H" init
    python3 "$H" profiles
@@ -73,7 +87,7 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 
    `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini) cannot run it.
 
-   **Optional workflow:** `init --workflow` creates missing `workflow/PLAN.md`, `BOARD.md` and `NOTES.md` starters without replacing existing files. Add `--dry-run` to preview. For full templates see [templates/](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo/tree/main/templates) in the repository or extracted kit, not the installed skill folder. Put the plan and board in `workflow/branches/<branch-with-slashes-replaced-by-dashes>/` for feature branches.
+   **Optional workflow:** `init --workflow` creates missing `workflow/PLAN.md`, `BOARD.md` and `NOTES.md` starters without replacing existing files. Add `--dry-run` to preview. For full templates see [templates/](https://github.com/SlopSpitBoy/Orche-lite/tree/main/templates) in the repository or extracted kit, not the installed skill folder. Put the plan and board in `workflow/branches/<branch-with-slashes-replaced-by-dashes>/` for feature branches.
 
 3. **Customize profiles (optional):**
    Edit the global file to name roles or pin a model. Use clear `description` fields:
@@ -108,23 +122,23 @@ Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
 
 ## Usage
 
-First, ask your coordinator (a top-tier session) to write the steps into `workflow/PLAN.md` and `workflow/BOARD.md`. Then invoke `/orche`:
+First, ask your coordinator (a top-tier session) to write the steps into `workflow/PLAN.md` and `workflow/BOARD.md`. Then invoke `/orche-lite`:
 
 - **Interactive mode (default — confirms before each step):**
   ```
-  /orche
+  /orche-lite
   ```
 - **Overnight / batch mode (one upfront approval, then runs sequentially):**
   ```
-  /orche --auto
+  /orche-lite --auto
   ```
 - **Custom limits:**
   ```
-  /orche --auto --max-usage 85 --timeout 600
+  /orche-lite --auto --max-usage 85 --timeout 600
   ```
 - **Wrap up when finished (or before starting a fresh coordinator session):**
   ```
-  /handoff-orche
+  /handoff-lite
   ```
 
 ## Helper Commands
@@ -218,7 +232,7 @@ Optional step fields: `thinking`, `mode`, `timeout`, `setup_cmd`, `verify_cmd` (
 
 ### Watching workers
 
-Run `python3 skills/orche/scripts/orche_helper.py watch` (`python` on Windows) in a separate terminal. It refreshes every 2 seconds and shows each worker's profile, step, status, elapsed time and current tool with the file name only, never command text or prompts. Completed workers disappear after 5 minutes; failed and waiting ones stay. `stale` means the process supervising the worker is gone; stale workers stay listed. `--once`, or redirected output, prints one snapshot. It only reads records. Exit with Ctrl+C.
+Run `python3 skills/orche-lite/scripts/orche_helper.py watch` (`python` on Windows) in a separate terminal. It refreshes every 2 seconds and shows each worker's profile, step, status, elapsed time and current tool with the file name only, never command text or prompts. Completed workers disappear after 5 minutes; failed and waiting ones stay. `stale` means the process supervising the worker is gone; stale workers stay listed. `--once`, or redirected output, prints one snapshot. It only reads records. Exit with Ctrl+C.
 
 ### Workers and permissions
 
@@ -254,7 +268,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-H = Path.home() / ".agents/skills/orche/scripts/orche_helper.py"
+H = Path.home() / ".agents/skills/orche-lite/scripts/orche_helper.py"
 out = Path(tempfile.mkdtemp())  # outside the worktree
 questions = ["Which file parses user input?", "Which tests cover input parsing?"]
 run_ids = [f"ask-{uuid.uuid4().hex[:8]}" for _ in questions]
@@ -319,14 +333,14 @@ print("completed:", run_id)
 
 `import liteorche` exposes `ask`, `debate`, `run`, `run_parallel`, `wait`, `inspect`, `reply`, `approve`, `cancel`, `merge` and `clean`. `debate(question, participants, ...)` accepts 2–3 profile or provider strings and returns the same two-round result as the CLI (`rounds` with anonymous label answers and a separate `labels` map); it enforces read-only mode for every participant and rejects unsupported providers before launching. Each call returns the same dict as the matching `--json` command's `result` and raises `LiteOrcheError` (or a subclass) on failure with `code`, `message`, `exit_code` and `result`. `run`/`run_parallel` accept a plan path or dict plus a state path; `ask` generates and returns `run_id` when omitted; all calls accept `home` and `env` (and `ask` accepts `cwd`) for explicit isolation without changing global state, and path arguments accept `str` or `Path`. `env` is merged over the current environment at execution time for locating state and profiles (`LITEORCHE_HOME`, or `HOME`/`USERPROFILE` for the default location), provider lookup by `PATH` in both parent and supervisor, and worker/verify/setup commands, without mutating `os.environ` (the engine's own Git checks always use the current process environment); launch records store only the passed overlay values, and an explicit `home` wins over both and is passed to children as `LITEORCHE_HOME`. A relative `home` or `LITEORCHE_HOME` in `env` is resolved against the caller's current directory; `env` names and values must be strings. The API is safe to call from threads for different workers.
 
-A skill install does not put the package on Python's import path: add the installed `skills/orche/scripts` folder to `sys.path` (first lines below) or `PYTHONPATH`, or install it with `pip install .` from a repository checkout.
+A skill install does not put the package on Python's import path: add the installed `skills/orche-lite/scripts` folder to `sys.path` (first lines below) or `PYTHONPATH`, or install it with `pip install .` from a repository checkout.
 
 ```python
 import sys
 from pathlib import Path
 
 # Not needed after `pip install .`
-sys.path.insert(0, str(Path.home() / ".agents/skills/orche/scripts"))
+sys.path.insert(0, str(Path.home() / ".agents/skills/orche-lite/scripts"))
 
 import liteorche
 from liteorche.api import LiteOrcheError
@@ -410,17 +424,17 @@ For a custom model, set the profile's `model` to the absolute path of a `dsh` pa
 
 ## Folder Structure
 
-- `skills/orche/SKILL.md` — The orchestration skill instructions
-- `skills/orche/reference.md` — Detail the skill reads only when needed
-- `skills/orche/scripts/orche_helper.py` — Standalone LiteOrche CLI entry point (backed by `skills/orche/scripts/liteorche/`)
+- `skills/orche-lite/SKILL.md` — The orchestration skill instructions
+- `skills/orche-lite/reference.md` — Detail the skill reads only when needed
+- `skills/orche-lite/scripts/orche_helper.py` — Standalone Orche-lite CLI entry point (backed by `skills/orche-lite/scripts/liteorche/`)
 - `tests/` — Standard-library unit test suite (`python3 -m unittest discover -s tests -v`)
-- `skills/orche/agents/openai.yaml` — Manual-only policy metadata for Codex
-- `skills/handoff-orche/SKILL.md` — Session wrap-up & history handoff skill
-- `skills/handoff-orche/agents/openai.yaml` — Manual-only policy metadata for Codex
+- `skills/orche-lite/agents/openai.yaml` — Manual-only policy metadata for Codex
+- `skills/handoff-lite/SKILL.md` — Session wrap-up & history handoff skill
+- `skills/handoff-lite/agents/openai.yaml` — Manual-only policy metadata for Codex
 - `templates/PLAN.md` — Step-by-step execution spec template
 - `templates/BOARD.md` — Compact live progress board (<= 20 lines)
 - `templates/NOTES.md` — Optional scratchpad for blockers and review notes
 
 ## History
 
-The previous Paseo-based release is preserved at the `v0.2.1` tag.
+Version 0.4.0 introduced the Orche-lite name and the `/orche-lite` and `/handoff-lite` skill commands. The earlier Paseo-based edition remains available at [v0.2.1](https://github.com/SlopSpitBoy/Orche-lite/tree/v0.2.1).

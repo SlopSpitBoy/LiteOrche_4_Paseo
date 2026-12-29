@@ -307,7 +307,7 @@ def collect(root, watch_started, now):
 def render(rows, width, height=None):
     counts = [sum(r['label'] in labels for r in rows)
               for labels in (('starting', 'running'), ('waiting',), ('done',))]
-    lines = ['LiteOrche watch  %s  running %d, waiting %d, done %d'
+    lines = ['Orche-lite watch  %s  running %d, waiting %d, done %d'
              % ((datetime.datetime.now().strftime('%H:%M:%S'),) + tuple(counts))]
 
     def row(*cells):

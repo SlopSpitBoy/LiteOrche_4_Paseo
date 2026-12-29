@@ -670,7 +670,7 @@ def cmd_run_id(_args):
 
 
 def main(argv=None):
-    parser = _Parser(description="Standalone LiteOrche coordinator.")
+    parser = _Parser(description="Standalone Orche-lite coordinator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')

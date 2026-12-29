@@ -178,7 +178,7 @@ def snapshot_worktree_tree(worktree_path: Path, *, temp_dir: Path | None = None)
 def _virtual_commit(root, tree, base, env):
     identity = dict(env)
     for role in ('AUTHOR', 'COMMITTER'):
-        identity[f'GIT_{role}_NAME'] = 'LiteOrche'
+        identity[f'GIT_{role}_NAME'] = 'Orche-lite'
         identity[f'GIT_{role}_EMAIL'] = 'preview@example.invalid'
     return _text(root, 'commit-tree', tree, '-p', base, '-m', 'Worktree preview', env=identity)
 

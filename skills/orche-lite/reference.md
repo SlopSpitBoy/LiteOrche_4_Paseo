@@ -6,7 +6,7 @@ Read only the section you need. All rules in [SKILL.md](SKILL.md) still apply.
 
 - `init --dry-run`, then `init` with consent (`--workflow` adds starter files). `doctor` is free; `doctor --smoke --profile NAME` spends tokens and needs explicit approval.
 - If permissions are unset, ask once for `ask`, `auto` (recommended) or `bypass` (destructive commands run unconfirmed), then `init --permissions CHOICE`.
-- Plan format and templates: [repository](https://github.com/SlopSpitBoy/LiteOrche_4_Paseo#helper-commands). For `run` review set `review` and `review_provider`.
+- Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`.
 
 ## Usage limits
 

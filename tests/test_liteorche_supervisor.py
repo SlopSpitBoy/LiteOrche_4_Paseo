@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'))
 from liteorche.platform_compat import acquire_lock
 from liteorche.runtime import prepare_launch
 from liteorche.supervisor import _redact, main, process_start_time
@@ -19,7 +19,7 @@ from liteorche.runtime import (CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH
 from liteorche.supervisor import (cancel_worker, launch_detached_supervisor, run_supervisor,
                                   wait_worker)
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
 SUPERVISOR_PATH = SCRIPTS_DIR / 'liteorche' / 'supervisor.py'
 
 

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO / 'skills' / 'orche' / 'scripts'
+SCRIPTS = REPO / 'skills' / 'orche-lite' / 'scripts'
 HELPER = SCRIPTS / 'orche_helper.py'
 
 
@@ -66,7 +66,7 @@ class PyprojectTests(unittest.TestCase):
     def test_project_metadata(self):
         project = self.sections['project']
         self.assertEqual(parse_string(project['name']), 'liteorche')
-        self.assertEqual(parse_string(project['version']), '0.3.9')
+        self.assertEqual(parse_string(project['version']), '0.4.0')
         self.assertTrue(parse_string(project['description']))
         self.assertEqual(parse_string(project['readme']), 'README.md')
         self.assertEqual(parse_string(project['requires-python']), '>=3.9')
@@ -79,13 +79,13 @@ class PyprojectTests(unittest.TestCase):
         scripts = self.sections['project.scripts']
         self.assertEqual(parse_string(scripts['liteorche']), 'liteorche.cli:main')
         find = self.sections['tool.setuptools.packages.find']
-        self.assertEqual(parse_list(find['where']), ['skills/orche/scripts'])
+        self.assertEqual(parse_list(find['where']), ['skills/orche-lite/scripts'])
         self.assertEqual(parse_list(find['include']), ['liteorche*'])
         self.assertTrue((SCRIPTS / 'liteorche' / '__init__.py').is_file())
 
     def test_source_version_matches_pyproject(self):
         init_text = (SCRIPTS / 'liteorche' / '__init__.py').read_text(encoding='utf-8')
-        self.assertIn('__version__ = "0.3.9"', init_text)
+        self.assertIn('__version__ = "0.4.0"', init_text)
 
 
 class ExistingEntryPointTests(unittest.TestCase):
@@ -205,7 +205,7 @@ class InstallSmokeTests(unittest.TestCase):
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.strip().splitlines()
-        self.assertEqual(lines[0], '0.3.9')
+        self.assertEqual(lines[0], '0.4.0')
         module_file = Path(lines[1]).resolve()
         if editable:
             self.assertEqual(module_file,

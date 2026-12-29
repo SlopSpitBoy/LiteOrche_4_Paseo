@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin entry point delegating to the standalone LiteOrche CLI."""
+"""Thin entry point delegating to the standalone Orche-lite CLI."""
 
 import sys
 from pathlib import Path

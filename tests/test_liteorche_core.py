@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'))
 from liteorche.platform_compat import acquire_lock, atomic_write_json, is_locked, terminate_process_tree
 from liteorche.platform_compat import resolve_safe_executable
 from liteorche import git_checks

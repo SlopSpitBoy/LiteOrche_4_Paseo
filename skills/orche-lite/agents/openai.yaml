@@ -1,0 +1,5 @@
+interface:
+  display_name: "Orche-lite"
+  short_description: "Dispatch PLAN.md steps with standalone Orche-lite workers and usage-aware routing"
+policy:
+  allow_implicit_invocation: false

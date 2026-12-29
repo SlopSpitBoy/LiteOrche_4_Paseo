@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 try:
     import liteorche
@@ -2315,8 +2315,8 @@ class StructuredRedactionAndValidationTests(BoundaryHelpers):
         readme = (repository / 'README.md').read_text(encoding='utf-8')
         code = re.search(r'### Python API.*?```python\n(.*?)```', readme, re.S).group(1)
         user = self.root / 'user'
-        shutil.copytree(str(repository / 'skills' / 'orche'),
-                        str(user / '.agents' / 'skills' / 'orche'),
+        shutil.copytree(str(repository / 'skills' / 'orche-lite'),
+                        str(user / '.agents' / 'skills' / 'orche-lite'),
                         ignore=shutil.ignore_patterns('__pycache__'))
         bin_dir = self.root / 'codex-bin'
         bin_dir.mkdir()

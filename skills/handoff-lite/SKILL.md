@@ -1,18 +1,18 @@
 ---
-name: handoff-orche
+name: handoff-lite
 description: Wrap up or refresh an orchestration session by logging a concise history note, cleaning up PLAN.md/NOTES.md, and resetting BOARD.md (<= 20 lines) for a minimal-token restart. Manual invocation only.
 user-invocable: true
 disable-model-invocation: true
 argument-hint: "[close | pause]"
 ---
 
-# Handoff-Orche
+# Handoff-lite
 
-Clean up after an `orche` run (or before rotating the coordinator) so the next session restarts cheaply.
+Clean up after an `orche-lite` run (or before rotating the coordinator) so the next session restarts cheaply.
 
 Files: the workbench is `workflow/` on `main`, or `workflow/branches/<slug>/` on a branch/worktree: `BOARD.md` (≤20 lines), `PLAN.md`, `NOTES.md`. Permanent in `workflow/`: `history/YYYY-MM-DD-<slug>.md` (one per task; `-2` on same-day collision), optional `BACKLOG.md` (follow-ups) and `DEAD_ENDS.md` (no-retry constraints).
 
-Workers: `python3 ~/.agents/skills/orche/scripts/orche_helper.py cleanup RUN_ID` (or `inspect ID` / `archive RUN_ID ID`). Archive only idle, unarchived workers of this run or workspace (on a branch: its `cwd`); never touch running workers or other projects.
+Workers: `python3 ~/.agents/skills/orche-lite/scripts/orche_helper.py cleanup RUN_ID` (or `inspect ID` / `archive RUN_ID ID`). Archive only idle, unarchived workers of this run or workspace (on a branch: its `cwd`); never touch running workers or other projects.
 
 Never run `git commit` or `git push` unless explicitly requested.
 

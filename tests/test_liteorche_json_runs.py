@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche' / 'scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 try:
     from liteorche import api, cli, orchestration as orch, parallel_run

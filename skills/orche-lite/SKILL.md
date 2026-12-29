@@ -1,12 +1,12 @@
 ---
-name: orche
-description: Manually delegate planned coding and review steps to fresh workers via LiteOrche.
+name: orche-lite
+description: Manually delegate planned coding and review steps to fresh workers via Orche-lite.
 user-invocable: true
 disable-model-invocation: true
 argument-hint: "[--auto] [--max-usage <pct>] [--timeout <sec>] [step or task]"
 ---
 
-Explicit `/orche` only; for tiny edits, ask whether to work directly. Delegate verifiable steps; investigate only if no brief can be written yet.
+Explicit `/orche-lite` only; for tiny edits, ask whether to work directly. Delegate verifiable steps; investigate only if no brief can be written yet.
 
 Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permissions or plan format (Setup); `run-batch`; `run-parallel`/`merge`/`clean` (Parallel runs); `ask`/`debate`; 50% quota (Usage limits); permission requests; `steer`; reuse; `agy`/`gemini`/generic; scripting; exit codes.
 
@@ -58,4 +58,4 @@ Verify: <checks and acceptance criteria>.
 - On `needs-fix`: one fix and one re-review against the original base (`run` does this). Stop if unresolved.
 - Read summaries, then bounded `peek`, then at most one `ask`. No whole logs or unfiltered diffs (except `full:`). Direct reads per task: ≤50 source, 20 search, 30 log/diff lines.
 - Complete only after verification, scope checks and review pass; record blockers. Archive finished workers unless reused at once; `cleanup RUN_ID` only when resolved.
-- At `HANDOFF_RECOMMENDED` or ~80k context, stop between batches, report progress, blockers, routing (≤10 lines), ask the user to run `/handoff-orche`; never self-invoke.
+- At `HANDOFF_RECOMMENDED` or ~80k context, stop between batches, report progress, blockers, routing (≤10 lines), ask the user to run `/handoff-lite`; never self-invoke.
