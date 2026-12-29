@@ -70,7 +70,7 @@ Orche-lite aims to reduce coordinator turns by grouping routine work, running in
      ```
    - Make sure at least one coding CLI works in your terminal. Use a built-in provider or [configure your own](#generic-providers).
 
-   - **Optional packaged CLI:** from a repository checkout you can install the CLI with `pip install .` (or `pip install -e .` for an editable install) and then run `liteorche ...` directly, e.g. `liteorche doctor`. The no-install `python3 "$H" ...` path keeps working unchanged.
+   - **Optional packaged CLI:** from a repository checkout, install with `pip install .` (or `pip install -e .` for an editable install). Try `orche doctor`, `orche status` for recent detached runs and workers, or `orche run plan.json -n` to preview a plan. The `liteorche` command, `python3 "$H" ...` and the existing long flags still work.
 
 2. **Ask your AI to finish setup** using the [first-time prompt above](#orche-lite). You don't need a task plan yet. Depending on the app, you may need to invoke the skill manually. Check that the app can run Python and sees the same CLI tools on its PATH as your terminal. Review the proposed settings before approving them. The local check looks for signs of authentication but cannot confirm that a provider will accept requests.
 

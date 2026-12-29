@@ -505,6 +505,52 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ProviderAdapter()
 
+    def test_preflight_environment_offline_warnings(self):
+        from liteorche.runtime import preflight_environment
+
+        with patch('subprocess.Popen', side_effect=AssertionError), \
+                patch('liteorche.runtime._path_writable', return_value=True):
+            if sys.platform == 'darwin':
+                with patch('liteorche.watch._mac_start_time', return_value=object()):
+                    self.assertEqual(preflight_environment({'pi': {'provider': 'pi'}},
+                                                           home=self.root), [])
+                with patch('liteorche.watch._mac_start_time', return_value=None):
+                    warnings = preflight_environment(home=self.root)
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn('libproc', warnings[0])
+
+        pi_dir = self.root / 'pi-agent'
+        with patch('subprocess.Popen', side_effect=AssertionError), \
+                patch.dict(os.environ, {'PI_CODING_AGENT_DIR': str(pi_dir)}), \
+                patch('liteorche.runtime._path_writable',
+                      side_effect=lambda p: str(p) != str(pi_dir)):
+            if sys.platform == 'darwin':
+                with patch('liteorche.watch._mac_start_time', return_value=object()):
+                    warnings = preflight_environment({'my-pi': {'provider': 'pi'}},
+                                                     home=self.root)
+            else:
+                warnings = preflight_environment({'my-pi': {'provider': 'pi'}},
+                                                 home=self.root)
+        self.assertTrue(any('Pi agent directory is not writable' in w for w in warnings))
+        self.assertTrue(any(str(pi_dir) in w for w in warnings))
+
+    def test_watch_expired_waiting_does_not_keep_old_failed_visible(self):
+        import datetime
+        from liteorche import watch as watch_mod
+        from liteorche.runtime import FAILED
+
+        now = datetime.datetime(2026, 12, 29, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        started = now - datetime.timedelta(minutes=1)
+        expired = (now - datetime.timedelta(seconds=watch_mod.WAITING_EXPIRE_SECONDS + 10)).isoformat()
+
+        waiting = WorkerStore(self.root, 'run-old', 'w-wait')
+        waiting.write_state({'status': RETRY_WITH_APPROVAL, 'ended_at': expired})
+        failed = WorkerStore(self.root, 'run-old', 'w-fail')
+        failed.write_state({'status': FAILED, 'ended_at': expired})
+
+        rows = watch_mod.collect(self.root, started, now)
+        self.assertEqual(rows, [])
+
 
 if __name__ == '__main__':
     unittest.main()

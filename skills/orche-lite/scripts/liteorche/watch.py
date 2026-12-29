@@ -18,6 +18,7 @@ from .supervisor import process_start_time
 
 REFRESH_SECONDS = 2
 KEEP_SECONDS = 300
+WAITING_EXPIRE_SECONDS = 1800
 _STATE_BYTES = 4 * 1024 * 1024
 _TAIL_BYTES = 64 * 1024
 
@@ -253,11 +254,19 @@ def _worker(worker_dir):
     if label not in _ORDER:
         return None
     return dict(dir=worker_dir, state=state, label=label, attempt=attempt,
+                archived=(worker_dir / 'archived.json').exists(),
                 started=_time(state.get('started_at')),
                 ended=_time(state.get('ended_at')) or _time(state.get('updated_at')))
 
 
-def collect(root, watch_started, now):
+def _waiting_expired(worker, now):
+    return (worker['label'] == 'waiting'
+            and _text(worker['state'].get('status')) in (rt.RETRY_WITH_APPROVAL, rt.WAITING_INPUT)
+            and worker['ended'] is not None
+            and (now - worker['ended']).total_seconds() > WAITING_EXPIRE_SECONDS)
+
+
+def collect(root, watch_started, now, *, show_all=False):
     """Visible workers, most urgent first."""
     rows = []
     try:
@@ -270,16 +279,26 @@ def collect(root, watch_started, now):
         except OSError:
             continue
         workers = [worker for worker in map(_worker, directories) if worker]
-        live = any(w['label'] in ('starting', 'running', 'waiting') for w in workers)
-        ends = [w['ended'] for w in workers if w['ended']]
+        active = [w for w in workers if show_all or not w['archived'] or w['label'] in ('starting', 'running')]
+        live = any(w['label'] in ('starting', 'running')
+                   or (w['label'] == 'waiting' and not _waiting_expired(w, now))
+                   for w in active)
+        ends = [w['ended'] for w in active if w['ended']]
         old_run = not live and (not ends or max(ends) < watch_started)
         for worker in workers:
             label, ended = worker['label'], worker['ended']
             age = (now - ended).total_seconds() if ended else None
-            if label == 'done' and (age is None or age > KEEP_SECONDS):
-                continue
-            if label in ('failed', 'crashed', 'cancelled') and old_run:
-                continue
+            if not show_all:
+                if worker['archived'] and label not in ('starting', 'running'):
+                    continue
+                if label == 'done' and (age is None or age > KEEP_SECONDS):
+                    continue
+                if label == 'stale' and (old_run or (age is not None and age > KEEP_SECONDS)):
+                    continue
+                if _waiting_expired(worker, now):
+                    continue
+                if label in ('failed', 'crashed', 'cancelled') and old_run:
+                    continue
             rows.append(worker)
     rows.sort(key=lambda w: (_ORDER.index(w['label']),
                              w['started'].timestamp() if w['started'] else 0, str(w['dir'])))
@@ -295,7 +314,11 @@ def collect(root, watch_started, now):
         model = _text(launch.get('model'))
         if name == provider and model:
             name = provider + '/' + model
-        end = row['ended'] if row['label'] not in ('starting', 'running', 'waiting') else now
+        raw_status = _text(row['state'].get('status'))
+        if raw_status in (rt.RETRY_WITH_APPROVAL, rt.WAITING_INPUT) and row['ended']:
+            end = row['ended']
+        else:
+            end = row['ended'] if row['label'] not in ('starting', 'running', 'waiting') else now
         elapsed = '--:--'
         if row['started'] and end:
             elapsed = '%02d:%02d' % divmod(max(0, int((end - row['started']).total_seconds())), 60)
@@ -363,7 +386,7 @@ def _clear_console():
     kernel.SetConsoleCursorPosition(handle, origin)
 
 
-def watch(once=False):
+def watch(once=False, show_all=False):
     try:
         # Legacy console code pages cannot print every file name.
         if hasattr(sys.stdout, 'reconfigure'):
@@ -376,7 +399,8 @@ def watch(once=False):
             sys.stdout.write('\x1b[2J')
         while True:
             size = shutil.get_terminal_size((100, 24))
-            rows = collect(root, started, datetime.datetime.now(datetime.timezone.utc))
+            rows = collect(root, started, datetime.datetime.now(datetime.timezone.utc),
+                           show_all=show_all)
             # One column spare, so a full line never wraps in Windows consoles.
             lines = render(rows, max(20, (size.columns or 100) - 1),
                            None if once else (size.lines or 24) - 1)

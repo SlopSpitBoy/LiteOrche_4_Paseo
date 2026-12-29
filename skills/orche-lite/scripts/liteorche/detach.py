@@ -8,6 +8,7 @@ reads them.
 
 import argparse
 from contextlib import contextmanager
+import datetime
 import hashlib
 import json
 import math
@@ -27,6 +28,7 @@ if __name__ == '__main__':  # started by path, like the worker supervisor
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from liteorche import api, orchestration as engine, runtime as rt, steer, wake  # noqa: E402
+from liteorche import watch as worker_watch  # noqa: E402
 from liteorche.git_checks import git, git_root, in_git_repo  # noqa: E402
 from liteorche.platform_compat import (  # noqa: E402
     acquire_lock, atomic_write_json, detached_popen, is_locked, terminate_process_tree)
@@ -39,6 +41,7 @@ DUPLICATE_EXIT = 75
 LIVE_STEPS = ('launching', 'RUNNING', 'NEEDS_INPUT', 'checking', 'VERIFYING', 'VERIFY_PENDING')
 ARGUMENTS = ('plan', 'spec', 'state', 'run_id', 'notify_agent', 'max_parallel', 'timeout')
 PATHS = ('plan', 'spec', 'state')
+RECENT_LIMIT = 10
 
 
 def record_path(state):
@@ -86,7 +89,10 @@ def _busy_inner(command, state):
 def command_line(*args):
     """A command that works for this installation."""
     helper = Path(__file__).resolve().parents[1] / 'orche_helper.py'
-    if helper.is_file() and Path(sys.argv[0]).stem != 'liteorche':
+    name = Path(sys.argv[0]).stem
+    if name == 'orche':
+        parts = ['orche']
+    elif helper.is_file() and name != 'liteorche':
         parts = ['python' if os.name == 'nt' else 'python3', str(helper)]
     else:
         parts = ['liteorche']
@@ -163,6 +169,32 @@ def _read_json(path):
         except (OSError, ValueError):
             time.sleep(.02 * (attempt + 1))
     return None
+
+
+def _recent_file():
+    return rt.runtime_root() / 'recent_states.json'
+
+
+def recent_states():
+    """Read the most recently started detached states, newest first."""
+    try:
+        values = json.loads(_recent_file().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(Path(value) for value in values
+                              if isinstance(value, str) and Path(value).is_absolute()))[:RECENT_LIMIT]
+
+
+def _remember_state(state):
+    try:
+        path = _recent_file()
+        with acquire_lock(path.with_suffix('.lock'), blocking=True):
+            states = [state] + [old for old in recent_states() if old != state]
+            atomic_write_json(path, [str(item) for item in states[:RECENT_LIMIT]])
+    except OSError:
+        pass  # The run is already started; an unavailable index is not fatal.
 
 
 # Starting
@@ -247,6 +279,7 @@ def start(args):
         raise api.LiteOrcheError(
             'The background run did not start.' + (' ' + output[-1500:] if output else ''),
             code='detach_failed', exit_code=1)
+    _remember_state(state)
     return dict(detached=True, status='running', state_path=str(state), log=str(log),
                 status_command=status_command(state))
 
@@ -572,7 +605,54 @@ def format_status(result):
     return '\n'.join(lines)  # never cut: each request line already points to its full text
 
 
+def overview(redact=False):
+    runs = []
+    for state in recent_states():
+        try:
+            if not record_path(state).is_file():
+                continue
+            run = snapshot(state, redact=redact)
+            if isinstance(run['status'], str):
+                runs.append(run)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue  # Missing or unreadable records should not hide other runs.
+    now = datetime.datetime.now(datetime.timezone.utc)
+    workers = []
+    for row in worker_watch.collect(rt.runtime_root(), now, now):
+        directory = row['dir']
+        worker = dict(worker_id=directory.name, run_id=directory.parents[1].name,
+                      status=row['label'], name=row['name'], step=row['step'],
+                      elapsed=row['elapsed'], action=row['action'])
+        if redact:
+            worker = api._redact_result(worker, api._secrets(os.environ, *api._saved_envs(directory)))
+        workers.append(worker)
+    return dict(mode='overview', runs=runs, workers=workers)
+
+
+def format_overview(data):
+    def line(*values):
+        return ' | '.join(worker_watch._clean(value) for value in values)
+
+    lines = []
+    if data['runs']:
+        lines.append('RUNS (active/recent):')
+        for run in data['runs']:
+            steps = run['steps']
+            done = sum(step['status'] == 'DONE' for step in steps)
+            lines.append(line('STATUS: ' + run['status'], run['command'] or '-',
+                              f'{done}/{len(steps)}', run['state_path']))
+    if data['workers']:
+        lines.append('WORKERS (active/waiting/recent):')
+        for worker in data['workers']:
+            lines.append(line(worker['status'], worker['worker_id'], worker['name'],
+                              worker['step'], worker['elapsed'], worker['action']).rstrip(' |'))
+    return '\n'.join(lines) if lines else 'STATUS: idle (no active or recent runs)'
+
+
 def cmd_status(args):
+    if args.state is None:
+        print(format_overview(overview()))
+        return
     result = watch(args.state, args.wait, args.request, wakeable=args.wake)
     if result.get('wake') == 'early':
         print('STATUS: running | still running\nNEXT: ' + WOKE)
@@ -583,6 +663,8 @@ def cmd_status(args):
 
 
 def json_status(args):
+    if args.state is None:
+        return 0, overview(redact=True), None
     return 0, watch(args.state, args.wait, args.request, redact=True, wakeable=args.wake), None
 
 

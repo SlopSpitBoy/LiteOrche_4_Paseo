@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 try:
     from .platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
-                                  redact_literal as _redact, resolve_safe_executable,
+                                  redact_literal as _redact, resolve_safe_executable, merge_env,
                                   secret_values as _secret_values, terminate_process_tree)
     from .runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
@@ -33,7 +33,7 @@ try:
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from liteorche.platform_compat import (acquire_lock, clean_env, detached_popen, detached_popen_kwargs,
-                                           redact_literal as _redact, resolve_safe_executable,
+                                           redact_literal as _redact, resolve_safe_executable, merge_env,
                                            secret_values as _secret_values, terminate_process_tree)
     from liteorche.runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
@@ -69,13 +69,35 @@ def process_start_time(pid):
             finally:
                 kernel.CloseHandle(handle)
             return None
-        result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
-                                capture_output=True, text=True, check=True, timeout=2,
-                                env={'LC_ALL': 'C', 'TZ': 'UTC'})
-        stamp = result.stdout.strip()
-        datetime.strptime(stamp, '%a %b %d %H:%M:%S %Y')
-        return stamp
+        try:
+            result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='],
+                                    capture_output=True, text=True, check=True, timeout=2,
+                                    env={'LC_ALL': 'C', 'TZ': 'UTC'})
+            stamp = result.stdout.strip()
+            datetime.strptime(stamp, '%a %b %d %H:%M:%S %Y')
+            return stamp
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if sys.platform != 'darwin':
+                raise
+            return _libproc_start_time(pid)
     except (OSError, ValueError, IndexError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _libproc_start_time(pid):
+    """macOS fallback in the ``ps lstart`` form, for when ``ps`` cannot run."""
+    try:
+        import ctypes
+        info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+        libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+        if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) != len(info):
+            return None
+        seconds = ctypes.c_uint64.from_buffer(info, 120).value  # pbi_start_tvsec
+        started = datetime.fromtimestamp(seconds, timezone.utc)
+        # ps pads the day with a space, and saved tokens are compared as text.
+        return '%s %2d %s' % (started.strftime('%a %b'), started.day,
+                              started.strftime('%H:%M:%S %Y'))
+    except (ImportError, OSError, AttributeError, ValueError, OverflowError):
         return None
 
 
@@ -140,6 +162,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
     """Run one worker attempt under the worker lock and return the final state."""
     overrides = {key: str(value) for key, value in (profile_env or {}).items()}
     secrets = _secret_values(overrides)
+    error_secrets = _secret_values(merge_env(os.environ, overrides))
     lock = acquire_lock(store.lock_path)
     proc = None
     stdout_thread = None
@@ -206,7 +229,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         completed = threading.Event()
         approval_scope = getattr(capabilities, 'approval_scope', 'none')
 
-        shared = {'session_id': None, 'last_message': None, 'usage': None, 'stderr': []}
+        shared = {'session_id': None, 'last_message': None, 'usage': None, 'stderr': [],
+                  'non_json': [], 'last_error': None}
         shared_lock = threading.Lock()
         event_lock = threading.Lock()
         perm_queue = queue.Queue()
@@ -254,11 +278,20 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                             'ts': _now(),
                         })
                         continue
+                    text_line = line.strip()
+                    if not events and text_line and not text_line.startswith('{'):
+                        with shared_lock:
+                            if len(shared['non_json']) < 20:
+                                # Redact first: cutting could split a secret.
+                                shared['non_json'].append(_redact(text_line, error_secrets)[:300])
                     for event in events:
                         event_dict = _event_to_dict(event)
                         raw_data = event_dict['data']
                         data = append_event(event_dict) or {}
                         etype = event_dict.get('type')
+                        if etype == 'ERROR' and data.get('message'):
+                            with shared_lock:
+                                shared['last_error'] = str(data['message'])
                         if etype == 'SESSION_STARTED':
                             sid = raw_data.get('session_id')
                             if sid is None:
@@ -559,6 +592,21 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         })
         if final_status == RETRY_WITH_APPROVAL:
             state['approval_scope'] = approval_scope
+        if final_status in (FAILED, CRASHED):
+            with shared_lock:
+                lines = ([line for line in shared['stderr'] if line.strip()]
+                         or list(shared['non_json']))
+                last_error = shared['last_error']
+            # Redact the whole text before cutting it, so no secret is split.
+            output = _redact('\n'.join(lines), error_secrets)
+            tail = '\n'.join(output.splitlines()[-15:])[-1200:]
+            if tail:
+                append_event({'type': 'ERROR', 'data': {'reason': 'stderr', 'message': tail},
+                              'ts': _now()})
+                state['stderr_tail'] = tail
+            summary = next((line for line in reversed(output.splitlines()) if line.strip()),
+                           None) or _redact(last_error or '', error_secrets)
+            state['error'] = ' '.join(summary.split())[:300]
         final = persist()
 
         if state.get('usage') is not None:

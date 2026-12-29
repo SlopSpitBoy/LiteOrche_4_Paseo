@@ -671,3 +671,12 @@ class UsageProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsagePartialFieldsTests(unittest.TestCase):
+    def test_only_partly_known_fields_are_listed(self):
+        full = {'input_tokens': 1, 'output_tokens': 2}
+        self.assertEqual(usage_mod._build_bucket([full, {'input_tokens': 3}])['partial_fields'],
+                         ['output_tokens'])
+        self.assertNotIn('partial_fields', usage_mod._build_bucket([full, full]))
+        self.assertNotIn('partial_fields', usage_mod._build_bucket([]))

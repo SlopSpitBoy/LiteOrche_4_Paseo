@@ -49,6 +49,73 @@ class CliTests(unittest.TestCase):
         self.error = err.getvalue()
         return out.getvalue()
 
+    def test_status_overview_and_positional_state(self):
+        self.assertEqual(self.invoke('status'), 'STATUS: idle (no active or recent runs)\n')
+        detach = cli.detach
+        detach.atomic_write_json(self.state, {'steps': {'s': {'status': 'DONE'}}})
+        detach.atomic_write_json(detach.record_path(self.state),
+                                 {'status': 'completed', 'command': 'run'})
+        detach._remember_state(self.state)
+        detach._remember_state(self.root / 'gone.json')
+        self.assertIn(f'STATUS: completed | run | 1/1 | {self.state}', self.invoke('status'))
+        self.assertIn('s DONE', self.invoke('status', self.state, '-w', '0'))
+
+    def test_successful_detach_is_indexed_and_points_to_orche(self):
+        detach = cli.detach
+        self.mock(detach, '_validate')
+
+        def start_child(command, **kwargs):
+            job = json.loads(command[-1])
+            path = Path(job['args']['state'])
+            detach.atomic_write_json(detach.record_path(path),
+                                     {'launch_id': job['launch_id'], 'command': job['command'],
+                                      'status': 'completed'})
+            return Mock(poll=Mock(return_value=0))
+
+        self.mock(detach, 'detached_popen', side_effect=start_child)
+        with patch.object(sys, 'argv', ['orche']):
+            text = self.invoke('parallel', self.file, self.state, '-d')
+        self.assertIn('CHECK: orche status', text)
+        self.assertEqual(detach.recent_states(), [self.state.resolve()])
+        self.assertIn('STATUS: completed | run-parallel', self.invoke('status'))
+
+    def test_recent_detached_states_are_bounded_and_deduplicated(self):
+        paths = [self.root / f'state-{i}.json' for i in range(11)]
+        for path in paths + [paths[2]]:
+            cli.detach._remember_state(path)
+        self.assertEqual(cli.detach.recent_states(), [paths[2], *paths[:2:-1], paths[1]])
+        with patch.object(cli.detach, 'atomic_write_json', side_effect=OSError('disk')):
+            cli.detach._remember_state(paths[0])
+        self.assertNotIn(paths[0], cli.detach.recent_states())
+
+    def test_positional_batch_uses_temp_state_and_normalizes_detach(self):
+        with patch.object(cli.tempfile, 'gettempdir', return_value=str(self.root.resolve())):
+            batch = self.mock(cli.engine, 'cmd_run_batch', return_value=0)
+            text = self.invoke('batch', self.file)
+            args = batch.call_args.args[0]
+            self.assertEqual((args.cmd, args.spec, args.state.parent),
+                             ('run-batch', self.file, self.root.resolve()))
+            self.assertIn(f'STATE: {args.state}', text)
+            self.assertRegex(args.run_id, r'^r\d{14}-[0-9a-f]{4}$')
+            self.assertFalse(args.state.exists())
+            cli.detach.atomic_write_json(self.state, {'run_id': 'prior'})
+            self.invoke('batch', self.file, self.state)
+            self.assertEqual(batch.call_args.args[0].run_id, 'prior')
+            start = self.mock(cli.detach, 'cmd_detach', return_value=0)
+            self.invoke('batch', self.file, '-d')
+            self.assertEqual(start.call_args.args[0].cmd, 'run-batch')
+            self.assertEqual(batch.call_count, 2)
+
+    def test_send_accepts_inline_or_file(self):
+        send = self.mock(cli.engine, 'send')
+        for argv, message in ((('hello',), 'hello'), (('-m', 'hello'), 'hello'),
+                              (('--brief-file', self.file), 'first\nsecond\n')):
+            with self.subTest(argv=argv):
+                self.invoke('send', 'w', *argv)
+                send.assert_called_with('w', message)
+        self.invoke('send', 'w', 'one', '-m', 'two', code=2)
+        self.invoke('send', 'w', 'hello', '--brief-file', self.file, code=2)
+
     def test_module_entry(self):
         for arg in ('--help', 'run-id'):
             with self.subTest(arg=arg):
@@ -386,3 +453,119 @@ class CliTests(unittest.TestCase):
         self.assertTrue(output.endswith('Unverified: none'))
         log, = self.root.glob('orche-output-*.log')
         self.assertEqual(log.read_bytes(), text.encode())
+
+    def test_watch_hides_archived_stale_and_expired_waiting(self):
+        import datetime
+        from liteorche import watch as watch_mod
+
+        now = datetime.datetime(2026, 12, 29, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        started = now - datetime.timedelta(minutes=1)
+        old = (now - datetime.timedelta(seconds=watch_mod.WAITING_EXPIRE_SECONDS + 10)).isoformat()
+        recent = (now - datetime.timedelta(seconds=60)).isoformat()
+        begin = (now - datetime.timedelta(seconds=watch_mod.WAITING_EXPIRE_SECONDS + 70)).isoformat()
+
+        def make_worker(run_name, wid, state, archived=False):
+            wdir = self.root / 'runs' / run_name / 'workers' / wid
+            wdir.mkdir(parents=True)
+            (wdir / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+            if archived:
+                (wdir / 'archived.json').write_text('{"archived": true}', encoding='utf-8')
+            return wdir
+
+        # Expired RETRY_WITH_APPROVAL: hidden by default, shown with show_all, fixed elapsed.
+        make_worker('r1', 'w_retry_exp', {
+            'status': cli.rt.RETRY_WITH_APPROVAL, 'attempt_id': 'a1',
+            'started_at': begin, 'ended_at': old, 'provider': 'codex',
+        })
+        # Recent RETRY_WITH_APPROVAL: shown by default, fixed elapsed at ended_at.
+        make_worker('r1', 'w_retry_recent', {
+            'status': cli.rt.RETRY_WITH_APPROVAL, 'attempt_id': 'a2',
+            'started_at': (now - datetime.timedelta(seconds=120)).isoformat(),
+            'ended_at': recent, 'provider': 'codex',
+        })
+        # Stale worker older than KEEP_SECONDS: hidden by default, shown with show_all.
+        make_worker('r1', 'w_stale_old', {
+            'status': cli.rt.RUNNING, 'attempt_id': 'a3',
+            'supervisor_pid': 999999,
+            'started_at': begin,
+            'updated_at': (now - datetime.timedelta(seconds=watch_mod.KEEP_SECONDS + 10)).isoformat(),
+            'provider': 'codex',
+        })
+        # Archived failed worker: hidden by default, shown with show_all.
+        make_worker('r1', 'w_arch', {
+            'status': cli.rt.FAILED, 'attempt_id': 'a4',
+            'started_at': recent, 'ended_at': recent, 'provider': 'codex',
+        }, archived=True)
+
+        with patch.object(watch_mod, '_supervisor_dead',
+                          side_effect=lambda s: s.get('supervisor_pid') == 999999):
+            default_rows = watch_mod.collect(self.root, started, now)
+            all_rows = watch_mod.collect(self.root, started, now, show_all=True)
+
+        self.assertEqual([r['dir'].name for r in default_rows], ['w_retry_recent'])
+        self.assertEqual(default_rows[0]['elapsed'], '01:00')
+        all_by_name = {r['dir'].name: r for r in all_rows}
+        self.assertEqual(set(all_by_name), {'w_retry_exp', 'w_retry_recent', 'w_stale_old', 'w_arch'})
+        self.assertEqual(all_by_name['w_retry_exp']['elapsed'], '01:00')
+
+        with patch.object(cli, 'watch', return_value=0) as watch_fn:
+            self.invoke('watch', '-1', '-a')
+            watch_fn.assert_called_once_with(True, show_all=True)
+
+    def test_cleanup_without_run_id_skips_live_workers(self):
+        import datetime
+        from liteorche.platform_compat import acquire_lock
+
+        def make_store(run_name, wid, state):
+            store = cli.rt.WorkerStore(self.root, run_name, wid)
+            store.write_state(state)
+            return store
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        fresh = (now - datetime.timedelta(minutes=5)).isoformat()
+        expired = (now - datetime.timedelta(seconds=cli.WAITING_EXPIRE_SECONDS + 10)).isoformat()
+
+        stale = make_store('r1', 'w_stale', {'status': cli.rt.RUNNING, 'supervisor_pid': 999999})
+        retry_unknown = make_store('r1', 'w_retry', {'status': cli.rt.RETRY_WITH_APPROVAL})
+        retry_fresh = make_store('r1', 'w_retry_fresh', {
+            'status': cli.rt.RETRY_WITH_APPROVAL, 'ended_at': fresh,
+        })
+        retry_exp = make_store('r1', 'w_retry_exp', {
+            'status': cli.rt.RETRY_WITH_APPROVAL, 'ended_at': expired,
+        })
+        done = make_store('r2', 'w_done', {'status': cli.rt.COMPLETED})
+        live = make_store('r2', 'w_live', {'status': cli.rt.RUNNING, 'supervisor_pid': os.getpid()})
+        locked = make_store('r2', 'w_locked', {'status': cli.rt.FAILED})
+
+        with acquire_lock(live.lock_path), acquire_lock(locked.lock_path), \
+                patch.object(cli, '_supervisor_dead',
+                             side_effect=lambda s: s.get('supervisor_pid') == 999999):
+            out = self.invoke('cleanup')
+
+        self.assertEqual(
+            out.strip(),
+            'ARCHIVED: 3 SKIPPED_NON_IDLE: w_retry(RETRY_WITH_APPROVAL), '
+            'w_retry_fresh(RETRY_WITH_APPROVAL), w_live(RUNNING), w_locked(FAILED)',
+        )
+        self.assertTrue((stale.worker_dir / 'archived.json').exists())
+        self.assertTrue((retry_exp.worker_dir / 'archived.json').exists())
+        self.assertTrue((done.worker_dir / 'archived.json').exists())
+        self.assertFalse((retry_unknown.worker_dir / 'archived.json').exists())
+        self.assertFalse((retry_fresh.worker_dir / 'archived.json').exists())
+        self.assertFalse((live.worker_dir / 'archived.json').exists())
+        self.assertFalse((locked.worker_dir / 'archived.json').exists())
+
+    def test_cleanup_without_run_id_skips_held_dispatch_lock(self):
+        from liteorche.platform_compat import acquire_lock
+
+        done_busy = cli.rt.WorkerStore(self.root, 'r1', 'w_busy')
+        done_busy.write_state({'status': cli.rt.COMPLETED})
+        done_free = cli.rt.WorkerStore(self.root, 'r1', 'w_free')
+        done_free.write_state({'status': cli.rt.COMPLETED})
+
+        with acquire_lock(done_busy.worker_dir / 'dispatch.lock'):
+            out = self.invoke('cleanup')
+
+        self.assertEqual(out.strip(), 'ARCHIVED: 1 SKIPPED_NON_IDLE: w_busy(COMPLETED)')
+        self.assertFalse((done_busy.worker_dir / 'archived.json').exists())
+        self.assertTrue((done_free.worker_dir / 'archived.json').exists())

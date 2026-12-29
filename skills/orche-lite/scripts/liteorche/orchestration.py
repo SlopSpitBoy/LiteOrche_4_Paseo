@@ -144,6 +144,10 @@ def start(store, data, env=None, deadline=None):
         raise error
 
 
+VERIFY_NOTE = ("The engine runs the verification command itself, so "
+               "'Verification: skipped' is allowed if you ran no extra check.")
+
+
 class _FixPermissionsChanged(Exception):
     """Raised only before a fix attempt has been saved or launched."""
 
@@ -151,6 +155,16 @@ class _FixPermissionsChanged(Exception):
 def _short_context(usage, provider=None):
     if not isinstance(usage, dict):
         return False
+    last = usage.get('usage') if provider == 'pi' else None
+    if isinstance(last, dict):
+        # Pi's flat counts add up every turn; only the last one shows the context.
+        total = last.get('totalTokens')
+        if type(total) is int:
+            return 0 < total <= 32000
+        counts = [last[k] for k in ('input', 'output', 'cacheRead', 'cacheWrite')
+                  if type(last.get(k)) is int]
+        if counts:
+            return all(n >= 0 for n in counts) and 0 < sum(counts) <= 32000
     if usage.get('total_tokens') is not None:
         counts = [usage['total_tokens']]
     elif provider == 'codex':
@@ -801,7 +815,7 @@ def assign_step_id(text, tag):
     return "\n".join(lines)
 
 
-def matches_expected(text, step_id, kind="", scrub=None):
+def matches_expected(text, step_id, kind="", scrub=None, *, allow_skipped=False):
     if not text:
         return False, "empty reply (no assistant message after last user message)"
     lines = clean_lines(text)
@@ -831,7 +845,8 @@ def matches_expected(text, step_id, kind="", scrub=None):
         token = checks[0].removesuffix(".").strip()
         if token not in {"통과", "실패", "미실행", "pass", "fail", "skipped"}:
             return False, "invalid verification token"
-        if status in ("완료", "done") and token not in ("통과", "pass"):
+        passing = ("통과", "pass") + (("미실행", "skipped") if allow_skipped else ())
+        if status in ("완료", "done") and token not in passing:
             return False, "status done requires passing verification"
     return True, ""
 
@@ -1349,7 +1364,7 @@ class Run:
             _emit(sink, text)
         return text
 
-    def write_brief(self, tag, brief, kind="impl"):
+    def write_brief(self, tag, brief, kind="impl", *, has_verify=False):
         text = brief.strip()
         # Quoted replies may carry other markers, so look for this phase's own.
         if not re.search(rf"(?m)^[ \t>*`-]*\[STEP_ID: {re.escape(tag)}\]", text):
@@ -1367,6 +1382,8 @@ class Run:
                 f"\n\nReply in <= 8 lines:\nID: {tag}\nStatus: pass | needs-fix\n"
                 "Findings: <critical bugs/regressions only, max 5, 1 line each>"
             )
+        if has_verify and kind == "impl":
+            text += "\n\n" + VERIFY_NOTE
         text += (
             f'\n\nUse {tag} as the only ID in your reply, on the "ID:" line; '
             "it overrides any other reply ID shown above."
@@ -1403,7 +1420,9 @@ class Run:
                            mode=None, thinking=None, reuse=None):
         spec = dict(step_id=tag, title=title, provider=provider, cwd=str(self.cwd), kind=kind,
                     mode=mode, thinking=thinking, read_only=kind == 'review' or step.get('read_only', False))
-        prompt = self.write_brief(tag, brief, kind).read_text(encoding='utf-8')
+        prompt = self.write_brief(
+            tag, brief, kind,
+            has_verify=step.get('verify_cmd') is not None).read_text(encoding='utf-8')
         key = 'agent_id' if phase == 'impl' else phase + '_agent_id'
         return dispatch(self.run_id, spec, prompt, row, self.save, reuse, key, phase,
                         env=self._child_env(step.get("env")), **self._dispatch_kwargs())
@@ -1482,7 +1501,9 @@ class Run:
         if state['status'] in INPUT:
             raise RunError(permission_summary(store, state, self.scrub), status='NEEDS_INPUT')
         if state['status'] != rt.COMPLETED:
-            raise RunError(f"{tag} worker status: {state['status']}")
+            detail = self.scrub(state.get('error') or '', mask_trailing=True)
+            raise RunError(f"{tag} worker status: {state['status']}"
+                           + (f": {detail}" if detail else ""))
 
     def _wait_steerable(self, step, row, store, tag, timeout):
         """Wait for an implementation worker, delivering ``steer`` requests."""
@@ -1611,7 +1632,7 @@ class Run:
             "",
             "New instruction (it overrides earlier instructions where they differ):",
             assign_step_id(record['message'], sid),
-        ])).read_text(encoding='utf-8')
+        ]), has_verify=step.get('verify_cmd') is not None).read_text(encoding='utf-8')
         new = secrets.token_hex(12)
         env = previous.get('env')
         permissions = previous.get('permissions') or {}
@@ -1825,7 +1846,8 @@ class Run:
         agent_id = row['fix_agent_id']
         self.wait_worker(row, fix_id, step['timeout'])
         reply = extract_reply(agent_id, 60, **self._rt_kwargs())
-        ok, reason = matches_expected(reply, fix_id, "impl", self.scrub)
+        ok, reason = matches_expected(reply, fix_id, "impl", self.scrub,
+                                      allow_skipped=step.get("verify_cmd") is not None)
         if not ok:
             raise RunError(f"{sid} invalid fix reply: {reason}")
         status_line = next(
@@ -1947,6 +1969,8 @@ class Run:
         phase = row.get("phase", "impl")
         if row.get("verify_started") == phase:  # it may still be running
             raise RunError(f"{sid} verify_cmd interrupted; refusing to rerun")
+        if row.get("verify_done_phase") == phase and row.get("verify_rc") == 0:
+            return
         env = self._child_env(step.get("env"))
         row["verify_started"] = phase
         self.save()
@@ -1955,6 +1979,8 @@ class Run:
         self.verify_outputs[sid] = output
         output = self.scrub(output)
         row["verify_rc"] = rc
+        if rc == 0:
+            row["verify_done_phase"] = phase
         self.save()
         if rc != 0:
             raise RunError(
@@ -1993,7 +2019,8 @@ class Run:
             row['agent_id'] = row.get('worker_id') or row['agent_id']
             self.wait_worker(row, sid, step['timeout'], step=step)
             reply = extract_reply(row["agent_id"], 60, **self._rt_kwargs())
-            ok, reason = matches_expected(reply, sid, "impl", self.scrub)
+            ok, reason = matches_expected(reply, sid, "impl", self.scrub,
+                                          allow_skipped=step.get("verify_cmd") is not None)
             if not ok:
                 raise RunError(f"{sid} invalid worker reply: {reason}")
             status_line = next(

@@ -837,5 +837,45 @@ print(json.dumps({'kind': 'permission', 'request_id': 'p1',
                 pass
 
 
+class FailureOutputTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = WorkerStore(self.root, 'run-1', 'worker-1')
+
+    def _run(self, code, adapter):
+        return run_supervisor(self.store, adapter, [sys.executable, '-c', code], None,
+                              str(self.root), 'a1', poll_interval=0.02)
+
+    def test_stderr_is_saved_with_inherited_env_secret_hidden(self):
+        secret = 'inherited-secret-value'
+        code = ("import os, sys; sys.stderr.write('boom ' + os.environ['API_TOKEN'] "
+                "+ chr(10)); sys.exit(1)")
+        with patch.dict(os.environ, {'API_TOKEN': secret}):
+            state = self._run(code, FakeAdapter())
+        self.assertEqual(state['status'], FAILED)
+        self.assertEqual(state['error'], 'boom [REDACTED]')
+        self.assertEqual(state['stderr_tail'], 'boom [REDACTED]')
+        saved = self.store.events_path.read_text(encoding='utf-8')
+        self.assertIn('"reason": "stderr"', saved)
+        self.assertNotIn(secret, saved + json.dumps(state))
+
+    def test_non_json_stdout_explains_failure_without_stderr(self):
+        class Quiet(FakeAdapter):
+            def parse_line(self, line):
+                return []
+        state = self._run("import sys; print('plain failure'); sys.exit(1)", Quiet())
+        self.assertEqual(state['error'], 'plain failure')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS only')
+    def test_start_time_falls_back_to_libproc(self):
+        expected = process_start_time(os.getpid())
+        with patch('liteorche.supervisor.subprocess.run', side_effect=PermissionError):
+            self.assertIsNotNone(process_start_time(os.getpid()))
+            if expected is not None:
+                self.assertEqual(process_start_time(os.getpid()), expected)
+
+
 if __name__ == '__main__':
     unittest.main()

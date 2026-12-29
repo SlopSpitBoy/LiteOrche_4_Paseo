@@ -12,6 +12,7 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
+orche = "liteorche.cli:main"
 liteorche = "liteorche.cli:main"
 
 [tool.setuptools.packages.find]

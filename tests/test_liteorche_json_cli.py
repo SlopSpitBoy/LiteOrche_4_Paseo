@@ -96,6 +96,58 @@ class JsonCliTests(unittest.TestCase):
         self.assertEqual(data['error'] is None, code == 0)
         return data
 
+    def test_status_overview_json_redacts_recent_runs_and_workers(self):
+        expected = {'mode': 'overview', 'runs': [], 'workers': []}
+        self.assertEqual(self.invoke('status', '--json')['result'], expected)
+        secret = 'example-private-value'
+        state = self.root / 'state.json'
+        detach = cli.detach
+        detach.atomic_write_json(state, {'steps': {'s': {'status': 'FAILED', 'error': secret}}})
+        detach.atomic_write_json(detach.record_path(state), {'status': 'failed', 'command': 'run'})
+        detach._remember_state(state)
+        self.worker(cli.rt.RUNNING, provider=secret)
+        with patch.dict(os.environ, API_TOKEN=secret):
+            data = self.invoke('status', '--json')['result']
+        self.assertEqual(data['mode'], 'overview')
+        self.assertEqual(data['runs'][0]['steps'][0]['status'], 'FAILED')
+        self.assertEqual(data['workers'][0]['worker_id'], 'w')
+        self.assertNotIn(secret, json.dumps(data))
+
+    def test_positional_ask_and_debate_generate_run_ids(self):
+        ask = self.mock(cli.api, 'ask', return_value={'status': cli.rt.COMPLETED,
+                                                     'timed_out': False, 'reply': 'ok'})
+        debate = self.mock(cli.api, 'debate', return_value={'rounds': []})
+        for name, provider, handler in (('ask', 'codex', ask),
+                                         ('debate', 'codex,claude', debate)):
+            with self.subTest(name=name):
+                self.invoke(name, provider, 'question?', '-t', 'low', '--json')
+                self.assertEqual(handler.call_args.args[0], 'question?')
+                self.assertEqual(handler.call_args.kwargs['thinking'], 'low')
+                self.assertRegex(handler.call_args.kwargs['run_id'], r'^r\d{14}-[0-9a-f]{4}$')
+        ask.assert_called_once()
+        self.assertEqual(ask.call_args.kwargs['provider'], 'codex')
+        self.assertEqual(debate.call_args.args[1], 'codex,claude')
+        error = self.invoke('ask', 'codex', 'question?', '-p', 'claude', '--json', code=2)
+        self.assertEqual(error['error']['code'], 'invalid_request')
+        self.invoke('ask', '-p', 'codex', '-q', 'question?', '--json')
+
+    def test_short_approve_discovers_pending_ids(self):
+        approve = self.mock(cli.api, 'approve', return_value={'approved': True})
+        error = self.invoke('approve', 'w', 'allow', '--json', code=2)
+        self.assertEqual(error['error']['code'], 'invalid_request')
+        self.pending({})
+        self.invoke('approve', 'w', 'allow', '--json')
+        approve.assert_called_once_with('w', 'a', 'p', 'allow', None)
+        self.invoke('approve', 'w', 'allow', '--attempt-id', 'other', '--json', code=2)
+        approve.assert_called_once()
+
+    def test_steer_accepts_short_message_flag(self):
+        state = self.root / 'state.json'
+        steer = self.mock(cli.steer, 'request_steer', return_value={'delivery': 'queued'})
+        result = self.invoke('steer', str(state), '-m', 'new instruction', '--json')['result']
+        self.assertEqual(result, {'delivery': 'queued'})
+        steer.assert_called_once_with(state, 'new instruction', None)
+
     def test_inspect_and_wait_states(self):
         self.worker(cli.rt.COMPLETED)
         for command in ('inspect', 'wait'):

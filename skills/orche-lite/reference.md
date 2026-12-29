@@ -4,11 +4,18 @@ Read only the section you need. All rules in [SKILL.md](SKILL.md) still apply.
 
 ## Setup
 
-- Start with `init --dry-run`. Summarize detected CLIs and proposed changes without exposing credentials or raw configuration. If none are detected, ask which CLI the user wants to connect. Do not install anything automatically.
+- Start with `orche init -n` (or `init --dry-run` via `liteorche` or the helper script). Summarize detected CLIs and proposed changes without exposing credentials or raw configuration. If none are detected, ask which CLI the user wants to connect. Do not install anything automatically.
 - Keep existing permissions unless asked to change them. If unset, explain `ask` (pause for risky commands), `auto` (allow routine commands) and `bypass` (even destructive commands may run unconfirmed). These controls vary by provider; they do not govern Pi or generic CLIs, and both `ask` and `auto` default to unapproved command execution (`auto`) on `agy` and the workspace sandbox on `codex`. Let the user choose.
 - Only with consent, run `init` or `init --permissions CHOICE`. Add `--workflow` only if requested. Run `doctor` and report what was detected, what remains unverified and any next step. Local authentication hints do not prove that login works. For setup alone, stop here. `doctor --smoke --profile NAME` sends a provider request, spends tokens and needs separate explicit approval.
 - Optionally limit MCP tools for implementation workers via global profile `args`: Claude `--strict-mcp-config` or Pi `--no-mcp`. Keep project rule files enabled.
 - Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`.
+
+## Short CLI forms
+
+- `orche status` shows recent detached runs and visible workers. Use `orche status STATE -w 270` for one run, or `orche watch -1` for one worker snapshot (`-a` to include hidden workers).
+- `orche run PLAN -n` and `orche parallel PLAN -n` preview a plan. Use `-d` instead to detach after approval. `orche batch SPEC -d` starts a background batch. Without `STATE`, the CLI reports a temporary state path; reuse that path to resume the same run.
+- `orche ask PROFILE "Question?"` and `orche debate PROFILE1,PROFILE2 "Question?"` generate a run ID when omitted. `orche steer STATE -m "New direction"` accepts inline text. After the user approves a pending request, `orche approve WORKER allow` uses its attempt and request IDs.
+- `orche merge STATE` and `orche clean STATE` preview changes. Long flags and existing `--json` forms still work.
 
 ## Usage limits
 

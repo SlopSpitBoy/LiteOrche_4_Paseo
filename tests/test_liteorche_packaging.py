@@ -77,7 +77,8 @@ class PyprojectTests(unittest.TestCase):
 
     def test_entry_point_and_package_discovery(self):
         scripts = self.sections['project.scripts']
-        self.assertEqual(parse_string(scripts['liteorche']), 'liteorche.cli:main')
+        for name in ('orche', 'liteorche'):
+            self.assertEqual(parse_string(scripts[name]), 'liteorche.cli:main')
         find = self.sections['tool.setuptools.packages.find']
         self.assertEqual(parse_list(find['where']), ['skills/orche-lite/scripts'])
         self.assertEqual(parse_list(find['include']), ['liteorche*'])
@@ -182,20 +183,21 @@ class InstallSmokeTests(unittest.TestCase):
 
     def assert_installed_cli(self, venv, python, editable=False):
         env = self.installed_env()
-        script = venv / ('Scripts' if os.name == 'nt' else 'bin') / 'liteorche'
-        if os.name == 'nt':
-            script = venv / 'Scripts' / 'liteorche.exe'
+        for name in ('orche', 'liteorche'):
+            with self.subTest(name=name):
+                script = (venv / 'Scripts' / (name + '.exe') if os.name == 'nt'
+                          else venv / 'bin' / name)
+                result = subprocess.run([str(script), '--help'], cwd=str(self.outside),
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('doctor', result.stdout)
 
-        result = subprocess.run([str(script), '--help'], cwd=str(self.outside),
-                                env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('doctor', result.stdout)
-
-        result = subprocess.run([str(script), 'doctor'], cwd=str(self.outside),
-                                env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('Profiles: none', result.stdout)
-        self.assertIn('CLI / authentication hints', result.stdout)
+                result = subprocess.run([str(script), 'doctor'], cwd=str(self.outside),
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('Profiles: none', result.stdout)
+                self.assertIn('CLI / authentication hints', result.stdout)
+                self.assertIn(f'{name} init --permissions CHOICE', result.stdout)
 
         code = (
             'import liteorche\n'

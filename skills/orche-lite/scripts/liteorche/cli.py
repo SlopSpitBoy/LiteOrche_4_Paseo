@@ -16,7 +16,7 @@ from . import api, detach, orchestration as engine, profiles, runtime as rt, ste
 from .api import build_ask_prompt, parse_iso_utc
 from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
-from .watch import watch
+from .watch import WAITING_EXPIRE_SECONDS, _supervisor_dead, _time, watch
 from .platform_compat import resolve_safe_executable
 
 
@@ -131,6 +131,13 @@ def cmd_doctor(args):
     print('Permissions:', profiles.load_permissions()
           or 'unset; set with: ' + permissions_hint())
     print(NO_PERMISSION_SWITCH)
+    env_warnings = rt.preflight_environment(roster)
+    if env_warnings:
+        print('Environment warnings:')
+        for warning in env_warnings:
+            print('  ' + warning)
+    else:
+        print('Environment: OK')
     if not roster:
         print('Profiles: none. Run init or add a profile to profiles.json.')
         if detected:
@@ -205,7 +212,10 @@ def cmd_launch(args):
 
 
 def cmd_send(args):
-    engine.send(args.agent_id, args.brief_file.read_text(encoding='utf-8'))
+    message = getattr(args, 'message', None)
+    if message is None:
+        message = args.brief_file.read_text(encoding='utf-8')
+    engine.send(args.agent_id, message)
 
 
 def print_inspection(result):
@@ -252,13 +262,32 @@ def cmd_wait(args):
         return code
 
 
+def approval_ids(args):
+    if args.attempt_id is not None and args.request_id is not None:
+        return args.attempt_id, args.request_id
+    try:
+        pending = api.inspect(args.agent_id, redact_output=False).get('pending')
+    except api.LiteOrcheError:
+        pending = None
+    if not pending or not pending.get('attempt_id') or not pending.get('request_id'):
+        raise ValueError('No pending approval with both an attempt and a request ID')
+    for name in ('attempt_id', 'request_id'):
+        explicit = getattr(args, name)
+        if explicit is not None and explicit != pending[name]:
+            raise ValueError(f"--{name.replace('_', '-')} does not match the pending approval")
+    return pending['attempt_id'], pending['request_id']
+
+
 def cmd_approve(args):
-    api.approve(args.agent_id, args.attempt_id, args.request_id,
+    attempt_id, request_id = approval_ids(args)
+    api.approve(args.agent_id, attempt_id, request_id,
                 args.decision, args.sandbox, out=sys.stdout, redact_output=False)
 
 
 def steer_worker(args):
-    message = args.message_file.read_text(encoding='utf-8-sig')
+    message = getattr(args, 'message', None)
+    if message is None:
+        message = args.message_file.read_text(encoding='utf-8-sig')
     try:
         return steer.request_steer(args.state, message, args.step)
     except steer.Refused as exc:
@@ -294,18 +323,61 @@ def cmd_archive(args):
         print('ARCHIVED:', args.agent_id)
 
 
+def _dead_for_cleanup(state, liveness, now=None):
+    dead = _supervisor_dead(state)
+    if type(state.get('supervisor_pid')) is int and not dead:
+        return False
+    if liveness in (rt.STARTING, rt.RUNNING, rt.WAITING_PERMISSION) and not dead:
+        return False
+    status = state.get('status')
+    if status in (rt.RETRY_WITH_APPROVAL, rt.WAITING_INPUT):
+        ended = _time(state.get('ended_at')) or _time(state.get('updated_at'))
+        if now is None:
+            now = datetime.datetime.now(datetime.timezone.utc)
+        return ended is not None and (now - ended).total_seconds() > WAITING_EXPIRE_SECONDS
+    return (status in (rt.COMPLETED, rt.FAILED, rt.CRASHED, rt.CANCELLED)
+            or (dead and status in (rt.STARTING, rt.RUNNING, rt.WAITING_PERMISSION)))
+
+
 def cmd_cleanup(args):
-    workers = rt.runtime_root() / 'runs' / rt._component(args.run_id) / 'workers'
     count, skipped = 0, []
-    for path in workers.glob('*/state.json'):
-        store = engine.lookup(path.parent.name, args.run_id)
-        if engine.archived(store):
-            continue
-        ok, _ = engine.archive_quietly(store.worker_id)
-        if ok:
-            count += 1
-        else:
-            skipped.append(f'{store.worker_id}({store.check_liveness()})')
+    if args.run_id is not None:
+        workers = rt.runtime_root() / 'runs' / rt._component(args.run_id) / 'workers'
+        for path in workers.glob('*/state.json'):
+            store = engine.lookup(path.parent.name, args.run_id)
+            if engine.archived(store):
+                continue
+            ok, _ = engine.archive_quietly(store.worker_id)
+            if ok:
+                count += 1
+            else:
+                skipped.append(f'{store.worker_id}({store.check_liveness()})')
+    else:
+        runs_dir = rt.runtime_root() / 'runs'
+        for path in sorted(runs_dir.glob('*/workers/*/state.json')):
+            rid, wid = path.parents[2].name, path.parent.name
+            try:
+                store = engine.lookup(wid, rid)
+            except ValueError:
+                continue
+            if engine.archived(store):
+                continue
+            try:
+                with engine.acquire_lock(store.worker_dir / 'dispatch.lock', blocking=False), \
+                        engine.acquire_lock(store.lock_path, blocking=False):
+                    if engine.archived(store):
+                        continue
+                    state = store.read_state()
+                    liveness = store.check_liveness()
+                    if _dead_for_cleanup(state, liveness):
+                        engine.atomic_write_json(store.worker_dir / 'archived.json',
+                                                 {'archived': True})
+                        count += 1
+                    else:
+                        skipped.append(f'{wid}({liveness})')
+            except BlockingIOError:
+                skipped.append(f'{wid}({store.check_liveness()})')
+                continue
     print('ARCHIVED:', count, 'SKIPPED_NON_IDLE:', ', '.join(skipped) or 'none')
 
 
@@ -517,7 +589,8 @@ def json_wait(args):
 
 
 def json_approve(args):
-    return 0, api.approve(args.agent_id, args.attempt_id, args.request_id,
+    attempt_id, request_id = approval_ids(args)
+    return 0, api.approve(args.agent_id, attempt_id, request_id,
                           args.decision, args.sandbox), None
 
 
@@ -648,11 +721,12 @@ class _Parser(argparse.ArgumentParser):
         return [match for match in super()._get_option_tuples(option_string)
                 if match[1] != '--json']
 
-    def error(self, message):
+    def error(self, message, *, code='usage'):
         try:
             super().error(message)
         except SystemExit as exc:
             exc.message = message
+            exc.error_code = code
             raise
 
 
@@ -662,9 +736,13 @@ def add_json(parser, handler):
     parser.set_defaults(json_func=handler)
 
 
+ALIASES = {'parallel': 'run-parallel', 'batch': 'run-batch'}
+
+
 def json_command(argv, commands):
     """The subcommand of a rejected command line that asked for JSON, else None."""
-    command = next((token for token in argv if not token.startswith('-')), None)
+    name = next((token for token in argv if not token.startswith('-')), None)
+    command = ALIASES.get(name, name)
     if command not in commands:
         return None
     for token in argv:
@@ -675,8 +753,58 @@ def json_command(argv, commands):
     return None
 
 
+def add_input(parser, name, *short, required=True, help=None, **kwargs):
+    """Accept a value in its positional slot or via the original option."""
+    parser.add_argument(name + '_pos', nargs='?', metavar=name, **kwargs)
+    parser.add_argument(*short, '--' + name, help=help, **kwargs)
+    inputs = parser.get_default('inputs') or ()
+    parser.set_defaults(inputs=(*inputs, (name, required)))
+
+
+def resolve_inputs(args, parser):
+    for name, required in getattr(args, 'inputs', ()):
+        positional, option = getattr(args, name + '_pos'), getattr(args, name)
+        if positional is not None and option is not None and positional != option:
+            parser.error(f'{name} and --{name} differ', code='invalid_request')
+        value = option if option is not None else positional
+        if required and value is None:
+            parser.error(f'{name} or --{name} is required')
+        setattr(args, name, value)
+    if args.cmd in ('send', 'steer'):
+        file_option = 'brief-file' if args.cmd == 'send' else 'message-file'
+        if getattr(args, file_option.replace('-', '_')) is None:
+            if args.message is None:
+                parser.error(f'message, --message or --{file_option} is required')
+        elif args.message is not None:
+            parser.error(f'message and --{file_option} cannot be used together',
+                         code='invalid_request')
+
+
+def new_run_id():
+    return f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}"
+
+
 def cmd_run_id(_args):
-    print(f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}")
+    print(new_run_id())
+
+
+def invoke(args, func):
+    if args.cmd in detach.COMMANDS and args.state is None:
+        args.state = Path(tempfile.gettempdir()).resolve() / f'orche-{secrets.token_hex(12)}.json'
+        if args.run_id is None:
+            args.run_id = new_run_id()
+        if (not args.detach or getattr(args, 'dry_run', False)) and not getattr(args, 'json', False):
+            print('STATE:', args.state)
+    if args.cmd in ('ask', 'debate', 'run-batch') and args.run_id is None:
+        # Run and run-parallel already handle omitted IDs with an explicit state.
+        saved = None
+        if args.cmd == 'run-batch' and args.state.exists():
+            data = json.loads(args.state.read_text(encoding='utf-8'))
+            if not isinstance(data, dict) or not data.get('run_id'):
+                raise ValueError('state has no run_id')
+            saved = data['run_id']
+        args.run_id = saved or new_run_id()
+    return func(args)
 
 
 def main(argv=None):
@@ -684,7 +812,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
-    init.add_argument('--dry-run', action='store_true', help='Preview without writing files')
+    init.add_argument('-n', '--dry-run', action='store_true', help='Preview without writing files')
     init.add_argument('--workflow', action='store_true', help='Also create missing workflow files')
     init.add_argument('--permissions', choices=profiles.PERMISSION_CHOICES,
                       help='Set or change the worker permission choice')
@@ -700,9 +828,9 @@ def main(argv=None):
 
     approve = sub.add_parser('approve')
     approve.add_argument('agent_id')
-    approve.add_argument('--attempt-id', required=True)
-    approve.add_argument('--request-id', required=True)
-    approve.add_argument('--decision', choices=('allow', 'deny'), required=True)
+    approve.add_argument('--attempt-id')
+    approve.add_argument('--request-id')
+    add_input(approve, 'decision', choices=('allow', 'deny'))
     approve.add_argument('--sandbox', choices=('read-only', 'workspace-write'),
                          help='Codex sandbox for one retry only, not a single-command grant')
     approve.set_defaults(func=cmd_approve)
@@ -714,15 +842,16 @@ def main(argv=None):
     add_json(cancel, json_cancel)
 
     p_steer = sub.add_parser('steer', help="Redirect a running run step without restarting it")
-    p_steer.add_argument('--state', type=Path, required=True)
+    add_input(p_steer, 'state', type=Path)
+    add_input(p_steer, 'message', '-m', required=False)
     p_steer.add_argument('--step')
-    p_steer.add_argument('--message-file', type=Path, required=True)
+    p_steer.add_argument('--message-file', type=Path)
     p_steer.set_defaults(func=cmd_steer)
     add_json(p_steer, json_steer)
 
-    p_status = sub.add_parser('status', help='Read-only progress of a run')
-    p_status.add_argument('--state', type=Path, required=True)
-    p_status.add_argument('--wait', type=float, default=0,
+    p_status = sub.add_parser('status', help='Read-only overview or progress of one run')
+    add_input(p_status, 'state', type=Path, required=False)
+    p_status.add_argument('-w', '--wait', type=float, default=0,
                           help='Seconds to wait for something to act on, at most 1200')
     p_status.add_argument('--wake', action='store_true',
                           help='Experimental: also return early on user input; waits at most 270 s')
@@ -733,8 +862,10 @@ def main(argv=None):
     sub.add_parser("run-id").set_defaults(func=cmd_run_id)
 
     p_watch = sub.add_parser('watch', help='Live read-only view of workers')
-    p_watch.add_argument('--once', action='store_true', help='Print one snapshot and exit')
-    p_watch.set_defaults(func=lambda args: watch(args.once))
+    p_watch.add_argument('-1', '--once', action='store_true', help='Print one snapshot and exit')
+    p_watch.add_argument('-a', '--all', dest='show_all', action='store_true',
+                         help='Show archived, stale and expired workers')
+    p_watch.set_defaults(func=lambda args: watch(args.once, show_all=args.show_all))
 
     launch = sub.add_parser("launch")
     for name in ("run-id", "title", "provider"):
@@ -746,7 +877,8 @@ def main(argv=None):
 
     send = sub.add_parser("send")
     send.add_argument("agent_id")
-    send.add_argument("--brief-file", type=Path, required=True)
+    add_input(send, 'message', '-m', required=False)
+    send.add_argument("--brief-file", type=Path)
     send.set_defaults(func=cmd_send)
 
     wait = sub.add_parser("wait")
@@ -785,7 +917,7 @@ def main(argv=None):
     p_arc.set_defaults(func=cmd_archive)
 
     p_cln = sub.add_parser("cleanup")
-    p_cln.add_argument("run_id")
+    p_cln.add_argument("run_id", nargs='?', default=None)
     p_cln.set_defaults(func=cmd_cleanup)
 
     lock = sub.add_parser("lock")
@@ -793,12 +925,12 @@ def main(argv=None):
     lock.add_argument("command", nargs=argparse.REMAINDER)
     lock.set_defaults(func=engine.cmd_lock)
 
-    batch = sub.add_parser("run-batch")
-    batch.add_argument("--run-id", required=True)
-    batch.add_argument("--spec", type=Path, required=True)
-    batch.add_argument("--state", type=Path, required=True)
-    batch.add_argument("--timeout", type=int, default=540)
-    batch.add_argument('--detach', action='store_true', help=DETACH_HELP)
+    batch = sub.add_parser('run-batch', aliases=['batch'])
+    batch.add_argument('--run-id')
+    add_input(batch, 'spec', type=Path)
+    add_input(batch, 'state', type=Path, required=False)
+    batch.add_argument('--timeout', type=int, default=540)
+    batch.add_argument('-d', '--detach', action='store_true', help=DETACH_HELP)
     batch.set_defaults(func=engine.cmd_run_batch)
 
     p_peek = sub.add_parser("peek")
@@ -808,50 +940,49 @@ def main(argv=None):
     p_peek.set_defaults(func=cmd_peek)
 
     p_ask = sub.add_parser("ask")
-    p_ask.add_argument("--run-id", required=True)
-    p_ask.add_argument("--provider", required=True)
-    p_ask.add_argument("--thinking")
-    p_ask.add_argument("--cwd")
-    p_ask.add_argument("--timeout", type=int, default=180)
-    p_ask.add_argument("--question", required=True)
+    p_ask.add_argument('--run-id')
+    add_input(p_ask, 'provider', '-p')
+    add_input(p_ask, 'question', '-q')
+    p_ask.add_argument('-t', '--thinking')
+    p_ask.add_argument('--cwd')
+    p_ask.add_argument('--timeout', type=int, default=180)
     p_ask.set_defaults(func=cmd_ask)
     add_json(p_ask, json_ask)
 
     p_debate = sub.add_parser("debate")
-    p_debate.add_argument("--run-id", required=True)
-    p_debate.add_argument("--participants", required=True,
-                          help="Comma-separated 2-3 profiles or providers")
-    p_debate.add_argument("--thinking")
-    p_debate.add_argument("--cwd")
-    p_debate.add_argument("--timeout", type=int, default=180)
-    p_debate.add_argument("--question", required=True)
+    p_debate.add_argument('--run-id')
+    add_input(p_debate, 'participants', help='Comma-separated 2-3 profiles or providers')
+    add_input(p_debate, 'question', '-q')
+    p_debate.add_argument('-t', '--thinking')
+    p_debate.add_argument('--cwd')
+    p_debate.add_argument('--timeout', type=int, default=180)
     p_debate.set_defaults(func=cmd_debate)
     add_json(p_debate, json_debate)
 
     p_run = sub.add_parser("run")
-    p_run.add_argument("--plan", type=Path, required=True)
-    p_run.add_argument("--state", type=Path, required=True)
-    p_run.add_argument("--run-id")
-    p_run.add_argument("--dry-run", action="store_true")
-    p_run.add_argument("--notify-agent")
-    p_run.add_argument('--detach', action='store_true', help=DETACH_HELP)
+    add_input(p_run, 'plan', type=Path)
+    add_input(p_run, 'state', type=Path, required=False)
+    p_run.add_argument('--run-id')
+    p_run.add_argument('-n', '--dry-run', action='store_true')
+    p_run.add_argument('--notify-agent')
+    p_run.add_argument('-d', '--detach', action='store_true', help=DETACH_HELP)
     p_run.set_defaults(func=engine.cmd_run)
     add_json(p_run, json_run)
 
-    p_rp = sub.add_parser("run-parallel")
-    p_rp.add_argument("--plan", type=Path, required=True,
-                      help='Each step requires allow; an empty list forbids file changes.')
-    p_rp.add_argument("--state", type=Path, required=True)
-    p_rp.add_argument("--run-id")
-    p_rp.add_argument("--max-parallel", type=int)
-    p_rp.add_argument("--timeout", type=int)
-    p_rp.add_argument("--dry-run", action="store_true")
-    p_rp.add_argument('--detach', action='store_true', help=DETACH_HELP)
+    p_rp = sub.add_parser('run-parallel', aliases=['parallel'])
+    add_input(p_rp, 'plan', type=Path,
+              help='Each step requires allow; an empty list forbids file changes.')
+    add_input(p_rp, 'state', type=Path, required=False)
+    p_rp.add_argument('--run-id')
+    p_rp.add_argument('--max-parallel', type=int)
+    p_rp.add_argument('--timeout', type=int)
+    p_rp.add_argument('-n', '--dry-run', action='store_true')
+    p_rp.add_argument('-d', '--detach', action='store_true', help=DETACH_HELP)
     p_rp.set_defaults(func=engine.cmd_run_parallel)
     add_json(p_rp, json_run_parallel)
 
     p_merge = sub.add_parser("merge")
-    p_merge.add_argument("--state", type=Path, required=True)
+    add_input(p_merge, 'state', type=Path)
     p_merge.add_argument("--approve", action="store_true")
     p_merge.add_argument("--commit", action="store_true")
     p_merge.add_argument("--step", action="append")
@@ -859,7 +990,7 @@ def main(argv=None):
     add_json(p_merge, json_merge)
 
     p_clean = sub.add_parser("clean")
-    p_clean.add_argument("--state", type=Path, required=True)
+    add_input(p_clean, 'state', type=Path)
     p_clean.add_argument("--approve", action="store_true")
     p_clean.add_argument("--force", action="store_true")
     p_clean.add_argument("--step", action="append")
@@ -869,6 +1000,8 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = parser.parse_args(argv)
+        args.cmd = ALIASES.get(args.cmd, args.cmd)
+        resolve_inputs(args, sub.choices[args.cmd])
     except SystemExit as exc:
         commands = {name for name, child in sub.choices.items()
                     if child.get_default('json_func')}
@@ -876,7 +1009,7 @@ def main(argv=None):
         command = json_command(argv, commands)
         if message is None or command is None:
             raise
-        emit_json(command, 2, error=error_info('usage', message))
+        emit_json(command, 2, error=error_info(exc.error_code, message))
         return 2
     func, json_func = getattr(args, 'func', None), getattr(args, 'json_func', None)
     if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
@@ -885,9 +1018,9 @@ def main(argv=None):
         else:
             func, json_func = detach.owned(func), detach.owned(json_func)
     if getattr(args, 'json', False):
-        return run_json(args.cmd, lambda: json_func(args))
+        return run_json(args.cmd, lambda: invoke(args, json_func))
     try:
-        return func(args) or 0
+        return invoke(args, func) or 0
     except api.LiteOrcheError as exc:
         prefix = '' if exc.code == 'git_error' else f'{args.cmd}: '
         print(f'{prefix}{exc.message}', file=sys.stderr)

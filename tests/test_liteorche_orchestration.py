@@ -1393,5 +1393,49 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.launcher.wait_idle()
 
 
+class VerifyCommandFlowTests(OrchestrationTestBase):
+    REPLY = 'ID: s1\nStatus: done\nVerification: skipped'
+
+    def test_skipped_needs_engine_verification(self):
+        self.assertFalse(orch.matches_expected(self.REPLY, 's1', 'impl')[0])
+        self.assertTrue(orch.matches_expected(self.REPLY, 's1', 'impl', allow_skipped=True)[0])
+        failed = self.REPLY.replace('skipped', 'fail')
+        self.assertFalse(orch.matches_expected(failed, 's1', 'impl', allow_skipped=True)[0])
+
+    def test_run_accepts_skipped_only_with_verify_cmd(self):
+        script = self._script("emit({'kind': 'message', 'text': %r})\n" % self.REPLY)
+        FakeAdapter.script = str(script)
+        repo = self._git_repo()
+        for name, extra, status in (('with', {'verify_cmd': [sys.executable, '-c', 'pass']}, 'DONE'),
+                                    ('without', {}, 'FAILED')):
+            plan = self._plan([self._step('s1', **extra)], repo, name + '.json')
+            state = self.root / (name + '_state.json')
+            self._capture(orch.Run(plan, state, 'r' + name).execute, out=self._out)
+            row = json.loads(state.read_text(encoding='utf-8'))['steps']['s1']
+            self.assertEqual(row['status'], status, row)
+
+    def test_passed_verification_is_not_rerun_on_resume(self):
+        step = self._step('s1', verify_cmd=['check'])
+        plan = self._plan([step], self.root)
+        run = orch.Run(plan, self.root / 'state.json', 'rverify')
+        step = run.steps[0]
+        row = run.state['steps']['s1']
+        with patch.object(orch, 'run_verify', return_value=(0, '')) as verify:
+            run.verify_step(step, row)
+            resumed = orch.Run(plan, self.root / 'state.json')
+            resumed.verify_step(resumed.steps[0], resumed.state['steps']['s1'])
+            self.assertEqual(verify.call_count, 1)
+            resumed.verify_step(resumed.steps[0], dict(row, phase='fix'))
+            self.assertEqual(verify.call_count, 2)
+
+    def test_pi_short_context_uses_last_turn(self):
+        self.assertTrue(orch._short_context(
+            dict(input_tokens=90000, output_tokens=9, usage=dict(totalTokens=500)), 'pi'))
+        self.assertTrue(orch._short_context(
+            dict(input_tokens=90000, output_tokens=9, usage=dict(input=5, cacheRead=6)), 'pi'))
+        self.assertFalse(orch._short_context(
+            dict(input_tokens=5, output_tokens=9, usage=dict(totalTokens=50000)), 'pi'))
+
+
 if __name__ == '__main__':
     unittest.main()

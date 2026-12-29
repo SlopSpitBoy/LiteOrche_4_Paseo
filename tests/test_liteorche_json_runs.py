@@ -94,6 +94,33 @@ class JsonRunsTestBase(unittest.TestCase):
 
 
 class RunJsonTests(JsonRunsTestBase):
+    def test_positional_run_and_parallel_use_auto_state(self):
+        plan = self.run_plan(self.repo(), [self.step('s1')])
+        with patch.object(cli.tempfile, 'gettempdir', return_value=str(self.root)):
+            for name, canonical in (('run', 'run'), ('parallel', 'run-parallel')):
+                with self.subTest(name=name):
+                    code, out, err = self.capture(cli.main, [name, str(plan), '-n', '--json'])
+                    self.assertEqual(code, 0, err)
+                    data = json.loads(out)
+                    self.assertEqual(data['command'], canonical)
+                    result = data['result']
+                    self.assertRegex(result['run_id'], r'^r\d{14}-[0-9a-f]{4}$')
+                    state = Path(result['state_path'])
+                    self.assertEqual(state.parent, self.root)
+                    self.assertFalse(state.exists())
+        code, out, err = self.capture(cli.main, ['parallel', '--json'])
+        self.assertEqual(code, 2, err)
+        data = json.loads(out)
+        self.assertEqual((data['command'], data['error']['code']), ('run-parallel', 'usage'))
+
+    def test_positional_merge_clean_forward_same_options(self):
+        state = self.root / 'state.json'
+        for name, flag in (('merge', 'commit'), ('clean', 'force')):
+            with self.subTest(name=name):
+                handler = self.mock(api, name, return_value={'ok': True})
+                self.invoke(name, state, '--step', 's1', '--json')
+                handler.assert_called_once_with(state, approve=False, step_ids=['s1'], **{flag: False})
+
     def test_run_dry_run_data_and_secret_omission(self):
         repo = self.root
         plan = self.run_plan(repo, [self.step('s1', verify_cmd=['py', '-c', 'pass'],

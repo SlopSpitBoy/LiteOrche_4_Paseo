@@ -307,7 +307,7 @@ class ParallelRun:
             orch._emit(sink, text)
         return text
 
-    def _write_brief(self, step_id, brief):
+    def _write_brief(self, step_id, brief, *, has_verify=False):
         text = brief.strip()
         if "[STEP_ID:" not in text:
             text = f"[STEP_ID: {step_id}]\n{text}"
@@ -317,6 +317,8 @@ class ParallelRun:
                 f"ID: {step_id}\nStatus: done | blocked\nChanged: <files>\n"
                 "Verification: pass | fail | skipped\nChecks: <one line>\nNotes: <blocker or none>"
             )
+        if has_verify:
+            text += "\n\n" + orch.VERIFY_NOTE
         path = (
             Path(tempfile.gettempdir())
             / f"orche-{orch.safe_key(self.run_id)}-{orch.safe_key(step_id)}.brief.txt"
@@ -376,7 +378,9 @@ class ParallelRun:
                 mode=step.get("mode"),
                 thinking=step.get("thinking"),
             )
-            prompt = self._write_brief(sid, step["brief"]).read_text(encoding="utf-8")
+            prompt = self._write_brief(
+                sid, step["brief"],
+                has_verify=step.get("verify_cmd") is not None).read_text(encoding="utf-8")
             orch.dispatch(self.run_id, spec, prompt, row, self.save, key="agent_id",
                           phase="impl", env=self._child_env(env), **self._dispatch_kwargs())
         except GitError as exc:
@@ -546,7 +550,9 @@ class ParallelRun:
             agent_id = row.get("agent_id") or row.get("worker_id")
             text = orch.extract_reply(agent_id, 60, **self._rt_kwargs())
             row["reply_summary"] = "\n".join(self.scrub(text, reason=True).splitlines()[:8])[:800]
-            ok, reason = orch.matches_expected(text, sid, "impl", self.scrub)
+            ok, reason = orch.matches_expected(
+                text, sid, "impl", self.scrub,
+                allow_skipped=step.get("verify_cmd") is not None)
             if ok:
                 token = next(
                     (m[1] for line in orch.clean_lines(text) if (m := orch.STATUS_LINE_RE.match(line))), ""
@@ -593,8 +599,11 @@ class ParallelRun:
                 row.update(status="FAILED", error=self.scrub(reason, reason=True)[:300])
             self.save()
         elif status in rt.TERMINAL_STATES:
-            self._step_errors[sid] = status
-            row.update(status="FAILED", error=status)
+            detail = state.get('error')
+            message = f"{status}: {detail}" if detail else status
+            self._step_errors[sid] = message
+            row.update(status="FAILED",
+                       error=self.scrub(message, mask_trailing=True)[:300])
             self.save()
         elif row['status'] == 'NEEDS_INPUT':
             row.update(status='RUNNING', error='', started_at_epoch=time.time())

@@ -199,7 +199,10 @@ def _wait_error(result):
     if result['timed_out']:
         return ApiTimeoutError('Timed out waiting for worker', result=result)
     if result['status'] in (rt.FAILED, rt.CANCELLED, rt.CRASHED):
-        return WorkerFailedError('Worker ended with status ' + result['status'], result=result)
+        message = 'Worker ended with status ' + result['status']
+        if result.get('error'):
+            message += ': ' + result['error']
+        return WorkerFailedError(message, result=result)
     if result['pending']:
         return ApprovalRequiredError('Worker is waiting for approval', result=result)
     if result.submitted:
@@ -409,6 +412,7 @@ def _summarize(worker_id, state, strict):
 
 def _describe(worker_id, store, state, *, strict=True):
     result = _summarize(worker_id, state, strict)
+    result['error'] = state.get('error') or ''
     if state['status'] in engine.INPUT:
         try:
             pending = engine.pending_permission(store, state)

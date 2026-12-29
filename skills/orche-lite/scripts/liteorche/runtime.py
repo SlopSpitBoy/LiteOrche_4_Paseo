@@ -70,6 +70,50 @@ def runtime_root(root=None, *, home=None, env=None):
     return Path(expand_user(root, os.environ if env is None else env))
 
 
+def _path_writable(path):
+    """True when path or its nearest existing parent is writable."""
+    current = Path(path).expanduser()
+    try:
+        while not current.exists() and current != current.parent:
+            current = current.parent
+        return current.exists() and os.access(current, os.W_OK)
+    except OSError:
+        return False
+
+
+def preflight_environment(roster=None, *, home=None):
+    """Offline environment checks without spawning subprocesses."""
+    warnings = []
+    root = runtime_root(home=home)
+    if not _path_writable(root):
+        warnings.append(
+            f'Runtime directory is not writable: {root} '
+            '(check permissions or set LITEORCHE_HOME)')
+    if isinstance(roster, dict) and any(
+            isinstance(entry, dict) and entry.get('provider') == 'pi'
+            for entry in roster.values()):
+        pi_dir = (os.environ.get('PI_CODING_AGENT_SESSION_DIR')
+                  or os.environ.get('PI_CODING_AGENT_DIR')
+                  or str(Path.home() / '.pi' / 'agent'))
+        if not _path_writable(pi_dir):
+            warnings.append(
+                f'Pi agent directory is not writable: {pi_dir} '
+                '(check permissions or set PI_CODING_AGENT_DIR)')
+    if sys.platform == 'darwin':
+        from .watch import _mac_start_time
+        if _mac_start_time(os.getpid()) is None:
+            warnings.append(
+                'Process start time is unavailable via libproc; '
+                'stale-PID checks may be degraded')
+    elif sys.platform.startswith('linux'):
+        stat_path = Path(f'/proc/{os.getpid()}/stat')
+        if not stat_path.exists():
+            warnings.append(
+                f'Process start time is unavailable ({stat_path} missing); '
+                'stale-PID checks may be degraded')
+    return warnings
+
+
 def is_read_only(spec):
     return bool(spec.get('read_only') or spec.get('cmd') == 'ask' or
                 spec.get('kind') in ('ask', 'review', 'rev2') or
@@ -282,8 +326,11 @@ def permission_notice(steps, profile_home=None):
 
 def permissions_command(choice):
     """The init command that works for this installation."""
+    name = Path(sys.argv[0]).stem
+    if name == 'orche':
+        return f'orche init --permissions {choice}'
     helper = Path(__file__).resolve().parents[1] / 'orche_helper.py'
-    if helper.is_file() and Path(sys.argv[0]).stem != 'liteorche':
+    if helper.is_file() and name != 'liteorche':
         python = 'python' if os.name == 'nt' else 'python3'
         return f'{python} "{helper}" init --permissions {choice}'
     return f'liteorche init --permissions {choice}'

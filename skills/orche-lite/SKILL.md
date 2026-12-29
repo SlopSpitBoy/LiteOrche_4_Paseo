@@ -12,7 +12,7 @@ Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permis
 
 ## Start
 
-- CLI: `python3 <skill dir>/scripts/orche_helper.py` (Windows `python`; pip `liteorche`).
+- CLI: `orche` after pip install (`liteorche` also works), or `python3 <skill dir>/scripts/orche_helper.py` (Windows `python`). Examples: `orche init -n`, `orche status`, `orche watch -1`.
 - For setup-only requests, follow [Setup](reference.md#setup) and stop before planning or launching workers. No plan is required.
 - Read `workflow/PLAN.md`, `BOARD.md` (≤20 lines); on a branch: `workflow/branches/<branch, / as ->/`. Only you update the board and `NOTES.md`.
 - `git status --short`: get approval to touch already-edited targets; never auto-commit them. Keep each tree's base SHA through review/fixes.
@@ -35,7 +35,7 @@ Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permis
 Give each implementation step a `verify_cmd` or explain why it is omitted.
 
 1. Write UTF-8 briefs literally (no shell interpolation). Briefs, plans, specs, state: unique temp paths outside the tree; IDs unique per run. Never rewrite an active plan or spec.
-2. Preview `run --plan PLAN --state STATE --dry-run`; after approval replace `--dry-run` with `--detach`.
+2. Preview `orche run PLAN STATE -n`; after approval replace `-n` with `-d`. The long flags also work.
 3. Tell the user once (their language): "Work runs in the background. Press Stop (safe) and send to reply or redirect at once; else a message may wait 270 seconds."
 4. Keep the turn open, one `status --state STATE --wait 270 --wake` at a time (lower `--wait` if shell limit is shorter), no other polling, log reading or `watch`. Answer new messages between calls; report each finished step in one line.
 

@@ -325,6 +325,13 @@ def _empty_summary_bucket():
 def _build_bucket(records):
     bucket = _empty_summary_bucket()
     bucket["runs"] = len(records)
+    partial_fields = []
+    for field in TOKEN_FIELDS + ("cost_usd",):
+        known = {_effective_value(r, field) is not None for r in records}
+        if len(known) == 2:
+            partial_fields.append(field)
+    if partial_fields:
+        bucket["partial_fields"] = partial_fields
     for field in TOKEN_FIELDS + ("cost_usd", "retries"):
         bucket[field] = _sum_known([_effective_value(r, field) for r in records])
     for field in OPTIONAL_FIELDS:
