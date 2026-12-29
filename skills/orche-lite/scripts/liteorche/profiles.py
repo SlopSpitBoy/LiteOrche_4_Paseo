@@ -16,6 +16,7 @@ Standard library only, Python 3.9+.
 
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -409,12 +410,73 @@ def check_permissions_writable(doc):
             "rename it (and any default that uses it), then set the choice again")
 
 
+SETTING_LIMITS = {'fix_cycles': 5, 'debate_rounds': 3}
+
+
+def validate_setting(name, value):
+    limit = SETTING_LIMITS[name]
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ProfileError(f'{name} must be an integer from 1 to {limit}')
+    return value
+
+
+def _settings(doc):
+    settings = doc.get('settings', {})
+    if not isinstance(settings, dict):
+        raise ProfileError('settings must be a JSON object')
+    return settings
+
+
+def load_budget(home=None):
+    """Read limits exclusively from the user-global settings."""
+    settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
+    budget = settings.get('budget', {})
+    if not isinstance(budget, dict) or set(budget) - {'check_interval_minutes', 'providers'}:
+        raise ProfileError('Invalid settings.budget keys or object')
+    interval = budget.get('check_interval_minutes', 10)
+    if type(interval) is not int or interval <= 0:
+        raise ProfileError('budget.check_interval_minutes must be a positive integer')
+    providers = budget.get('providers', {})
+    if not isinstance(providers, dict):
+        raise ProfileError('budget.providers must be an object')
+    for provider, windows in providers.items():
+        if not provider.strip() or provider != provider.strip() or not isinstance(windows, dict) or not windows:
+            raise ProfileError('Invalid budget provider or windows')
+        for window, caps in windows.items():
+            if window not in ('5h', '24h', '7d') or not isinstance(caps, dict) or not caps:
+                raise ProfileError('Expected budget caps for 5h, 24h or 7d')
+            for unit, cap in caps.items():
+                if (unit not in ('usd', 'tokens') or type(cap) not in (int, float)
+                        or cap <= 0 or (isinstance(cap, float) and
+                                        (unit == 'tokens' or not math.isfinite(cap)))):
+                    raise ProfileError('Expected positive budget usd or integer tokens')
+    return interval, providers
+
+
+def load_setting(name, home=None):
+    settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
+    return validate_setting(name, settings.get(name, 2))
+
+
+def save_settings(path, updates):
+    path = Path(os.path.realpath(path))
+    doc = _read_json(path)
+    settings = _settings(doc)
+    settings.update({key: validate_setting(key, value) for key, value in updates.items()})
+    doc['settings'] = settings
+    _replace_config(path, doc)
+
+
 def save_permissions(path, choice):
     """Set only ``permissions``, keeping other content and file mode; atomic."""
     path = Path(os.path.realpath(path))  # Replace a symlink's target, not the link.
     doc = _read_json(path)
     check_permissions_writable(doc)
     doc["permissions"] = choice
+    _replace_config(path, doc)
+
+
+def _replace_config(path, doc):
     mode = stat.S_IMODE(path.stat().st_mode)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:

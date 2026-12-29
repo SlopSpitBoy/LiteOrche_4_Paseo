@@ -371,7 +371,7 @@ class ParallelRun:
                 self.save()
             spec = dict(
                 step_id=sid,
-                title=step["title"],
+                title=step["title"], allow=step["allow"],
                 provider=step["provider"],
                 cwd=str(wt_info["path"]),
                 read_only=step.get('read_only', False),
@@ -656,6 +656,20 @@ class ParallelRun:
             orch.profile_home_for(self.home, self.env))
         for step in self.steps:
             step.setdefault('timeout', timeout or self.default_timeout or 540)
+        warnings = []
+        config_home = orch.profile_home_for(self.home, self.env)
+        _, budget = orch.load_budget(config_home)
+        if pending and budget:
+            root = rt.runtime_root(home=self.home, env=self.env)
+            providers = dict.fromkeys(orch.resolve_profile(s['provider'], home=config_home,
+                                                           project_dir=self.cwd)['provider']
+                                      for s in pending)
+            for provider in providers:
+                reason, incomplete = orch.usage.check_budget(root, provider, budget.get(provider, {}))
+                for message in incomplete + ([reason] if reason else []):
+                    warning = f'WARNING: {message}; parallel budget is not a hard cap.'
+                    warnings.append(warning)
+                    orch._emit(out if out is not None else emit, self.scrub(warning))
         live = ('launching', 'RUNNING', 'NEEDS_INPUT')
         timed_out = False
         active = [sid for sid, row in rows.items() if row['status'] in live]
@@ -844,7 +858,7 @@ class ParallelRun:
                          "add --approve only with user approval)")
         keep.append(lines[-1])
         output = "\n".join(lines)
-        self.last_output = output
+        self.last_output = '\n'.join(warnings + [output])
         if timed_out and not self.failure_detail:
             self.failure_detail = 'Timeout'
         text = orch.cap_output(

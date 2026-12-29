@@ -24,6 +24,9 @@ finally:
 
 class JsonRunsTestBase(unittest.TestCase):
     def setUp(self):
+        probes = patch.object(cli.usage, 'load_and_run_usage_probes', return_value=[])
+        probes.start()
+        self.addCleanup(probes.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()

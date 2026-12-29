@@ -572,11 +572,14 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
         raise _api_error(exc) from exc
 
 
+_DEFAULT_ROUNDS = object()
+
+
 def debate(question, participants, *, run_id=None, thinking=None, cwd=None, timeout=180,
-           env=None, home=None, waiter=wait_worker, redact_output=True):
+           rounds=_DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True):
     from ._debate import debate as _debate
     return _debate(question, participants, run_id=run_id, thinking=thinking, cwd=cwd,
-                   timeout=timeout, env=env, home=home, waiter=waiter,
+                   timeout=timeout, rounds=rounds, env=env, home=home, waiter=waiter,
                    redact_output=redact_output)
 
 
@@ -718,7 +721,9 @@ def _log_path(state_path):
 
 
 def _row_workers(row):
-    return {value for key, value in (row or {}).items()
+    row = row or {}
+    return {value for source in [row, *row.get('past_fixes', [])]
+            for key, value in source.items()
             if isinstance(value, str) and key.endswith(('worker_id', 'agent_id')) and value}
 
 
@@ -847,8 +852,11 @@ def _phase_worker_attempt(row, role):
 
 def _run_workers(run_id, row, home=None, env=None):
     workers = []
-    for role in ('impl', 'review', 'fix', 'rereview'):
-        worker, attempt = _phase_worker_attempt(row, role)
+    roles = [('impl', row), ('review', row)]
+    for cycle in [*row.get('past_fixes', []), row]:
+        roles.extend([('fix', cycle), ('rereview', cycle)])
+    for role, source in roles:
+        worker, attempt = _phase_worker_attempt(source, role)
         if not worker:
             continue
         workers.append({'role': role, 'worker_id': worker,

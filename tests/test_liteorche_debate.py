@@ -18,7 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scrip
 sys.path.insert(0, str(SCRIPTS))
 try:
     import liteorche
-    from liteorche import cli
+    from liteorche import api, cli
 finally:
     sys.path.pop(0)
 
@@ -142,6 +142,29 @@ class DebateCliTests(unittest.TestCase):
         self.assertIn('--strict-mcp-config', args)
         self.assertIn('--permission-prompts', args)
         self.assertNotIn('--dangerously-skip-permissions', args)
+
+    def test_round_limits_and_previous_answers(self):
+        self.profiles({'alpha': {'token': 'TOKONE'}, 'beta': {'token': 'TOKTWO'}})
+        config = self.home / 'profiles.json'
+        doc = json.loads(config.read_text())
+        doc['settings'] = {'debate_rounds': 1}
+        config.write_text(json.dumps(doc))
+        for value in (True, 0, 4, 1.5, '2', None):
+            with self.assertRaisesRegex(api.InvalidRequestError, 'debate_rounds'):
+                api.debate('Question?', ['alpha', 'beta'], rounds=value, cwd=self.root)
+        self.assertFalse(self.calls())
+        result = api.debate('Question?', ['alpha', 'beta'], cwd=self.root)
+        self.assertEqual(len(result['rounds']), 1)
+        self.assertEqual(len(self.calls()), 2)
+        code, out, err = self.invoke('debate', '--rounds', '3', '--participants', 'alpha,beta',
+                                     '-q', 'Question?', '--cwd', str(self.root), '--json')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(json.loads(out)['result']['rounds']), 3)
+        third = [c for c in self.calls() if 'Round 3 task:' in c['prompt']]
+        self.assertEqual(len(third), 2)
+        for call in third:
+            self.assertIn('R2 reply', call['prompt'])
+            self.assertNotIn('R1 answer', call['prompt'])
 
     def test_two_rounds_reuse_sessions_and_hide_identities(self):
         self.profiles({

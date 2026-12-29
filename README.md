@@ -26,14 +26,14 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
 - **Protect your main AI's context & quota:** Fresh workers read only their step and listed files, returning short summaries (helper output capped at 3 KB) while keeping raw logs outside the worktree.
 - **Cross-family code review:** Implement with one provider/model and review with another under a single coordinator.
 - **Independent verification & scope checks:** The engine runs `verify_cmd` itself and checks changed paths against `allow`. In parallel worktrees, a failed verification keeps that step out of `merge`.
-- **Autonomous by default, safe on irreversible actions:** Runs implement → verify → cross-review → 1x fix end-to-end without nagging (`--confirm` pauses per step). Commits, pushes, merges, and worktree deletion always require explicit approval.
+- **Autonomous by default, safe on irreversible actions:** Runs implement → verify → cross-review → fix (`fix_cycles`, default 2) end-to-end without nagging (`--confirm` pauses per step). Commits, pushes, merges, and worktree deletion always require explicit approval.
 - **Zero MCP overhead:** A single Python helper launches and supervises provider CLIs directly only when invoked.
 
 ## Provider Support
 
 | Provider | Resume | Live approval | Retry approval | Usage stream | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `claude` | Yes | Yes | Yes | Yes | Prompt over stdin; command-scope approval |
+| `claude` | Yes | Yes | Yes | Yes | Prompt over stdin; command-scope approval; built-in 5h/weekly quota reading |
 | `codex` | Yes | No | Yes | Yes | Sandbox-scope approval via `--sandbox` on retry; built-in local 5h/weekly quota reading |
 | `pi` | Yes | No | No | Yes | Print-mode JSON; prompt over stdin |
 | `gemini` | Yes | No | No | Yes | Adapter follows the documented stream-json contract (not measured against a local CLI) |
@@ -50,11 +50,12 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    ```
    Or copy `skills/orche-lite/` and `skills/handoff-lite/` from the [latest ZIP](https://github.com/SlopSpitBoy/Orche-lite/releases/latest) into `~/.agents/skills/` (Claude Code: also symlink into `~/.claude/skills/`). Optional packaged CLI from a repo checkout: `pip install .` (`orche` / `liteorche`).
 
-2. **Finish setup with your AI** using the [first-time prompt above](#orche-lite), or run manually:
+2. **Finish setup with your AI** using the [first-time prompt above](#orche-lite). It finds your CLIs, proposes profiles, asks for permissions once, confirms the defaults (`fix_cycles: 2`, `debate_rounds: 2`, the `workflow/` files) and runs `doctor`. Or run manually:
    ```bash
    H="$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"
    python3 "$H" init --dry-run
    python3 "$H" init --permissions auto   # ask | auto (recommended) | bypass
+   python3 "$H" init --workflow --fix-cycles 2 --debate-rounds 2
    python3 "$H" doctor
    ```
    *(Windows PowerShell: use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python`.)*
@@ -75,47 +76,57 @@ Profiles live in `~/.liteorche/profiles.json` (overridable via `LITEORCHE_HOME`)
     "review": {"provider": "codex", "model": "gpt-5", "thinking": "medium", "description": "Cross-family review"}
   },
   "usage_probes": [
-    {"name": "claude-quota", "provider": "claude", "argv": ["/path/to/your/probe", "--json"]}
+    {"name": "agy-quota", "provider": "agy", "argv": ["/path/to/your/probe", "--json"]}
   ]
 }
 ```
-Each `usage_probes` entry is an argv list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. Codex 5h/weekly limits are also read automatically from local Codex session telemetry when no custom `codex` probe is configured.
+Each `usage_probes` entry is an argv list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. 
+Codex and Claude 5h/weekly limits need no probe: Codex from local session telemetry, Claude read-only from the local Claude login, sent only to Anthropic and never stored. A working probe for either provider replaces the built-in reading. `agy` and other providers need a probe if you want quota limits.
+
+To cap spend, set `settings.budget` in the same file (user-global only):
+
+```json
+{"settings": {"budget": {"check_interval_minutes": 10, "providers": {
+  "claude": {"5h": {"usd": 5}, "7d": {"tokens": 2000000}}}}}}
+```
+
+Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget is based on the local ledger, so it is not an exact cap. `run` stops before starting the next step; `run-parallel` only warns.
 
 </details>
 
 ## Usage
 
-Write your steps in `workflow/PLAN.md` (or ask your coordinator to plan them), then invoke Orche-lite:
+Invoke the skill and say what you want in plain language. Your coordinator writes the steps in `workflow/PLAN.md` if there is no plan yet.
 
-- **Autonomous run (default — runs end-to-end without pausing between steps):**
+- **Plain request (default — runs end-to-end without pausing between steps):**
   ```
-  /orche-lite
+  /orche-lite Fix the empty-input crash in the parser and have another model review it.
   ```
-- **Step-by-step confirmation:**
+- **Optional shortcut flags** to pause between steps or stop at a quota percentage:
   ```
   /orche-lite --confirm
+  /orche-lite --max-usage 85
   ```
-- **Custom quota / timeout limits:**
-  ```
-  /orche-lite --max-usage 85 --timeout 600
-  ```
-- **Wrap up a session:**
-  ```
-  /handoff-lite
-  ```
-*(In Codex, invoke with `$orche-lite` and `$handoff-lite`.)*
+
+Other things you can just say: "do these in parallel", "have two models debate this", "change direction: keep the old format" while work runs, or "keep reviewing and fixing until it passes" (sequential runs, at most 5 rounds). `--timeout <sec>` is also accepted.
+
+Wrap up a session with:
+```
+/handoff-lite
+```
+*(Codex starts skills with `$`: `$orche-lite` and `$handoff-lite`.)*
 
 ## Helper Commands
 
-- `init` — detect CLIs, create `~/.liteorche/profiles.json`, and save worker permissions (`--dry-run`, `--workflow`, `--permissions ask|auto|bypass`)
+- `init` — detect CLIs, create `~/.liteorche/profiles.json`, and save worker permissions and defaults (`--dry-run`, `--workflow`, `--permissions ask|auto|bypass`, `--fix-cycles 1-5`, `--debate-rounds 1-3`); `--workflow` adds `PLAN.md` (spec), `BOARD.md` (live status), `NOTES.md` (current investigation, no to-dos), `BACKLOG.md` (follow-ups), `DEAD_ENDS.md` (permanent constraints) and `history/` under `workflow/`
 - `doctor` — check PATH, profiles, and local auth hints without model calls (`--smoke --profile NAME` for a read-only test)
 - `profiles` — list merged profiles
-- `usage [--since-hours N]` — summarize the local token/cost ledger, built-in Codex local quota, and user-global `usage_probes`
+- `usage [--since-hours N]` — summarize the local token/cost ledger, built-in Codex and Claude quota, and user-global `usage_probes`
 - `run` / `run-parallel` / `run-batch` — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches (`--dry-run`, `--detach`)
 - `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers in another terminal (`--once`)
 - `merge` / `clean` — approval-gated worktree integration and cleanup (`--approve`, `--commit`, `--force`, `--step`)
 - `approve` / `steer` — answer permission requests or redirect a running `run` step without restarting
-- `ask` / `debate` — read-only investigation (1 worker) or anonymous 2-round debate (2–3 workers)
+- `ask` / `debate` — read-only investigation (1 worker) or anonymous debate (2–3 workers, `debate_rounds`, default 2)
 - `inspect` / `reply` / `cancel` / `peek` / `archive` / `cleanup` / `run-id` — worker control and bounded file inspection
 
 <details>
@@ -138,7 +149,7 @@ Write your steps in `workflow/PLAN.md` (or ask your coordinator to plan them), t
   }]
 }
 ```
-The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review + up to 1 fix/re-review, and prints a `STATS:` summary per step. `steer --state STATE --message-file FILE` redirects an active `run` implementation worker without widening `allow` or permissions.
+The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review with fix and re-review up to `fix_cycles` times (saved setting, default 2; a plan's `fix_cycles` of 1–5 overrides it), and prints a `STATS:` summary per step. A plan's `max_usage` stops before a step once that quota percentage is used. `steer --state STATE --message-file FILE` redirects an active `run` implementation worker without widening `allow` or permissions.
 
 ### Parallel plans and integration
 
@@ -153,7 +164,7 @@ Each step runs in its own Git worktree with optional `setup_cmd` and `verify_cmd
 ### Batch reference &amp; permissions
 
 - `run-batch --run-id ID --spec SPEC --state STATE` runs 1–3 independent steps (`allow` lists exact editable paths). Exit codes: `0` pass, `1` fail/input, `2` invalid, `3` out-of-scope edit, `4` missing change, `5` unexpected commit, `124` timeout.
-- `watch` refreshes every 2s (read-only, shows profile/step/status/file name only; `--once` for one snapshot).
+- `watch` refreshes every 2s (read-only; columns: task title, phase, branch/worktree, status, time, target/action; `-a` includes hidden workers and their IDs; `--once` for one snapshot).
 - `approve ID --attempt-id A --request-id R --decision allow|deny` answers `live_permission` or `retry_with_approval` (Codex retry also accepts `--sandbox read-only|workspace-write`).
 - Add `--json` to `status`, `steer`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, or `cancel` for a single JSON envelope (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) with secret redaction.
 

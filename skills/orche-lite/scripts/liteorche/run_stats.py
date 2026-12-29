@@ -122,6 +122,8 @@ def _findings(row):
         passed = row.get("review_status") == "pass" and not row.get("rereview_done")
         # After a fix, review_status describes the re-review.
         counts.append(_count_findings(row.get("review_reply"), passed))
+    for cycle in row.get('past_fixes', []):
+        counts.append(_count_findings(cycle.get('rereview_reply'), False))
     if row.get("rereview_done"):
         counts.append(_count_findings(row.get("rereview_reply"),
                                       row.get("review_status") == "pass"))

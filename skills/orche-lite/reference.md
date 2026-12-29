@@ -4,11 +4,25 @@ Read only the section you need. All rules in [SKILL.md](SKILL.md) still apply.
 
 ## Setup
 
-- Start with `orche init -n` (or `init --dry-run` via `liteorche` or the helper script). Summarize detected CLIs and proposed changes without exposing credentials or raw configuration. If none are detected, ask which CLI the user wants to connect. Do not install anything automatically.
-- Keep existing permissions silently unless the user explicitly asks to change them. Ask only once when unset during initial setup: explain `ask`, `auto` (recommended) and `bypass`, then save with `orche init --permissions CHOICE`. Once saved, never prompt about permissions again. These controls do not govern Pi or generic CLIs; `agy` defaults to `auto` and `codex` uses the workspace sandbox.
-- Only with consent, run `init` or `init --permissions CHOICE`. Add `--workflow` only if requested. Run `doctor` and report what was detected, what remains unverified and any next step. Local authentication hints do not prove that login works. For setup alone, stop here. `doctor --smoke --profile NAME` sends a provider request, spends tokens and needs separate explicit approval.
-- Optionally limit MCP tools for implementation workers via global profile `args`: Claude `--strict-mcp-config` or Pi `--no-mcp`. Keep project rule files enabled.
-- Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`.
+Guide a first-time user through these steps in their language. Save nothing without consent, never expose credentials or raw configuration, and install nothing automatically.
+
+1. **Find CLIs:** run `orche init -n` (or `init --dry-run` via `liteorche` or the helper script) and summarize the detected CLIs and proposed changes. If none are detected, ask which CLI the user wants to connect ([generic providers](https://github.com/SlopSpitBoy/Orche-lite#generic-providers) for other CLIs).
+2. **Propose profiles and tiers:** suggest a few profiles in the global `~/.liteorche/profiles.json` (or under `LITEORCHE_HOME`), for example light, standard and review, with the review profile on another model family. `init` creates the file only if it is missing (one profile per detected CLI); edit an existing file only with approval.
+3. **Choose permissions once:** keep existing permissions silently unless the user asks to change them. If unset, explain `ask`, `auto` (recommended) and `bypass`, then save with `orche init --permissions CHOICE` and never prompt again. These controls do not govern Pi or generic CLIs. For both `ask` and `auto`, `agy` defaults to `auto` and `codex` uses the workspace sandbox. `bypass` gives `codex` `danger-full-access` (no sandbox): warn the user that destructive commands can run without confirmation.
+4. **Confirm the recommended defaults in one question:**
+   - `fix_cycles: 2` (fix and re-review rounds in `run`, 1–5) and `debate_rounds: 2` (1–3). Both are the built-in defaults; to save them use `orche init --fix-cycles 2 --debate-rounds 2`.
+   - `orche init --workflow`: creates the missing files of the full set: `workflow/PLAN.md` (approved spec and steps), `BOARD.md` (live status, at most 20 lines), `NOTES.md` (current investigation, no to-dos), `BACKLOG.md` (follow-ups), `DEAD_ENDS.md` (permanent constraints) and `history/`. Existing files are kept.
+   - Quota: Codex and Claude limits are read automatically (see [Usage limits](#usage-limits)). For `agy` and other providers, offer to connect an external [`usage_probes`](https://github.com/SlopSpitBoy/Orche-lite#quick-setup) command that the user installs, only if they want it.
+5. **Check:** run `orche doctor` and report what was detected, what remains unverified and any next step. Local authentication hints do not prove that login works. `doctor --smoke --profile NAME` sends a provider request, spends tokens and needs separate explicit approval. Then show plain-language requests the user can type after invoking the skill, and stop:
+   - "Do these independent changes in parallel."
+   - "Stop before this account passes 80% of its quota."
+   - "Have two models debate which design is better."
+   - While work runs: "Change direction: keep the old config format."
+   - "For this one, keep reviewing and fixing until it passes." (overrides `fix_cycles` for that request, at most 5)
+
+Optionally limit MCP tools for implementation workers via global profile `args`: Claude `--strict-mcp-config` or Pi `--no-mcp`. Keep project rule files enabled.
+
+Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`. Optional plan keys, sequential `run` only: `fix_cycles` (1–5; default is the saved setting, else 2) and `max_usage` (quota percent used, above 0 and at most 100).
 
 ## Short CLI forms
 
@@ -24,6 +38,19 @@ Check again before each review or fix you launch yourself (`run-batch`). Below t
 - 5-hour window: from 50% used, lower thinking or use an approved same-tier peer; from 70%, reroute if possible. A reset within 30 minutes may be waited out.
 - Weekly window: from 75% used, prefer a peer. If it resets within 24 h, skip this and use that account first.
 - Unknown reset time: apply the normal limits. Stop if no approved route remains.
+
+Quota sources:
+- Codex: local session telemetry. Claude: read-only from the local Claude login, sent only to Anthropic, never stored.
+- Others: user-global `usage_probes`. A working probe for Codex or Claude replaces the built-in reading.
+
+`run` checks the step provider before starting each step and stops at the block limits, or at `max_usage`, which also stops when fresh data is missing. Reviews and fixes inside a step are not checked.
+
+Optional spend budget, in the global `profiles.json` only:
+```json
+{"settings": {"budget": {"check_interval_minutes": 10, "providers": {
+  "claude": {"5h": {"usd": 5}, "7d": {"tokens": 2000000}}}}}}
+```
+Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. It sums the local ledger, so it is not an exact cap. `run` stops before the next step; `run-parallel` only warns. `check_interval_minutes` (default 10) is how often `run` re-reads quota.
 
 ## run-batch
 
@@ -83,7 +110,7 @@ For the re-review, reuse the reviewer if eligible (see Worker reuse), else pass 
 ## ask, debate
 
 - `ask --run-id ID --provider P --question TEXT`: one read-only worker.
-- Second opinion: `debate --run-id ID --participants P1,P2[,P3] --question TEXT` (two anonymous rounds, quorum 2, one shared timeout). With `--json`, `rounds` holds answers and `labels` the names.
+- Second opinion: `debate --run-id ID --participants P1,P2[,P3] --question TEXT` (anonymous rounds from `debate_rounds`, default 2, or `--rounds` 1–3; quorum 2, one shared timeout). With `--json`, `rounds` holds answers and `labels` the names.
 
 ## Answering permission requests
 

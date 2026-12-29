@@ -51,6 +51,16 @@ class ProfileTests(unittest.TestCase):
             },
         )
 
+    def test_settings_are_global_and_bounded(self):
+        _write_json(self.project / '.liteorche.json', {'settings': {'fix_cycles': 1}})
+        with self.assertRaises(profiles_mod.ProfileSecurityError):
+            profiles_mod.load_profiles(home=self.home, project_dir=self.project)
+        for key, limit in [('fix_cycles', 5), ('debate_rounds', 3)]:
+            for value in (0, limit + 1, True, 2.0, '2', None):
+                _write_json(self.home / 'profiles.json', {'settings': {key: value}})
+                with self.assertRaisesRegex(profiles_mod.ProfileError, key):
+                    profiles_mod.load_setting(key, self.home)
+
     def test_local_profile_cannot_shadow_inline_spec(self):
         for name in ('claude/sonnet', 'codex:o3', 'pi/vendor/model'):
             _write_json(self.project / '.liteorche.json',
@@ -572,6 +582,188 @@ class UsageProbeTests(unittest.TestCase):
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
 
+    def test_claude_fallback_and_safe_errors(self):
+        directory = self.home / '.claude'
+        directory.mkdir()
+        secret = 'test-secret'
+        (directory / '.credentials.json').write_text(json.dumps({
+            'claudeAiOauth': {'accessToken': secret}}), encoding='utf-8')
+        with patch.object(usage_mod.http.client, 'HTTPSConnection') as connect, \
+                patch.object(usage_mod.subprocess, 'run') as security:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"five_hour":{"utilization":92},"seven_day":null}'
+            result = usage_mod.load_and_run_usage_probes(home=self.home)
+            self.assertEqual(result[0]['remaining_percent'], 8)
+            self.assertEqual(result[0]['label'], '5h')
+            connect.assert_called_once_with('api.anthropic.com', timeout=5)
+            security.assert_not_called()
+            response.read.return_value = b'{"five_hour":{"utilization":105}}'
+            result = usage_mod.read_claude_local_quota(directory)
+            self.assertEqual(result[0]['remaining_percent'], 0)
+            self.assertIn('reached', usage_mod.check_quota(result, 'claude')[0])
+            for code in (302, 401):
+                response.status = code
+                conn.request.reset_mock()
+                result = usage_mod.read_claude_local_quota(directory)
+                self.assertEqual(result[0]['error'], 'HTTP %d' % code)
+                self.assertNotIn(secret, str(result))
+                conn.request.assert_called_once()
+            response.status = 200
+            response.read.return_value = secret.encode()
+            self.assertNotIn(secret, str(usage_mod.read_claude_local_quota(directory)))
+            conn.request.side_effect = TimeoutError(secret)
+            result = usage_mod.read_claude_local_quota(directory)
+            self.assertEqual(result[0]['error'], 'timeout')
+            self.assertNotIn(secret, str(result))
+
+    def test_relocated_state_keeps_provider_defaults_and_working_fallback(self):
+        failed = dict(provider='claude', status='error', error='timeout')
+        good = dict(name='claude-local', provider='claude', status='ok', label='5h', remaining_percent=50)
+        with patch.dict(os.environ, LITEORCHE_HOME=str(self.home)), \
+                patch.object(usage_mod, 'run_usage_probes', return_value=[failed]), \
+                patch.object(usage_mod, 'read_codex_local_quota', return_value=[]) as codex, \
+                patch.object(usage_mod, 'read_claude_local_quota', return_value=[good]) as claude:
+            entries = usage_mod.load_and_run_usage_probes()
+            codex.assert_called_once_with()
+            claude.assert_called_once_with()
+        self.assertFalse(usage_mod.check_quota(entries, 'claude', 90)[0])
+        self.assertIn('reached', usage_mod.check_quota(entries, 'claude', 50)[0])
+        self.assertIn('timeout', usage_mod.check_quota([failed], 'claude', 90)[0])
+
+    def test_mixed_user_probes_require_builtin_for_explicit_limit(self):
+        for provider in ('claude', 'codex'):
+            good = dict(provider=provider, name='short', status='ok', label='5h', remaining_percent=80)
+            failed = dict(provider=provider, name='weekly', status='error', error='timeout')
+            local = dict(good, name=provider + '-local', label='weekly')
+            with self.subTest(provider=provider), \
+                    patch.object(usage_mod, 'run_usage_probes', side_effect=lambda *a, **kw: [good, failed]), \
+                    patch.object(usage_mod, 'read_claude_local_quota', return_value=[]) as claude, \
+                    patch.object(usage_mod, 'read_codex_local_quota', return_value=[]) as codex:
+                reader = claude if provider == 'claude' else codex
+                entries = usage_mod.load_and_run_usage_probes(home=self.home)
+                reader.assert_not_called()
+                stop, warning = usage_mod.check_quota(entries, provider)
+                self.assertFalse(stop)
+                self.assertIn('timeout', warning)
+                entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+                self.assertIn('timeout', usage_mod.check_quota(entries, provider, 90)[0])
+                reader.return_value = [local]
+                entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+                self.assertFalse(usage_mod.check_quota(entries, provider, 90)[0])
+
+    def test_strict_quota_requires_clean_builtin_for_unusable_windows(self):
+        for provider in ('claude', 'codex'):
+            local = dict(provider=provider, name=provider + '-local', status='ok',
+                         label='5h', remaining_percent=80)
+            for bad, message in ((dict(remaining_percent=None), 'unavailable'),
+                                 (dict(remaining_percent=-1), 'unavailable'),
+                                 (dict(remaining_percent=101), 'unavailable'),
+                                 (dict(reset_at='2000-01-01T00:00:00Z'), 'stale')):
+                weekly = dict(local, **bad, name='weekly', label='weekly')
+                with self.subTest(provider=provider, bad=bad), \
+                        patch.object(usage_mod, 'run_usage_probes',
+                                     side_effect=lambda *a, **kw: [local.copy(), weekly]), \
+                        patch.object(usage_mod, 'read_claude_local_quota', return_value=[]) as claude, \
+                        patch.object(usage_mod, 'read_codex_local_quota', return_value=[]) as codex:
+                    reader = claude if provider == 'claude' else codex
+                    entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+                    reader.assert_called_once_with(self.home / ('.' + provider))
+                    self.assertIn(message, usage_mod.check_quota(entries, provider, 90)[0])
+                    reader.return_value = [local]
+                    entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+                    stop, warning = usage_mod.check_quota(entries, provider, 90)
+                    self.assertFalse(stop)
+                    self.assertIn(message, warning)
+                    for issue in (bad, dict(status='error', error='timeout')):
+                        mixed = entries + [dict(local, **issue)]
+                        self.assertTrue(usage_mod.check_quota(mixed, provider, 90)[0])
+                    entries[0]['remaining_percent'] = 10
+                    self.assertIn('reached', usage_mod.check_quota(entries, provider, 90)[0])
+
+    def test_strict_quota_requires_fallback_for_unidentified_failure(self):
+        good = dict(provider='claude', name='short', status='ok', label='5h', remaining_percent=80)
+        failed = dict(provider=None, name='weekly', status='error', error='timeout')
+        local = dict(good, name='claude-local', label='weekly')
+        with patch.object(usage_mod, 'run_usage_probes', side_effect=[[good, failed], [good, failed]]), \
+                patch.object(usage_mod, 'read_codex_local_quota', return_value=[]), \
+                patch.object(usage_mod, 'read_claude_local_quota', side_effect=[[], [local]]) as reader:
+            entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+            reader.assert_called_once_with(self.home / '.claude')
+            self.assertIn('timeout', usage_mod.check_quota(entries, 'claude', 90)[0])
+            entries = usage_mod.load_and_run_usage_probes(home=self.home, strict=True)
+            self.assertFalse(usage_mod.check_quota(entries, 'claude', 90)[0])
+
+    def test_mock_keychain_and_weekly_window(self):
+        secret = 'mock-access'
+        with patch.object(usage_mod.sys, 'platform', 'darwin'), \
+                patch.object(usage_mod.subprocess, 'run') as security, \
+                patch.object(Path, 'home', return_value=self.home), \
+                patch.object(usage_mod.http.client, 'HTTPSConnection') as connect:
+            security.return_value.returncode = 44
+            self.assertEqual(usage_mod.read_claude_local_quota(), [])
+            connect.assert_not_called()
+            security.return_value.returncode = 0
+            security.return_value.stdout = json.dumps({'claudeAiOauth': {'accessToken': secret}})
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"seven_day":{"utilization":40,"resets_at":"2030-01-01T00:00:00Z"}}'
+            entries = usage_mod.read_claude_local_quota()
+            self.assertEqual(entries[0]['label'], 'weekly')
+            self.assertEqual(entries[0]['remaining_percent'], 60)
+            self.assertNotIn(secret, str(entries))
+            self.assertNotIn(secret, str(security.call_args))
+
+    def test_invalid_budget(self):
+        for budget in (None, {'check_interval_minutes': True}, {'providers': []},
+                       {'providers': {'fake': {'7d': {'tokens': 1.5}}}},
+                       {'providers': {'fake': {'24h': {'usd': -1}}}},
+                       {'providers': {'fake': {'1h': {'usd': 2}}}}):
+            (self.home / 'profiles.json').write_text(json.dumps({'settings': {'budget': budget}}),
+                                                     encoding='utf-8')
+            with self.assertRaises(profiles_mod.ProfileError):
+                profiles_mod.load_budget(self.home)
+
+    def test_budget_partial_and_undated(self):
+        ledger = self.home / 'usage'
+        ledger.mkdir()
+        for i, cost in enumerate((3, None, 100)):
+            record = dict(provider='fake', cost_usd=cost)
+            if i != 2:
+                record['ended_at'] = datetime.now(timezone.utc).isoformat()
+            (ledger / f'{i}.json').write_text(json.dumps(record), encoding='utf-8')
+        stop, warnings = usage_mod.check_budget(self.home, 'fake', {'5h': {'usd': 4}})
+        self.assertFalse(stop)
+        self.assertIn('incomplete', warnings[0])
+        self.assertTrue(usage_mod.check_budget(self.home, 'fake', {'5h': {'usd': 3}})[0])
+
+    def test_default_limit_for_missing_and_unknown_labels(self):
+        entry = dict(provider='codex', status='ok', remaining_percent=1)
+        for window in (entry, dict(entry, label='custom')):
+            self.assertIn('limit 90%', usage_mod.check_quota([window], 'codex')[0])
+
+    def test_builtin_reader_exceptions_are_private_and_provider_specific(self):
+        for provider, other in (('codex', 'claude'), ('claude', 'codex')):
+            good = dict(provider=other, status='ok', remaining_percent=80)
+            with patch.object(usage_mod, f'read_{provider}_local_quota', side_effect=RuntimeError('secret')), \
+                    patch.object(usage_mod, f'read_{other}_local_quota', return_value=[good]):
+                entries = usage_mod.load_and_run_usage_probes(home=self.home)
+            self.assertCountEqual(entries, [good, usage_mod._probe_error(
+                provider + '-local', 'invalid response', provider=provider)])
+
+    def test_quota_thresholds_and_stale_data(self):
+        now = datetime.now(timezone.utc)
+        entry = dict(provider='claude', status='ok', label='weekly', remaining_percent=9,
+                     reset_at=(now + timedelta(hours=12)).isoformat())
+        check = usage_mod.check_quota
+        self.assertFalse(check([entry], 'claude')[0])
+        self.assertTrue(check([entry], 'claude', 90)[0])
+        self.assertFalse(check([entry], 'pi')[0])
+        entry['reset_at'] = (now - timedelta(hours=1)).isoformat()
+        self.assertIn('stale', check([entry], 'claude', 99)[0])
+        self.assertTrue(check([], 'pi', 90)[0])
+
     def test_probe_rejects_relative_executables(self):
         with patch.object(usage_mod.subprocess, 'run') as run:
             result = usage_mod.run_usage_probes([{'argv': ['./probe']}])
@@ -716,6 +908,22 @@ class CodexLocalQuotaTests(unittest.TestCase):
         self.assertEqual(entries[0]["remaining_percent"], 87.5)
         self.assertEqual(entries[1]["label"], "weekly")
         self.assertEqual(entries[1]["remaining_percent"], 70.0)
+
+    def test_codex_millisecond_and_invalid_reset_times(self):
+        rollout = self.sessions / 'rollout.jsonl'
+
+        def read(reset):
+            window = dict(used_percent=10, resets_at=reset)
+            rollout.write_text(json.dumps({'rate_limits': {'primary': window}}), encoding='utf-8')
+            return usage_mod.read_codex_local_quota(self.codex_home, now=self.now)
+
+        future = int(self.now.timestamp()) + 3600
+        self.assertEqual(read(future * 1000)[0]['reset_at'], '2026-12-29T13:00:00Z')
+        self.assertEqual(read((future - 7200) * 1000), [])
+        for value in (10**30, -10**30, float('nan'), float('inf'), float('-inf'), 'bad', True, None):
+            with self.subTest(value=value):
+                self.assertEqual(read(value), [usage_mod._probe_error(
+                    'codex-local', 'invalid response', provider='codex')])
 
     def test_skips_expired_windows_and_missing_dir(self):
         past = int((self.now - timedelta(minutes=5)).timestamp())

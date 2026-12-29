@@ -458,7 +458,8 @@ def prepare_launch(store, attempt, prompt, spec, session=None, retry_of=None, sa
                 cwd=cwd, prompt=prompt, live_permission=live, retry_of=retry_of,
                 spec=dict(provider=spec['provider'], cwd=cwd, mode=mode, read_only=read_only,
                           thinking=spec.get('thinking'), title=spec.get('title'),
-                          step_id=spec.get('step_id')))
+                          step_id=spec.get('step_id'),
+                          **{k: spec[k] for k in ('step_title', 'phase', 'allow') if k in spec}))
 
 
 def _component(value):

@@ -1,19 +1,22 @@
 """Read-only live view of workers for ``watch``.
 
-Only reads the run records: no writes, no locks, no launches. Records may be
-missing, partial or malformed while workers are writing them.
+Reads run records and queries Git for branch names. Records may be missing,
+partial or malformed while workers are writing them.
 """
 
 import datetime
+from functools import lru_cache
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
 
 from . import runtime as rt
+from .platform_compat import clean_env, redact, resolve_safe_executable, secret_values
 from .supervisor import process_start_time
 
 REFRESH_SECONDS = 2
@@ -266,6 +269,22 @@ def _waiting_expired(worker, now):
             and (now - worker['ended']).total_seconds() > WAITING_EXPIRE_SECONDS)
 
 
+@lru_cache(maxsize=256)
+def _branch(cwd):
+    if not cwd:
+        return '-'
+    fallback = os.path.basename(os.path.normpath(cwd)) or '-'
+    try:
+        git = resolve_safe_executable('git', cwd=cwd)
+        result = subprocess.run([git, '-C', cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+                                env=clean_env(), capture_output=True, text=True, timeout=0.5)
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return fallback
+
+
 def collect(root, watch_started, now, *, show_all=False):
     """Visible workers, most urgent first."""
     rows = []
@@ -302,6 +321,7 @@ def collect(root, watch_started, now, *, show_all=False):
             rows.append(worker)
     rows.sort(key=lambda w: (_ORDER.index(w['label']),
                              w['started'].timestamp() if w['started'] else 0, str(w['dir'])))
+    secrets = secret_values(os.environ)
     for row in rows:
         launch = {}
         try:
@@ -322,8 +342,19 @@ def collect(root, watch_started, now, *, show_all=False):
         elapsed = '--:--'
         if row['started'] and end:
             elapsed = '%02d:%02d' % divmod(max(0, int((end - row['started']).total_seconds())), 60)
+        allow = spec.get('allow')
+        target = '-'
+        if isinstance(allow, list) and allow and _text(allow[0]):
+            target = allow[0] + (' +%d' % (len(allow) - 1) if len(allow) > 1 else '')
+        phase = _text(spec.get('phase'))
+        fields = dict(title=_text(spec.get('step_title')) or _text(spec.get('title')) or '-',
+                      phase=phase if phase in ('impl', 'fix', 'review') else '-',
+                      branch=_branch(_text(spec.get('cwd'))), target=target,
+                      action=_action(row['dir'], row['state'], row['label']))
+        if show_all:
+            fields['worker'] = row['dir'].name
         row.update(name=name, step=_text(spec.get('step_id')) or '-', elapsed=elapsed,
-                   action=_action(row['dir'], row['state'], row['label']))
+                   **redact(fields, secrets))
     return rows
 
 
@@ -333,15 +364,24 @@ def render(rows, width, height=None):
     lines = ['Orche-lite watch  %s  running %d, waiting %d, done %d'
              % ((datetime.datetime.now().strftime('%H:%M:%S'),) + tuple(counts))]
 
-    def row(*cells):
-        sizes = (max(12, min(28, width // 4)), 8, 9, 7)
-        return ' '.join([_fit(c, n, True) for c, n in zip(cells, sizes)] + [_clean(cells[4])])
+    details = any('worker' in r for r in rows)
+    available = width - (18 if details else 0)
+    sizes = (max(8, min(32, available // 4)), 6, max(6, min(24, available // 5)), 9, 7)
+    if details:
+        sizes += (17,)
 
-    lines.append(row('WORKER', 'STEP', 'STATUS', 'TIME', 'ACTION'))
+    def row(title, phase, branch, status, elapsed, worker, action):
+        cells = (title, phase, branch, status, elapsed, worker)
+        return ' '.join([_fit(c, n, True) for c, n in zip(cells, sizes)] + [_clean(action)])
+
+    lines.append(row('TASK TITLE', 'PHASE', 'BRANCH/WORKTREE', 'STATUS', 'TIME', 'WORKER', 'TARGET/ACTION'))
     shown = rows
     if height and len(rows) > height - 3:
         shown = rows[:max(0, height - 4)]
-    lines += [row(r['name'], r['step'], r['label'], r['elapsed'], r['action']) for r in shown]
+    for r in shown:
+        action = r['target'] + (' / ' + r['action'] if r['action'] else '')
+        lines.append(row(r['title'], r['phase'], r['branch'], r['label'], r['elapsed'],
+                         r.get('worker', ''), action))
     if len(shown) < len(rows):
         lines.append('... %d more' % (len(rows) - len(shown)))
     elif not rows:

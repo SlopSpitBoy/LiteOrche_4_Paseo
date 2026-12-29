@@ -133,6 +133,10 @@ class FakeLauncher:
 
 class OrchestrationTestBase(unittest.TestCase):
     def setUp(self):
+        self.load_probes = cli.usage.load_and_run_usage_probes
+        probes = patch.object(cli.usage, 'load_and_run_usage_probes', return_value=[])
+        probes.start()
+        self.addCleanup(probes.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -336,7 +340,8 @@ class LowLevelWorkerTests(OrchestrationTestBase):
     @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
     def test_reuse_checks_identity_and_preserves_read_only(self, resolve):
         store = rt.WorkerStore(None, 'reuse', 'worker')
-        spec = dict(provider='codex/model', cwd=str(self.root), cmd='ask')
+        spec = dict(provider='codex/model', cwd=str(self.root), cmd='ask',
+                    title='Review task', step_title='Original task', phase='review')
         data = orch.prepare_launch(store, 'a', 'task', spec)
         atomic_write_json(store.worker_dir / 'launch-a.json', data)
         store.write_state(dict(status=rt.STARTING, attempt_id='a'))
@@ -354,7 +359,13 @@ class LowLevelWorkerTests(OrchestrationTestBase):
             orch.send('worker', 'follow up')
             resumed = start.call_args.args[1]
             self.assertTrue(resumed['spec']['read_only'])
+            self.assertEqual(resumed['spec']['phase'], 'review')
+            self.assertEqual(resumed['spec']['step_title'], 'Original task')
             self.assertIn('sandbox_mode=read-only', resumed['cmd'])
+            orch.dispatch('reuse', dict(title='New task', kind='impl'), 'task', {},
+                          lambda: None, reuse='worker')
+            reused = start.call_args.args[1]['spec']
+            self.assertEqual((reused['step_title'], reused['phase']), ('New task', 'impl'))
             store.write_state(dict(status=rt.RETRY_WITH_APPROVAL, attempt_id='a', session_id='s'))
             with self.assertRaisesRegex(ValueError, 'read-only'):
                 orch.approve(store, 'a', 'a', 'allow', 'workspace-write')
@@ -1063,6 +1074,249 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertEqual(code, 2)
         self.assertIn('depends_on is not supported', err)
 
+    def test_fix_limit_precedence_and_legacy_state(self):
+        plan = dict(cwd=str(self.root), steps=[self._step('s1')])
+        state = self.root / 'state.json'
+        config = self.home / 'profiles.json'
+        config.write_text(json.dumps({'settings': {'fix_cycles': 4}}))
+        self.assertEqual(orch.Run(plan, state).state['fix_cycles'], 4)
+        for bad in (False, 0, 6, '2', 2.0, None):
+            with self.assertRaisesRegex(orch.ProfileError, 'fix_cycles'):
+                orch.Run(dict(plan, fix_cycles=bad), state)
+        plan['fix_cycles'] = 5
+        run = orch.Run(plan, state)
+        self.assertEqual(run.state.pop('fix_cycles'), 5)
+        run.save()
+        self.assertEqual(orch.Run(plan, state).state['fix_cycles'], 1)
+
+    def _two_fix_run(self, final='pass'):
+        repo = self._git_repo()
+        self.flow_log = self.root / 'flow.jsonl'
+        orch.ADAPTERS['claude'] = FakeAdapter
+        FakeAdapter.script = str(self._script('''
+            emit({'kind': 'session', 'session_id': resume or 'session-' + tag})
+            if '-rev' in tag:
+                status = %r if tag == 's1-rev3' else 'needs-fix'
+                reply = 'Status: ' + status + '\\nFindings: ' + ('none' if status == 'pass' else tag)
+            else:
+                with open('a.txt', 'w') as f:
+                    f.write(tag)
+                reply = 'Status: done\\nVerification: pass'
+            emit({'kind': 'message', 'text': 'ID: ' + tag + '\\n' + reply})
+            emit({'kind': 'completed'})
+        ''' % final, log=self.flow_log))
+        step = self._step('s1', allow=['a.txt'], require_change=True, verify_cmd=['verify'],
+                          review=True, review_provider='claude')
+        return orch.Run(self._plan([step], repo), self.root / 'state.json', 'rfix')
+
+    def test_second_fix_verify_failure_stops_before_review(self):
+        run = self._two_fix_run()
+        with patch.object(orch, 'run_verify', side_effect=[(0, ''), (0, ''), (1, 'bad')]):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('verify_cmd failed', out)
+        row = run.state['steps']['s1']
+        self.assertEqual(row['verify_rc'], 1)
+        self.assertFalse(row['rereview_agent_id'])
+        self.assertEqual(row['past_fixes'][0]['verify_done_phase'], 'fix-1')
+
+    def _resume_verified(self, phase, *, fix_done=False, review=True, state_in_repo=False):
+        run = self._two_fix_run()
+        if state_in_repo:
+            run = orch.Run(run.plan_path, Path(run.cwd) / 'state.json', 'rfix')
+        if not review:
+            step = self._step('s1', allow=['a.txt'], verify_cmd=['verify'])
+            run = orch.Run(self._plan([step], run.cwd), Path(run.cwd) / 'state.json', 'rfix')
+        save = run.save
+
+        def crash_after_result():
+            save()
+            row = run.state['steps']['s1']
+            if row.get('verify_done_phase') == phase and row['fix_done'] == fix_done:
+                raise KeyboardInterrupt
+
+        def verify(*args, **kwargs):
+            path = Path(run.cwd) / 'a.txt'
+            path.write_text('verified ' + path.read_text())
+            return 0, ''
+
+        with patch.object(run, 'save', crash_after_result), patch.object(orch, 'run_verify', verify):
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+        return orch.Run(run.plan_path, run.state_path)
+
+    def _assert_edit_fails_verify(self, phase, **kwargs):
+        run = self._resume_verified(phase, **kwargs)
+        (Path(run.cwd) / 'a.txt').write_text('edited')
+        with patch.object(orch, 'run_verify', return_value=(1, 'bad')) as verify:
+            code, out, err = self._capture(run.execute, out=self._out)
+        verify.assert_called_once()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('verify_cmd failed', out)
+        self.assertEqual(run.state['steps']['s1']['status'], 'FAILED')
+
+    def test_edit_after_impl_verification(self):
+        self._assert_edit_fails_verify('impl')
+
+    def test_edit_after_first_fix_verification(self):
+        self._assert_edit_fails_verify('fix-1')
+
+    def test_edit_after_second_fix_done(self):
+        self._assert_edit_fails_verify('fix-2', fix_done=True)
+
+    def test_edit_before_finish_without_review(self):
+        self._assert_edit_fails_verify('impl', review=False)
+
+    def test_verified_command_writes_and_saved_state_do_not_repeat_verify(self):
+        run = self._resume_verified('impl', review=False)
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(run.execute, out=self._out)
+        verify.assert_not_called()
+        self.assertEqual(code, 0, out + err)
+
+    def test_clean_fix_done_resume_with_state_in_repo_skips_verify(self):
+        run = self._resume_verified('fix-2', fix_done=True, state_in_repo=True)
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(run.execute, out=self._out)
+        verify.assert_not_called()
+        self.assertEqual(code, 0, out + err)
+
+    def test_out_of_scope_edit_after_fix_done_precedes_verify(self):
+        run = self._resume_verified('fix-1', fix_done=True)
+        (Path(run.cwd) / 'other.txt').write_text('edited')
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(run.execute, out=self._out)
+        verify.assert_not_called()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn('UNEXPECTED: other.txt', out)
+
+    def test_crash_after_failed_verify_save_does_not_repeat_command(self):
+        run = self._two_fix_run()
+        save = run.save
+
+        def crash_after_result():
+            save()
+            if run.state['steps']['s1'].get('verify_rc') == 3:
+                raise KeyboardInterrupt
+
+        with patch.object(run, 'save', crash_after_result), \
+                patch.object(orch, 'run_verify', return_value=(3, 'bad')) as verify:
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+            resumed = orch.Run(run.plan_path, run.state_path)
+            self.assertEqual(resumed.state['steps']['s1']['status'], 'FAILED')
+            code, out, err = self._capture(resumed.execute, out=self._out)
+            self.assertEqual(code, 1, out + err)
+            verify.assert_called_once()
+
+    def test_resume_after_second_fix_verify_timeout(self):
+        run = self._two_fix_run()
+        with patch.object(orch, 'run_verify', side_effect=[(0, ''), (0, ''), (124, 'timeout')]):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 124, out + err)
+        resumed = orch.Run(run.plan_path, run.state_path)
+        row = resumed.state['steps']['s1']
+        self.assertNotIn('verify_started', row)
+        self.assertEqual(row['verify_rc'], 124)
+        self.assertFalse(row['rereview_agent_id'])
+        with patch.object(orch, 'run_verify', return_value=(0, '')) as verify:
+            code, out, err = self._capture(resumed.execute, out=self._out)
+        verify.assert_called_once()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(row['verify_done_phase'], 'fix-2')
+        tags = [json.loads(line)['tag'] for line in self.flow_log.read_text().splitlines()]
+        self.assertEqual(tags, ['s1', 's1-rev1', 's1-fix1', 's1-rev2', 's1-fix2', 's1-rev3'])
+
+    def test_interrupted_second_verify_is_not_repeated(self):
+        run = self._two_fix_run()
+        with patch.object(orch, 'run_verify', side_effect=[(0, ''), (0, ''), KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+        resumed = orch.Run(run.plan_path, run.state_path)
+        self.assertEqual(resumed.state['steps']['s1']['verify_started'], 'fix-2')
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(resumed.execute, out=self._out)
+        verify.assert_not_called()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('verify_cmd interrupted', out)
+
+    def test_resume_after_second_verify_uses_latest_findings(self):
+        run = self._two_fix_run()
+        original = run.start_rereview
+
+        def interrupt(step, row):
+            if row.get('past_fixes'):
+                raise KeyboardInterrupt
+            original(step, row)
+
+        with patch.object(run, 'start_rereview', interrupt), patch.object(
+                orch, 'run_verify', return_value=(0, '')) as verify:
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+        self.assertEqual(verify.call_count, 3)
+        (self.home / 'profiles.json').write_text(json.dumps({'settings': {'fix_cycles': 1}}))
+        resumed = orch.Run(run.plan_path, run.state_path)
+        self.assertEqual(resumed.state['fix_cycles'], 2)
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(resumed.execute, out=self._out)
+        verify.assert_not_called()
+        self.assertEqual(code, 0, out + err)
+        calls = [json.loads(line) for line in self.flow_log.read_text().splitlines()]
+        self.assertEqual([c['tag'] for c in calls],
+                         ['s1', 's1-rev1', 's1-fix1', 's1-rev2', 's1-fix2', 's1-rev3'])
+        for call in calls[-2:]:
+            self.assertIn('Findings: s1-rev2', call['prompt'])
+        for call in calls[1::2]:
+            self.assertIn(run.state['snapshots']['s1']['head'], call['prompt'])
+        row = resumed.state['steps']['s1']
+        self.assertEqual(row['stats']['findings'], 2)
+        workers = cli.api._run_workers(run.run_id, row)
+        self.assertEqual(len(workers), 6)
+        for worker in workers:
+            self.assertTrue(orch.archived(orch.lookup(worker['worker_id'], run.run_id)))
+
+    def test_legacy_fix_and_rereview_resume_only_once(self):
+        run = self._two_fix_run()
+        original = run.check_fix_files
+
+        def stop_after_verify(step, row):
+            if row.get('verify_done_phase') == 'fix-1':
+                raise KeyboardInterrupt
+            original(step, row)
+
+        with patch.object(run, 'check_fix_files', stop_after_verify), patch.object(
+                orch, 'run_verify', return_value=(0, '')):
+            with self.assertRaises(KeyboardInterrupt):
+                run.execute(out=self._out)
+        state = json.loads(run.state_path.read_text())
+        state.pop('fix_cycles')
+        state['steps']['s1'].pop('verified_snapshot')
+        state['steps']['s1']['verify_done_phase'] = 'fix'
+        run.state_path.write_text(json.dumps(state))
+        resumed = orch.Run(run.plan_path, run.state_path)
+        with patch.object(orch, 'run_verify') as verify, patch.object(
+                resumed, 'run_rereview', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                resumed.execute(out=self._out)
+        verify.assert_not_called()
+        state = json.loads(run.state_path.read_text())
+        state.pop('fix_cycles')
+        state['steps']['s1']['verify_done_phase'] = 'fix'
+        run.state_path.write_text(json.dumps(state))
+        resumed = orch.Run(run.plan_path, run.state_path)
+        code, out, err = self._capture(resumed.execute, out=self._out)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('re-review still needs-fix', out)
+        self.assertEqual(len(self.flow_log.read_text().splitlines()), 4)
+
+    def test_last_review_still_needs_fix(self):
+        run = self._two_fix_run('needs-fix')
+        with patch.object(orch, 'run_verify', return_value=(0, '')):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('re-review still needs-fix', out)
+        self.assertEqual(len(self.flow_log.read_text().splitlines()), 6)
+
     def test_run_verify_review_fix_rereview_reuses_session(self):
         repo = self._git_repo()
         log = self.root / 'flow_log.jsonl'
@@ -1230,6 +1484,151 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertIn('timeout', out)
         rc, out = orch.run_verify(['definitely-missing-command-xyz'], self.root, timeout=5)
         self.assertEqual(rc, 127)
+
+    def test_budget_pause_and_resume_with_cached_quota(self):
+        plan = self._plan([self._step('first'), self._step('second')], self.root)
+        state = self.root / 'state.json'
+        config = {'settings': {'budget': {'providers': {'fake': {'5h': {'tokens': 10}}}}}}
+        (self.home / 'profiles.json').write_text(json.dumps(config), encoding='utf-8')
+        ledger = self.home / 'usage'
+        ledger.mkdir()
+        record = ledger / 'attempt.json'
+        record.write_text(json.dumps(dict(provider='fake', ended_at=time.time(),
+                                          input_tokens=8, output_tokens=2)), encoding='utf-8')
+        with patch.object(orch.usage, 'load_and_run_usage_probes', return_value=[]) as probes, \
+                patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')) as launch:
+            result = cli.api.run(plan, state, run_id='budget')
+            self.assertEqual(result['status'], 'limit')
+            self.assertFalse(result['finished'])
+            self.assertEqual(result['steps'][0]['status'], 'pending')
+            self.assertEqual(detach._outcome(state, 0), 'limit')
+            self.assertEqual(detach.snapshot(state)['status'], 'limit')
+            launch.assert_not_called()
+            record.unlink()
+            result = cli.api.run(plan, state)
+            self.assertTrue(result['finished'])
+            self.assertEqual(launch.call_count, 2)
+            probes.assert_called_once()
+
+    def test_api_probe_home_follows_only_relocated_roots(self):
+        plan = dict(cwd=str(self.root), steps=[self._step('first')], max_usage=75)
+        other = self.root / 'isolated'
+        other.mkdir()
+        for index, (kwargs, expected) in enumerate((
+                (dict(env={'EXTRA': '1'}), None),
+                (dict(home=other), str(other / '.liteorche')),
+                (dict(env={'LITEORCHE_HOME': str(other)}), str(other)))):
+            with self.subTest(kwargs=kwargs), \
+                    patch.object(orch.usage, 'load_and_run_usage_probes', return_value=[]) as probes:
+                result = cli.api.run(plan, self.root / f'state{index}.json',
+                                     run_id=f'probe{index}', **kwargs)
+                self.assertEqual(result['status'], 'limit')
+                probes.assert_called_once()
+                self.assertEqual(probes.call_args.kwargs['home'], expected)
+                self.assertTrue(probes.call_args.kwargs['strict'])
+
+    def test_api_and_cli_probe_path_and_home(self):
+        marker = self.root / 'seen.txt'
+        python = Path(sys.executable)
+        code = ('import os, sys, pathlib; pathlib.Path(sys.argv[1]).write_text(os.environ["HOME"]); '
+                'print(\'{"provider":"fake","remaining_percent":90}\')')
+        probe = {'argv': [python.name, '-c', code, str(marker)]}
+        (self.home / 'profiles.json').write_text(json.dumps({'usage_probes': [probe]}))
+        plan = self._plan([self._step('first')], self.root)
+        api_home = self.root / 'api-home'
+        api_home.mkdir()
+        env = {'HOME': str(api_home), 'PATH': str(python.parent)}
+        with patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
+                patch.object(orch.usage, 'read_codex_local_quota', return_value=[]), \
+                patch.object(orch.usage, 'read_claude_local_quota', return_value=[]), \
+                patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')), \
+                patch.dict(os.environ, HOME=str(self.home), PATH=str(self.root)):
+            cli.api.run(plan, self.root / 'api.json', run_id='api-probe', env=env)
+            self.assertEqual(marker.read_text(), str(api_home))
+            marker.unlink()
+            os.environ['PATH'] = str(python.parent)
+            args = Namespace(plan=plan, state=self.root / 'cli.json', run_id='cli-probe',
+                             dry_run=False, notify_agent=None)
+            rc, out, err = self._capture(orch.cmd_run, args)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(marker.read_text(), str(self.home))
+
+    def test_limit_status_saves_only_short_scrubbed_reason_and_reads_old_state(self):
+        secret = 'private-test-token'
+        plan = dict(cwd=str(self.root), steps=[self._step('first', env={'API_TOKEN': secret})])
+        state = self.root / 'state.json'
+        reason = 'limit: ' + secret + ' ' + 'x' * 400
+        with patch.object(orch.usage, 'check_budget', return_value=(reason, [])):
+            cli.api.run(plan, state, run_id='scrubbed')
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        shown = saved.pop('limit_reason')
+        self.assertNotIn(secret, shown)
+        self.assertLessEqual(len(shown), 300)
+        self.assertTrue(shown.startswith('limit:'))
+        self.assertEqual(detach.snapshot(state)['error'], shown)
+        state.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(detach.snapshot(state)['error'], '')
+
+    def test_invalid_codex_reset_only_affects_codex_steps(self):
+        sessions = self.home / '.liteorche' / '.codex' / 'sessions'
+        sessions.mkdir(parents=True)
+        window = dict(used_percent=10, resets_at=10**30)
+        (sessions / 'rollout.jsonl').write_text(
+            json.dumps({'rate_limits': {'primary': window}}), encoding='utf-8')
+        good = dict(provider='claude', status='ok', remaining_percent=80)
+        for index, (provider, strict) in enumerate((('claude', True), ('codex', False), ('codex', True))):
+            plan = dict(cwd=str(self.root), steps=[self._step('first', provider=provider)])
+            if strict:
+                plan['max_usage'] = 90
+            with self.subTest(provider=provider, strict=strict), \
+                    patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
+                    patch.object(orch.usage, 'read_claude_local_quota', return_value=[good]), \
+                    patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')) as launch:
+                result = cli.api.run(plan, self.root / f'state{index}.json', run_id=f'quota{index}',
+                                     home=self.home)
+                if provider == 'codex' and strict:
+                    launch.assert_not_called()
+                    self.assertEqual(result['status'], 'limit')
+                    self.assertIn('codex quota lookup failed', result['output'])
+                else:
+                    launch.assert_called_once()
+                    self.assertTrue(result['finished'])
+                    self.assertEqual('WARNING: codex quota lookup failed' in result['output'], provider == 'codex')
+
+    def test_explicit_quota_rechecks_on_resume(self):
+        plan = dict(cwd=str(self.root), steps=[self._step('first')], max_usage=75)
+        state = self.root / 'state.json'
+        good = dict(provider='fake', status='ok', remaining_percent=90)
+        with patch.object(orch.usage, 'load_and_run_usage_probes', side_effect=[[], [good]]), \
+                patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')):
+            paused = cli.api.run(plan, state, run_id='quota')
+            self.assertEqual(paused['stop_reason'], 'limit')
+            self.assertIn('missing', paused['output'])
+            snapshot = detach.snapshot(state, redact=True)
+            self.assertEqual(snapshot['error'], 'fake quota data missing')
+            self.assertIn(snapshot['error'], detach.format_status(snapshot))
+            self.assertTrue(cli.api.run(plan, state)['finished'])
+            self.assertNotIn('limit_reason', json.loads(state.read_text(encoding='utf-8')))
+
+    def test_resumed_running_step_does_not_save_previous_limit(self):
+        plan = dict(cwd=str(self.root), steps=[self._step('first')], max_usage=75)
+        state = self.root / 'state.json'
+        good = dict(provider='fake', status='ok', remaining_percent=90)
+
+        def interrupt(run, step, row):
+            row['status'] = 'RUNNING'
+            run.save()
+            raise KeyboardInterrupt
+
+        with patch.object(orch.usage, 'load_and_run_usage_probes', side_effect=[[], [good]]), \
+                patch.object(orch.Run, 'run_step', interrupt):
+            self.assertEqual(cli.api.run(plan, state, run_id='resume')['stop_reason'], 'limit')
+            with self.assertRaises(KeyboardInterrupt):
+                cli.api.run(plan, state)
+        saved = json.loads(state.read_text(encoding='utf-8'))
+        self.assertEqual(saved['steps']['first']['status'], 'RUNNING')
+        self.assertEqual(saved['stop_reason'], '')
+        self.assertNotIn('limit_reason', saved)
 
     def test_run_checkpoint_stops_and_resumes(self):
         repo = self._git_repo()

@@ -162,6 +162,8 @@ class CliTests(unittest.TestCase):
         preview = self.invoke('init', '--workflow', '--dry-run')
         self.assertIn('claude, codex, pi, gemini, agy', preview)
         self.assertIn('omp', preview)
+        for item in ('BACKLOG.md', 'DEAD_ENDS.md', 'history/'):
+            self.assertIn('workflow/' + item, preview.replace('\\', '/'))
         self.assertFalse(config.parent.exists())
         workflow = self.root / 'workflow'
         self.assertFalse(workflow.exists())
@@ -178,7 +180,35 @@ class CliTests(unittest.TestCase):
         self.assertEqual(config.read_text(), 'preserve')
         self.assertEqual(board.read_text(), 'in progress')
         self.assertTrue((workflow / 'PLAN.md').is_file())
+        self.assertTrue((workflow / 'history').is_dir())
+        board.unlink()
+        self.invoke('init', '--workflow')
+        for name, purpose in {
+            'PLAN': 'The approved spec and steps for the current task.',
+            'BOARD': 'Live status and next step only. Keep this file to at most 20 lines.',
+            'NOTES': 'Investigation for the current step only. Do not list to-dos.',
+            'BACKLOG': 'Follow-up work only.',
+            'DEAD_ENDS': 'Permanent do-not-retry constraints only.',
+        }.items():
+            title, comment = (workflow / (name + '.md')).read_text().splitlines()
+            self.assertRegex(title, r'^# [A-Za-z ]+$')
+            self.assertEqual(comment, '<!-- ' + purpose + ' -->')
         spawn.assert_not_called()
+
+    def test_init_settings_preserve_config(self):
+        config = self.onboarding()
+        self.invoke('init', '--fix-cycles', '5', '--dry-run')
+        self.assertFalse(config.exists())
+        self.invoke('init', '--fix-cycles', '5')
+        doc = json.loads(config.read_text())
+        self.assertEqual(doc['settings'], {'fix_cycles': 5})
+        doc['settings']['other'] = True
+        config.write_text(json.dumps(doc))
+        self.invoke('init', '--debate-rounds', '1', '--dry-run')
+        self.assertEqual(json.loads(config.read_text()), doc)
+        self.invoke('init', '--debate-rounds', '1')
+        doc['settings']['debate_rounds'] = 1
+        self.assertEqual(json.loads(config.read_text()), doc)
 
     def test_init_ignores_current_and_relative_path(self):
         config = self.onboarding()
@@ -453,6 +483,37 @@ class CliTests(unittest.TestCase):
         self.assertTrue(output.endswith('Unverified: none'))
         log, = self.root.glob('orche-output-*.log')
         self.assertEqual(log.read_bytes(), text.encode())
+
+    def test_watch_task_metadata_and_legacy_launch(self):
+        import datetime
+        from liteorche import watch
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        worker = self.root / 'runs/run/workers/internal-worker'
+        worker.mkdir(parents=True)
+        state = dict(status='COMPLETED', attempt_id='a1', updated_at=now.isoformat())
+        (worker / 'state.json').write_text(json.dumps(state))
+        launch = worker / 'launch-a1.json'
+        spec = dict(title='Old title', cwd=str(self.root))
+        launch.write_text(json.dumps(dict(spec=spec)))
+        with patch.dict(os.environ, GIT_DIR='other', GIT_WORK_TREE='other'), \
+                patch.object(watch, 'resolve_safe_executable', return_value='safe-git') as resolve, \
+                patch.object(watch.subprocess, 'run', return_value=Mock(returncode=0, stdout='topic\n')) as git:
+            old, = watch.collect(self.root, now, now)
+            self.assertEqual((old['title'], old['phase'], old['target']), ('Old title', '-', '-'))
+            spec.update(step_title='Task\x1b title', phase='fix', allow=['one.py', 'two.py'])
+            launch.write_text(json.dumps(dict(spec=spec)))
+            line = watch.render(watch.collect(self.root, now, now), 120)[2]
+            for text in ('Task title', 'fix', 'topic', 'one.py +1'):
+                self.assertIn(text, line)
+            self.assertNotIn('internal-worker', line)
+            rows = watch.collect(self.root, now, now, show_all=True)
+            self.assertIn('internal-worker', watch.render(rows, 120)[2])
+            resolve.assert_called_once_with('git', cwd=str(self.root))
+            git.assert_called_once()
+            self.assertEqual(git.call_args.args[0][0], 'safe-git')
+            for key in ('GIT_DIR', 'GIT_WORK_TREE'):
+                self.assertNotIn(key, git.call_args.kwargs['env'])
 
     def test_watch_hides_archived_stale_and_expired_waiting(self):
         import datetime

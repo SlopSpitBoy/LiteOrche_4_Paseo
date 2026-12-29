@@ -304,7 +304,8 @@ def _outcome(state, code):
     if code == 0:
         if not isinstance(data, dict):
             return 'failed'
-        return 'checkpoint' if data.get('stop_reason') == 'checkpoint' else 'completed'
+        reason = data.get('stop_reason')
+        return reason if reason in ('checkpoint', 'limit') else 'completed'
     if code == 124:
         return 'timeout'
     data = data or {}
@@ -409,15 +410,19 @@ def snapshot(state, redact=False):
             record = dict(latest, status='interrupted')
         else:
             record = latest
+    data = _read_json(state) or {}
+    if record is None and data.get('stop_reason') == 'limit' and not _owner_held(state):
+        record = dict(status='limit')
     if record is None:
         if not _owner_held(state):
             raise ValueError('No background or running run is recorded for this state: %s'
                              % state)
         record = dict(status='running')  # a foreground run
-    data = _read_json(state) or {}
     rows = data.get('steps') if isinstance(data.get('steps'), dict) else {}
     run_id = data.get('run_id') or ''
     status = record['status']
+    if status == 'completed' and data.get('stop_reason') == 'limit':
+        status = 'limit'
     running = status == 'running'
     approvals, steers = [], []
     if run_id:
@@ -451,6 +456,9 @@ def snapshot(state, redact=False):
     if status == 'needs_input':
         result['next'] = ('Answer with approve, then check status again.' if running else
                           'Answer with approve, then rerun the same command and state.')
+    elif status == 'limit':
+        result['error'] = data.get('limit_reason') or ''
+        result['next'] = 'Rerun the same command and state when the limit clears.'
     elif status == 'interrupted':
         result['next'] = 'Inspect the files, then rerun the same command and state.'
     if redact:

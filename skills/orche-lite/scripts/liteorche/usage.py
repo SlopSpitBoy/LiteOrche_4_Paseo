@@ -14,7 +14,10 @@ Standard library only, Python 3.9+.
 """
 
 import json
+import http.client
 import os
+import socket
+import sys
 import re
 import subprocess
 import tempfile
@@ -85,7 +88,10 @@ def _parse_ts(value):
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _format_ts(value):
@@ -342,7 +348,7 @@ def _build_bucket(records):
     return bucket
 
 
-def summarize_usage(root, since_hours=None):
+def summarize_usage(root, since_hours=None, *, undated=None):
     """Summarize ledger records grouped by provider and model.
 
     Missing provider/model values are grouped under ``"unknown"``. Token and
@@ -361,6 +367,9 @@ def summarize_usage(root, since_hours=None):
             ts = _parse_ts(record.get("ended_at")) or _parse_ts(
                 record.get("started_at")
             )
+            if ts is None and undated is not None:
+                undated.add(_normalize_label(record.get('provider')))
+                continue
             if ts is not None and ts < cutoff:
                 continue
         filtered.append(record)
@@ -383,6 +392,26 @@ def summarize_usage(root, since_hours=None):
         "by_provider_model": by_provider_model,
         "total": total,
     }
+
+
+def check_budget(root, provider, windows):
+    """Token caps count input_tokens + output_tokens, not cache or reasoning subsets."""
+    warnings = []
+    for window, caps in windows.items():
+        undated = set()
+        hours = {'5h': 5, '24h': 24, '7d': 168}[window]
+        summary = summarize_usage(root, hours, undated=undated)
+        groups = [g for g in summary['by_provider_model'] if g['provider'] == provider]
+        for unit, cap in caps.items():
+            fields = ('cost_usd',) if unit == 'usd' else ('input_tokens', 'output_tokens')
+            known = _sum_known([g[field] for g in groups for field in fields])
+            label = f'{provider} {window} {unit} budget'
+            if known is not None and known >= cap:
+                return f'{label} reached ({known} >= {cap})', warnings
+            if provider in undated or any(g[field] is None or field in g.get('partial_fields', ())
+                                          for g in groups for field in fields):
+                warnings.append(f'{label} total is incomplete')
+    return '', warnings
 
 
 def _normalize_probe_specs(probes_config):
@@ -440,7 +469,7 @@ def _parse_probe_output(stdout):
     return payload
 
 
-def run_usage_probes(probes_config, timeout=15):
+def run_usage_probes(probes_config, timeout=15, *, env=None):
     """Run user-global external usage probes and parse their JSON responses.
 
     Each probe supplies an argv list (never a shell string). Response contract:
@@ -490,7 +519,8 @@ def run_usage_probes(probes_config, timeout=15):
                 )
                 continue
             completed = subprocess.run(
-                [resolve_safe_executable(argv[0]), *argv[1:]],
+                [resolve_safe_executable(argv[0], env=env), *argv[1:]],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -664,12 +694,19 @@ def read_codex_local_quota(codex_home=None, now=None):
                     continue
                 resets_at = win.get("resets_at")
                 reset_iso = None
-                if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+                if 'resets_at' in win:
+                    try:
+                        if type(resets_at) not in (int, float):
+                            raise ValueError
+                        if resets_at >= 1_000_000_000_000:
+                            resets_at /= 1000
+                        reset = datetime.fromtimestamp(resets_at, tz=timezone.utc)
+                    except (ValueError, OverflowError, OSError):
+                        entries.append(_probe_error('codex-local', 'invalid response', provider='codex'))
+                        continue
                     if resets_at <= now_ts:
                         continue
-                    reset_iso = datetime.fromtimestamp(
-                        resets_at, tz=timezone.utc
-                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    reset_iso = reset.strftime("%Y-%m-%dT%H:%M:%SZ")
                 remaining = round(max(0.0, min(100.0, 100.0 - float(used))), 1)
                 entries.append(
                     {
@@ -686,20 +723,172 @@ def read_codex_local_quota(codex_home=None, now=None):
     return []
 
 
-def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True):
+def read_claude_local_quota(claude_home=None):
+    """Use the local OAuth token in memory for a single, non-redirecting GET."""
+    def error(reason):
+        return [_probe_error('claude-local', reason, provider='claude')]
+
+    try:
+        raw = None
+        if claude_home is None and sys.platform == 'darwin':
+            item = subprocess.run(
+                ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+                capture_output=True, timeout=5, check=False)
+            if item.returncode == 0:
+                raw = item.stdout
+            elif item.returncode != 44:
+                return error('keychain unavailable')
+        if raw is None:
+            directory = Path(claude_home) if claude_home is not None else Path.home() / '.claude'
+            try:
+                raw = (directory / '.credentials.json').read_bytes()
+            except FileNotFoundError:
+                return []
+        token = json.loads(raw)['claudeAiOauth']['accessToken']
+        if not isinstance(token, str) or not re.fullmatch(r'[!-~]+', token):
+            return error('invalid credentials')
+    except subprocess.TimeoutExpired:
+        return error('timeout')
+    except Exception:
+        return error('invalid credentials')
+
+    try:
+        conn = http.client.HTTPSConnection('api.anthropic.com', timeout=5)
+        conn.set_debuglevel(0)
+        try:
+            conn.request('GET', '/api/oauth/usage', headers={
+                'Authorization': 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20'})
+            response = conn.getresponse()
+            if response.status != 200:
+                return error('HTTP %d' % response.status)
+            body = response.read(65537)
+        finally:
+            conn.close()
+    except (TimeoutError, socket.timeout):
+        return error('timeout')
+    except Exception:
+        return error('request failed')
+    try:
+        if len(body) > 65536:
+            return error('response too large')
+        payload = json.loads(body)
+        entries = []
+        for key, label in (('five_hour', '5h'), ('seven_day', 'weekly')):
+            window = payload.get(key)
+            if window is None:
+                continue
+            used = window.get('utilization')
+            if type(used) not in (int, float) or not 0 <= used < float('inf'):
+                return error('invalid response')
+            reset = window.get('resets_at')
+            if reset is not None:
+                if not isinstance(reset, str) or _parse_ts(reset) is None:
+                    return error('invalid response')
+                reset = _format_ts(reset)
+            entries.append(dict(name='claude-local', provider='claude', status='ok',
+                                label=label, remaining_percent=max(0, 100 - used), reset_at=reset))
+        return entries or error('invalid response')
+    except Exception:
+        return error('invalid response')
+
+
+def _matches_quota_provider(entry, provider, strict):
+    if entry.get('provider'):
+        return entry['provider'] == provider
+    # A failed probe may have been relying on its output to identify the provider.
+    return entry.get('name') == provider or (strict and entry.get('status') != 'ok')
+
+
+def _quota_data_issue(entry, reset, now):
+    if entry.get('reset_at') is not None and (not reset or reset <= now):
+        return 'quota data is stale'
+    left = entry.get('remaining_percent')
+    if type(left) not in (int, float) or not 0 <= left <= 100:
+        return 'quota data unavailable'
+    return ''
+
+
+def check_quota(entries, provider, maximum=None):
+    """Return a stop reason and a non-blocking lookup warning."""
+    now = _utcnow()
+    failure = ''
+    lookup_error = ''
+    found = False
+    builtin_ok = False
+    builtin_error = ''
+    for entry in entries:
+        if not _matches_quota_provider(entry, provider, maximum is not None):
+            continue
+        builtin = provider in ('claude', 'codex') and entry.get('name') == provider + '-local'
+        if entry.get('status') != 'ok':
+            detail = str(entry.get('error', ''))
+            if not re.fullmatch(r'HTTP [0-9]{3}|timeout|invalid credentials|invalid response|'
+                                r'request failed|keychain unavailable|response too large', detail):
+                detail = ''
+            lookup_error = f'{provider} quota lookup failed' + (f': {detail}' if detail else '')
+            if builtin:
+                builtin_error = lookup_error
+            continue
+        reset = _parse_ts(entry.get('reset_at'))
+        issue = _quota_data_issue(entry, reset, now)
+        if issue:
+            failure = f'{provider} {issue}'
+            if builtin:
+                builtin_error = failure
+            continue
+        left = entry['remaining_percent']
+        found = True
+        if builtin:
+            builtin_ok = True
+        label = str(entry.get('label') or '').lower()
+        limit = maximum
+        if limit is None:
+            if label in ('weekly', '7d', 'seven_day', 'secondary'):
+                limit = 95 if reset and reset - now <= timedelta(hours=24) else 90
+            else:
+                limit = 90
+        if 100 - left >= limit:
+            return f'{provider} quota reached ({100 - left:g}% used, limit {limit:g}%)', ''
+    warning = failure or lookup_error
+    if maximum is not None:
+        if builtin_error:
+            return builtin_error, ''
+        if not found or (warning and not builtin_ok):
+            return warning or f'{provider} quota data missing', ''
+    return '', warning
+
+
+def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, strict=False, env=None):
     """Load user-global probes only (ignoring project-local) and run them.
 
-    When ``include_builtin`` is true and no user probe succeeds for ``codex``,
-    appends local Codex session quota readings if available.
+    Built-ins fill missing providers without crossing an isolated home boundary.
     """
     try:
         probes_config = load_usage_probes(home=home)
     except Exception as exc:
         results = [_probe_error("usage_probes", exc)]
     else:
-        results = run_usage_probes(probes_config, timeout=timeout)
-    if include_builtin and not any(
-        r.get("status") == "ok" and r.get("provider") == "codex" for r in results
-    ):
-        results.extend(read_codex_local_quota())
+        results = run_usage_probes(probes_config, timeout=timeout, env=env)
+    if include_builtin:
+        for provider, reader in (('codex', read_codex_local_quota),
+                                 ('claude', read_claude_local_quota)):
+            matching = [r for r in results if _matches_quota_provider(r, provider, strict)]
+            if strict:
+                now = _utcnow()
+                # A user-defined name cannot stand in for the built-in reader.
+                for entry in matching:
+                    if entry.get('name') == provider + '-local':
+                        entry['name'] = 'user-' + entry['name']
+            if (not any(r.get('status') == 'ok' and r.get('provider') == provider
+                        and r.get('remaining_percent') is not None for r in matching)
+                    or (strict and any(r.get('status') != 'ok' or
+                                       _quota_data_issue(r, _parse_ts(r.get('reset_at')), now)
+                                       for r in matching))):
+                try:
+                    if home is not None:
+                        results.extend(reader(Path(home) / ('.' + provider)))
+                    else:
+                        results.extend(reader())
+                except Exception:
+                    results.append(_probe_error(provider + '-local', 'invalid response', provider=provider))
     return results

@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from . import runtime as rt
-from . import steer
+from . import steer, usage
 from .git_checks import (GitError, check_files, cmd_check_files, cmd_snapshot,
                          committed_paths, git, git_head, git_root, git_status_paths,
                          in_git_repo, path_state, snapshot, staged_entries)
@@ -22,7 +22,7 @@ from .parallel_run import (ParallelRun, _load_parallel_state, _parallel_lock,
                            cmd_clean, cmd_merge, cmd_run_parallel)
 from .platform_compat import (acquire_lock, atomic_write_json, clean_env, is_locked,
                               merge_env, resolve_safe_executable, run_process_group)
-from .profiles import ProfileError, resolve_profile
+from .profiles import ProfileError, load_budget, load_setting, resolve_profile, validate_setting
 from .run_stats import format_stats, step_stats
 from .runtime import ADAPTERS
 from .supervisor import (_request_id, _terminate_saved_child, cancel_worker,
@@ -184,6 +184,7 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
     store = rt.WorkerStore(None, run_id, worker, home=home, env=runtime_env)
     with acquire_lock(store.worker_dir / 'dispatch.lock'):
         session = previous = None
+        step_title = spec.get('step_title') or spec.get('title')
         if reuse:
             state = store.read_state()
             session = state.get('session_id')
@@ -201,12 +202,15 @@ def dispatch(run_id, spec, prompt, row, save, reuse=None, key='agent_id', phase=
                 env = merge_env(previous_env if previous_env is not None else {}, env)
             spec = {**previous['spec'], **spec, 'read_only': bool(inherited or rt.is_read_only(spec))}
         attempt = secrets.token_hex(12)
+        spec = dict(spec, phase='review' if phase == 'rereview' else phase or spec.get('kind') or spec.get('phase'),
+                    step_title=step_title or spec.get('step_title') or spec.get('title'))
         data = prepare_launch(store, attempt, prompt, spec, session, previous=previous,
                               home=home, env=launch_env(env, runtime_env),
                               profile_home=previous.get('profile_home') if previous else None)
         if reuse and phase == 'fix' and data['permissions'] != previous.get('permissions'):
             raise _FixPermissionsChanged()
         if phase:
+            row.pop('fix_pending', None)
             row.update(phase=phase, labels={'orche_run': run_id, 'orche_step': spec['step_id']})
             row[phase + '_worker_id'] = worker
             row[phase + '_attempt_id'] = attempt
@@ -1203,6 +1207,12 @@ class Run:
         steps = plan.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ValueError("plan requires non-empty steps[]")
+        if 'fix_cycles' in plan:
+            validate_setting('fix_cycles', plan['fix_cycles'])
+        self.max_usage = plan.get('max_usage')
+        if 'max_usage' in plan and (type(self.max_usage) not in (int, float)
+                                    or not 0 < self.max_usage <= 100):
+            raise ValueError('max_usage must be a number above 0 and at most 100')
         self.steps = []
         seen = set()
         for index, raw_step in enumerate(steps):
@@ -1296,6 +1306,7 @@ class Run:
                 for key, value in self._new_row().items():
                     row.setdefault(key, value)
             self.state.setdefault("snapshots", {})
+            validate_setting('fix_cycles', self.state.setdefault('fix_cycles', 1))
             self.state.setdefault("fix_snapshots", {})
             self.state.setdefault("review_snapshots", {})
             self.state.setdefault("notified", False)
@@ -1305,6 +1316,8 @@ class Run:
             self.state = {
                 "run_id": self.run_id,
                 "plan_sha256": self.plan_digest,
+                "fix_cycles": (plan['fix_cycles'] if 'fix_cycles' in plan else
+                               load_setting('fix_cycles', profile_home_for(self.home, self.env))),
                 "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "snapshots": {},
                 "fix_snapshots": {},
@@ -1419,6 +1432,7 @@ class Run:
     def start_worker_phase(self, step, row, phase, tag, title, provider, brief, kind,
                            mode=None, thinking=None, reuse=None):
         spec = dict(step_id=tag, title=title, provider=provider, cwd=str(self.cwd), kind=kind,
+                    step_title=step['title'], allow=step['allow'],
                     mode=mode, thinking=thinking, read_only=kind == 'review' or step.get('read_only', False))
         prompt = self.write_brief(
             tag, brief, kind,
@@ -1737,6 +1751,15 @@ class Run:
             raise RunError(f"{sid} review status: {status_line.strip()}")
         return reply, row["review_status"] == "needs-fix"
 
+    @staticmethod
+    def _cycle(row):
+        return len(row.get('past_fixes', [])) + 1
+
+    @staticmethod
+    def _findings(row):
+        past = row.get('past_fixes')
+        return past[-1]['rereview_reply'] if past else row.get('review_reply', '')
+
     def rereview_brief(self, step, row):
         sid = step["step_id"]
         head = self.state["snapshots"].get(sid, {}).get("head") or ""
@@ -1745,7 +1768,8 @@ class Run:
             "Read-only re-review in the same session. Do NOT edit, create, or delete any files.",
             f"The implementer fixed your previous findings for step {sid}.",
         ]
-        lines.extend(steer_lines(row, sid + '-rev2'))
+        lines.extend(steer_lines(row, f'{sid}-rev{self._cycle(row) + 1}'))
+        lines.extend(['Previous review findings:', self._findings(row)])
         if fix_changed:
             lines.append(f"Fix-changed files (inspect first): {', '.join(fix_changed)}")
         lines.append(f"All changed files: {', '.join(row['changed']) or 'none'}")
@@ -1762,7 +1786,7 @@ class Run:
         sid = step['step_id']
         prev = row.get('review_agent_id')
         reuse = None
-        if prev and not fresh:
+        if prev and not fresh and not row.get('past_fixes'):
             try:
                 store = lookup(prev, self.run_id, **self._rt_kwargs())
                 state = store.read_state()
@@ -1770,20 +1794,21 @@ class Run:
                     reuse = prev
             except (ValueError, OSError):
                 pass
+        tag = f'{sid}-rev{self._cycle(row) + 1}'
         brief = (self.rereview_brief(step, row) if reuse else
-                 self.review_brief(step, row, prior_findings=row['review_reply'],
-                                   tag=sid + '-rev2'))
-        self.start_worker_phase(step, row, 'rereview', sid + '-rev2', f'[Orche] re-review {sid}',
+                 self.review_brief(step, row, prior_findings=self._findings(row), tag=tag))
+        self.start_worker_phase(step, row, 'rereview', tag, f'[Orche] re-review {sid}',
                                 step['review_provider'], brief, 'review', reuse=reuse)
 
     def run_rereview(self, step, row):
         sid = step['step_id']
-        rev2_id = sid + '-rev2'
+        review_id = f'{sid}-rev{self._cycle(row) + 1}'
         if row.get('rereview_done'):
+            archive_quietly(row['rereview_agent_id'], **self._rt_kwargs())
             return row['rereview_reply'], row['review_status'] == 'needs-fix'
         agent_id = row['rereview_agent_id']
         try:
-            self.wait_worker(row, rev2_id, step['timeout'])
+            self.wait_worker(row, review_id, step['timeout'])
         except RunError as exc:
             if (exc.status or exc.code == 124 or agent_id != row['review_agent_id']
                     or lookup(agent_id, **self._rt_kwargs()).read_state()['status'] != rt.FAILED):
@@ -1792,7 +1817,7 @@ class Run:
             self.start_rereview(step, row, fresh=True)
             return self.run_rereview(step, row)
         reply = extract_reply(agent_id, **self._rt_kwargs())
-        ok, reason = matches_expected(reply, rev2_id, "review", self.scrub)
+        ok, reason = matches_expected(reply, review_id, "review", self.scrub)
         if not ok:
             raise RunError(f"{sid} invalid re-review reply: {reason}")
         status_line = next(
@@ -1811,7 +1836,7 @@ class Run:
         return reply, row["review_status"] == "needs-fix"
 
     def fix_brief(self, step, row, review_reply):
-        tag = f"{step['step_id']}-fix1"
+        tag = f"{step['step_id']}-fix{self._cycle(row)}"
         return (
             assign_step_id(step["brief"].strip(), tag)
             + "".join("\n" + line for line in steer_lines(row, tag))
@@ -1840,8 +1865,14 @@ class Run:
 
     def run_fix(self, step, row):
         sid = step["step_id"]
-        fix_id = f"{sid}-fix1"
+        fix_id = f"{sid}-fix{self._cycle(row)}"
         if row.get("fix_done"):
+            if row.get('verified_snapshot') and step['verify_cmd'] is not None:
+                self.save()
+                self.check_fix_files(step, row)
+                self.verify_step(step, row)
+                self.check_fix_files(step, row)
+            archive_quietly(row['fix_agent_id'], **self._rt_kwargs())
             return
         agent_id = row['fix_agent_id']
         self.wait_worker(row, fix_id, step['timeout'])
@@ -1967,10 +1998,22 @@ class Run:
         if step["verify_cmd"] is None:
             return
         phase = row.get("phase", "impl")
-        if row.get("verify_started") == phase:  # it may still be running
+        if phase == 'fix':
+            phase = f'fix-{self._cycle(row)}'
+            if phase == 'fix-1' and row.get('verify_done_phase') == 'fix':
+                row['verify_done_phase'] = phase
+        if row.get("verify_started"):  # it may still be running
             raise RunError(f"{sid} verify_cmd interrupted; refusing to rerun")
         if row.get("verify_done_phase") == phase and row.get("verify_rc") == 0:
-            return
+            verified = row.get('verified_snapshot')
+            if not verified:
+                return
+            changed, rc, error = check_files(verified, [], step['no_commit'], False, cwd=self.cwd)
+            _, rc, error = self._filter_saved_state(changed, rc, error, [], False, verified)
+            if not rc:
+                return
+            if rc == 5:
+                raise RunError(f"{sid} file check failed (rc {rc}): {error}", code=rc)
         env = self._child_env(step.get("env"))
         row["verify_started"] = phase
         self.save()
@@ -1980,7 +2023,11 @@ class Run:
         output = self.scrub(output)
         row["verify_rc"] = rc
         if rc == 0:
+            if self.state['snapshots'].get(sid, {}).get('git'):
+                row['verified_snapshot'] = snapshot(cwd=self.cwd)
             row["verify_done_phase"] = phase
+        elif rc != 124:
+            row["status"] = "FAILED"
         self.save()
         if rc != 0:
             raise RunError(
@@ -1998,6 +2045,28 @@ class Run:
                 row["archive_error"] = error
             self.save()
 
+    def _prepare_fix(self, step, row):
+        sid = step['step_id']
+        snap = self.state['fix_snapshots'].get(sid)
+        if row.get('rereview_done'):
+            snap = snapshot(cwd=self.cwd)
+            # Keep the active cycle in the standard fields used by status and recovery.
+            fields = ('fix_agent_id', 'fix_worker_id', 'fix_attempt_id', 'fix_done', 'fix_changed',
+                      'rereview_agent_id', 'rereview_worker_id', 'rereview_attempt_id',
+                      'rereview_reply', 'rereview_done', 'review_status', 'verify_rc', 'verify_done_phase')
+            previous = {key: row.get(key) for key in fields}
+            previous['fix_snapshot'] = self.state['fix_snapshots'][sid]
+            previous['review_snapshot'] = self.state['review_snapshots'][sid]
+            row.setdefault('past_fixes', []).append(previous)
+            defaults = self._new_row()
+            for key in fields:
+                if key != 'review_status':
+                    row[key] = defaults.get(key)
+        self.state['fix_snapshots'][sid] = snap if snap is not None else snapshot(cwd=self.cwd)
+        row.update(phase='fix', fix_pending=True, verify_rc=None)
+        self.verify_outputs.pop(sid, None)
+        self.save()
+
     def run_step(self, step, row):
         sid = step["step_id"]
         if row["status"] == "DONE":
@@ -2006,6 +2075,8 @@ class Run:
             raise RunError(f"step previously failed; refusing to relaunch {sid}")
         if row["status"] not in ("pending", "launching", "RUNNING", "NEEDS_INPUT"):
             raise RunError(f"unexpected step state for {sid}: {row['status']}")
+        if row.get('verify_started'):
+            raise RunError(f"{sid} verify_cmd interrupted; refusing to rerun")
         if row["status"] == "NEEDS_INPUT":
             row.update(status="RUNNING", error="")
             self.save()
@@ -2044,40 +2115,46 @@ class Run:
             if sid not in self.state["review_snapshots"]:
                 self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
-            review_reply, needs_fix = self.run_review(step, row)
+            _, needs_fix = self.run_review(step, row)
             self.check_review_files(step, row)
             self.check_step_files(step, row)
             if not needs_fix:
                 self.finish_step(step, row)
                 return
-            if sid not in self.state["fix_snapshots"]:
-                self.state["fix_snapshots"][sid] = snapshot(cwd=self.cwd)
+            self._prepare_fix(step, row)
+        while row.get('phase') in ('fix', 'rereview'):
+            if row.get('fix_pending'):
+                fix_id = f'{sid}-fix{self._cycle(row)}'
+                args = (step, row, 'fix', fix_id, f'[Orche] fix {sid}', step['provider'],
+                        self.fix_brief(step, row, self._findings(row)), 'impl',
+                        step.get('mode'), step.get('thinking'))
+                try:
+                    reuse = None if row.get('past_fixes') else self.fix_session(row)
+                    self.start_worker_phase(*args, reuse=reuse)
+                except _FixPermissionsChanged:
+                    # Pre-launch only. Never retry a possibly executed edit.
+                    self.start_worker_phase(*args)
+            if row['phase'] == 'fix':
+                self.run_fix(step, row)
+                self.state['review_snapshots'][sid] = snapshot(cwd=self.cwd)
                 self.save()
-            fix_id = f"{sid}-fix1"
-            args = (step, row, 'fix', fix_id, f'[Orche] fix {sid}', step['provider'],
-                    self.fix_brief(step, row, review_reply), 'impl', step.get('mode'), step.get('thinking'))
-            try:
-                self.start_worker_phase(*args, reuse=self.fix_session(row))
-            except _FixPermissionsChanged:
-                # Pre-launch only. Never retry a possibly executed edit.
-                self.start_worker_phase(*args)
-        if row.get("phase") == "fix":
-            self.run_fix(step, row)
-            self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
-            self.save()
-            self.start_rereview(step, row)
-        if row.get("phase") == "rereview":
+                self.start_rereview(step, row)
             if sid not in self.state["review_snapshots"]:
                 self.state["review_snapshots"][sid] = snapshot(cwd=self.cwd)
                 self.save()
             reply, needs_fix = self.run_rereview(step, row)
+            if not row.get('past_fixes') and row['review_agent_id'] != row['rereview_agent_id']:
+                archive_quietly(row['review_agent_id'], **self._rt_kwargs())
             self.check_review_files(step, row)
             self.check_step_files(step, row)
-            if needs_fix:
+            if not needs_fix:
+                self.finish_step(step, row)
+                return
+            if self._cycle(row) >= self.state['fix_cycles']:
                 detail = "\n".join(self.scrub(reply).splitlines()[:8])[:800].strip()
                 msg = f"{sid} re-review still needs-fix"
                 raise RunError(f"{msg}\n{detail}" if detail else msg)
-            self.finish_step(step, row)
+            self._prepare_fix(step, row)
 
     def step_report(self, sid, row):
         out = [f"{sid} DONE"]
@@ -2120,8 +2197,11 @@ class Run:
             self.save()
 
     def execute(self, notify_agent=None, *, out=None, emit=None):
-        if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input"):
+        if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input", "limit"):
             self.state["notified"] = False
+        if self.state.get('stop_reason') == 'limit':
+            self.state['stop_reason'] = ''
+            self.state.pop('limit_reason', None)
         rt.permission_notice(
             ((step["provider"], str(self.cwd), step.get("mode")) for step in self.steps
              if self.state["steps"][step["step_id"]]["status"] == "pending"
@@ -2131,6 +2211,11 @@ class Run:
         rc = 0
         stop_reason = "completed"
         checkpoint_hit = ""
+        root = rt.runtime_root(home=self.home, env=self.env)
+        config_home = profile_home_for(self.home, self.env)
+        checked = None
+        budget = None
+        warned = set()
         # Steps finished by an earlier call keep their saved statistics.
         saved = {sid for sid, row in self.state["steps"].items()
                  if row["status"] == "DONE" and row.get("stats")}
@@ -2141,6 +2226,28 @@ class Run:
                 lines.append(f"{sid} DONE (already)")
                 continue
             try:
+                if row['status'] == 'pending':
+                    if budget is None:
+                        interval, budget = load_budget(config_home)
+                    provider = resolve_profile(step['provider'], home=config_home,
+                                               project_dir=self.cwd)['provider']
+                    reason, warnings = usage.check_budget(root, provider, budget.get(provider, {}))
+                    if not reason:
+                        if checked is None or time.monotonic() - checked >= interval * 60:
+                            probes = usage.load_and_run_usage_probes(
+                                home=config_home, strict=self.max_usage is not None, env=self.env)
+                            checked = time.monotonic()
+                            warned.clear()
+                        reason, warning = usage.check_quota(probes, provider, self.max_usage)
+                        if warning and provider not in warned:
+                            warnings.append(warning)
+                            warned.add(provider)
+                    lines.extend('WARNING: ' + msg for msg in warnings)
+                    if reason:
+                        stop_reason = 'limit'
+                        self.state['limit_reason'] = self.scrub(reason, reason=True)[:300]
+                        lines.append(f'{sid} pending: {reason}')
+                        break
                 self.run_step(step, row)
             except RunError as exc:
                 detail = str(exc)
@@ -2235,7 +2342,9 @@ class Run:
             lines.append(f"CHECKPOINT: {checkpoint_hit}")
         if all_done and rc == 0:
             lines.append("ALL_DONE")
-        if stop_reason == "needs_input":
+        if stop_reason == 'limit':
+            lines.append('NEXT: rerun the same command and state when the limit clears.')
+        elif stop_reason == "needs_input":
             lines.append(APPROVAL_NEXT)
         elif stop_reason == "timeout":
             lines.append("NEXT: inspect the files, then rerun the same command and state.")

@@ -65,16 +65,16 @@ def build_round1_prompt(question):
         1)
 
 
-def build_round2_prompt(question, own_reply, others, hide=(), *, resumed=False):
+def build_followup_prompt(round_no, question, own_reply, others, hide=(), *, resumed=False):
     lines = ["You are a read-only investigator. Do NOT edit, create, or delete any files."]
     if not resumed:
-        lines.extend([f"Question: {question.strip()}", "", "Your round 1 answer:",
+        lines.extend([f"Question: {question.strip()}", "", f"Your round {round_no - 1} answer:",
                       _hide_identities(own_reply.strip(), hide), ""])
-    lines.append("Other participants' round 1 answers (anonymous; identities are hidden):")
+    lines.append(f"Other participants' round {round_no - 1} answers (anonymous; identities are hidden):")
     for label, reply in others:
         lines.extend([f"[{label}]", _hide_identities(reply.strip(), hide), ""])
     lines.extend([
-        "Round 2 task: Review the other answers and supplement or refute them.",
+        f"Round {round_no} task: Review the other answers and supplement or refute them.",
         "Rules:",
         "- Inspect files directly as needed. Never modify the repository.",
         "- Do not reveal or guess your own or any participant's identity, model, "
@@ -161,7 +161,7 @@ def _wait_states(items, deadline, waiter, run_id, home, env):
 
 
 def debate(question, participants, *, run_id=None, thinking=None, cwd=None, timeout=180,
-           env=None, home=None, waiter=wait_worker, redact_output=True):
+           rounds=api._DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True):
     secret_list = []
     try:
         worker_env = api._api_overlay(home, env)
@@ -182,6 +182,10 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
         except OSError as exc:
             raise InvalidRequestError('invalid cwd: ' + str(exc)) from exc
         profile_home = engine.profile_home_for(home, env)
+        if rounds is api._DEFAULT_ROUNDS:
+            rounds = profiles.load_setting('debate_rounds', profile_home)
+        else:
+            rounds = profiles.validate_setting('debate_rounds', rounds)
         identity_terms = set()
         for participant in participants:
             profile = profiles.resolve_profile(participant, home=profile_home,
@@ -312,28 +316,29 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
             return answers
 
         try:
-            round1 = run_round(1, [
+            answers = run_round(1, [
                 {'label': label, 'participant': participant,
                  'prompt': build_round1_prompt(question)}
                 for label, participant in zip(LABELS, participants)
             ])
             def redact(text):
                 return api._redact(text, secret_list) if secret_list else text
-            round2 = []
-            for answer in round1:
-                label = answer['label']
-                others = [(other['label'], redact(other['reply']))
-                          for other in round1 if other['label'] != label]
-                round2.append({
-                    'label': label,
-                    'participant': result['labels'][label],
-                    'prompt': build_round2_prompt(question, redact(answer['reply']),
-                                                  others, hide=identity_terms),
-                    'resume_prompt': build_round2_prompt(question, '', others, hide=identity_terms,
-                                                         resumed=True),
-                    'reuse': answer['worker_id'],
-                })
-            run_round(2, round2)
+            for round_no in range(2, rounds + 1):
+                entries = []
+                for answer in answers:
+                    label = answer['label']
+                    others = [(other['label'], redact(other['reply']))
+                              for other in answers if other['label'] != label]
+                    entries.append({
+                        'label': label,
+                        'participant': result['labels'][label],
+                        'prompt': build_followup_prompt(round_no, question, redact(answer['reply']),
+                                                        others, hide=identity_terms),
+                        'resume_prompt': build_followup_prompt(round_no, question, '', others,
+                                                               hide=identity_terms, resumed=True),
+                        'reuse': answer['worker_id'],
+                    })
+                answers = run_round(round_no, entries)
             for worker in launched:
                 _archive_quietly(worker, home, env)
             return api._redact_result(result, secret_list)

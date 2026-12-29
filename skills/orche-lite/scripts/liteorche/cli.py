@@ -33,12 +33,15 @@ def create_once(path, text, dry_run):
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with path.open('x', encoding='utf-8') as stream:
-                stream.write(text)
+            if text is None:
+                path.mkdir()
+            else:
+                with path.open('x', encoding='utf-8') as stream:
+                    stream.write(text)
             action = 'Created'
         except FileExistsError:
             action = 'Already exists; kept unchanged:'
-    print(action, path)
+    print(action, str(path) + ('/' if text is None else ''))
 
 
 def cmd_init(args):
@@ -52,10 +55,23 @@ def cmd_init(args):
         print('or add a profile manually if it already exists.')
     config = profiles.default_home() / profiles.GLOBAL_FILENAME
     create_once(config, json.dumps({'profiles': roster}, indent=2) + '\n', args.dry_run)
+    updates = {key: getattr(args, key) for key in profiles.SETTING_LIMITS
+               if getattr(args, key, None) is not None}
+    if updates:
+        if not args.dry_run:
+            profiles.save_settings(config, updates)
+        print('Would set' if args.dry_run else 'Set', json.dumps(updates))
     init_permissions(config, args)
     if args.workflow:
-        for filename, title in [('PLAN.md', 'Plan'), ('BOARD.md', 'Progress'), ('NOTES.md', 'Notes')]:
-            create_once(Path('workflow') / filename, '# ' + title + '\n', args.dry_run)
+        for filename, title, purpose in [
+            ('PLAN.md', 'Plan', 'The approved spec and steps for the current task.'),
+            ('BOARD.md', 'Progress', 'Live status and next step only. Keep this file to at most 20 lines.'),
+            ('NOTES.md', 'Notes', 'Investigation for the current step only. Do not list to-dos.'),
+            ('BACKLOG.md', 'Backlog', 'Follow-up work only.'),
+            ('DEAD_ENDS.md', 'Dead Ends', 'Permanent do-not-retry constraints only.'),
+        ]:
+            create_once(Path('workflow') / filename, f'# {title}\n<!-- {purpose} -->\n', args.dry_run)
+        create_once(Path('workflow/history'), None, args.dry_run)
 
 
 NO_PERMISSION_SWITCH = ('pi and generic providers have no permission switch; '
@@ -423,6 +439,7 @@ def debate_worker(args, redact_output=True):
         raise ValueError('empty question')
     return api.debate(question, args.participants, run_id=args.run_id,
                       thinking=args.thinking, cwd=args.cwd, timeout=args.timeout,
+                      rounds=args.rounds,
                       waiter=wait_worker, redact_output=redact_output)
 
 
@@ -814,6 +831,8 @@ def main(argv=None):
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
     init.add_argument('-n', '--dry-run', action='store_true', help='Preview without writing files')
     init.add_argument('--workflow', action='store_true', help='Also create missing workflow files')
+    for name, limit in profiles.SETTING_LIMITS.items():
+        init.add_argument('--' + name.replace('_', '-'), type=int, choices=range(1, limit + 1))
     init.add_argument('--permissions', choices=profiles.PERMISSION_CHOICES,
                       help='Set or change the worker permission choice')
     init.set_defaults(func=cmd_init)
@@ -955,6 +974,7 @@ def main(argv=None):
     add_input(p_debate, 'question', '-q')
     p_debate.add_argument('-t', '--thinking')
     p_debate.add_argument('--cwd')
+    p_debate.add_argument('--rounds', type=int, default=api._DEFAULT_ROUNDS)
     p_debate.add_argument('--timeout', type=int, default=180)
     p_debate.set_defaults(func=cmd_debate)
     add_json(p_debate, json_debate)
