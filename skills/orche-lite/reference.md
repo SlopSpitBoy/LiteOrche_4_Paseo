@@ -4,8 +4,10 @@ Read only the section you need. All rules in [SKILL.md](SKILL.md) still apply.
 
 ## Setup
 
-- `init --dry-run`, then `init` with consent (`--workflow` adds starter files). `doctor` is free; `doctor --smoke --profile NAME` spends tokens and needs explicit approval.
-- If permissions are unset, ask once for `ask`, `auto` (recommended) or `bypass` (destructive commands run unconfirmed), then `init --permissions CHOICE`.
+- Start with `init --dry-run`. Summarize detected CLIs and proposed changes without exposing credentials or raw configuration. If none are detected, ask which CLI the user wants to connect. Do not install anything automatically.
+- Keep existing permissions unless asked to change them. If unset, explain `ask` (pause for risky commands), `auto` (allow routine commands) and `bypass` (even destructive commands may run unconfirmed). These controls vary by provider; they do not govern Pi or generic CLIs, and both `ask` and `auto` default to unapproved command execution (`auto`) on `agy` and the workspace sandbox on `codex`. Let the user choose.
+- Only with consent, run `init` or `init --permissions CHOICE`. Add `--workflow` only if requested. Run `doctor` and report what was detected, what remains unverified and any next step. Local authentication hints do not prove that login works. For setup alone, stop here. `doctor --smoke --profile NAME` sends a provider request, spends tokens and needs separate explicit approval.
+- Optionally limit MCP tools for implementation workers via global profile `args`: Claude `--strict-mcp-config` or Pi `--no-mcp`. Keep project rule files enabled.
 - Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`.
 
 ## Usage limits
@@ -106,7 +108,7 @@ After the user decides: `approve ID --attempt-id A --request-id R --decision all
 
 - `--notify-agent` does not wake the coordinator.
 - `--json` exists on `status`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, `steer`, `cancel`; use it when parsing (stdout only: `ok`, `exit_code`, `result`, `error`).
-- To chain or filter calls, script those commands (independent ones concurrently), save raw output outside the tree and print only needed values.
+- Script only approved lookups → condense results → write a plan → preview with `--dry-run`. Save raw output outside the tree. Preserve every `Unverified:` line, failure and approval request. Stop there; execute `run` separately after approval.
 - Record run IDs and state paths first. Check every `ok`/`exit_code`; continue after `run`/`run-parallel` only on the completed status (SKILL.md, Exit), else print IDs and state path and end.
 - A script never runs `approve`, `merge --approve` or `clean --approve` without user approval; launch approval still applies.
 

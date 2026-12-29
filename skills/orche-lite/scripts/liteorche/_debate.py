@@ -65,16 +65,12 @@ def build_round1_prompt(question):
         1)
 
 
-def build_round2_prompt(question, own_reply, others, hide=()):
-    lines = [
-        "You are a read-only investigator. Do NOT edit, create, or delete any files.",
-        f"Question: {question.strip()}",
-        "",
-        "Your round 1 answer:",
-        _hide_identities(own_reply.strip(), hide),
-        "",
-        "Other participants' round 1 answers (anonymous; identities are hidden):",
-    ]
+def build_round2_prompt(question, own_reply, others, hide=(), *, resumed=False):
+    lines = ["You are a read-only investigator. Do NOT edit, create, or delete any files."]
+    if not resumed:
+        lines.extend([f"Question: {question.strip()}", "", "Your round 1 answer:",
+                      _hide_identities(own_reply.strip(), hide), ""])
+    lines.append("Other participants' round 1 answers (anonymous; identities are hidden):")
     for label, reply in others:
         lines.extend([f"[{label}]", _hide_identities(reply.strip(), hide), ""])
     lines.extend([
@@ -244,7 +240,7 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                     reused = False
                     if entry.get('reuse') and _can_reuse(entry['reuse'], run_id, home, env):
                         try:
-                            worker = dispatch(entry['participant'], entry['prompt'],
+                            worker = dispatch(entry['participant'], entry['resume_prompt'],
                                               reuse=entry['reuse'])
                             reused = True
                         except Exception:
@@ -333,6 +329,8 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                     'participant': result['labels'][label],
                     'prompt': build_round2_prompt(question, redact(answer['reply']),
                                                   others, hide=identity_terms),
+                    'resume_prompt': build_round2_prompt(question, '', others, hide=identity_terms,
+                                                         resumed=True),
                     'reuse': answer['worker_id'],
                 })
             run_round(2, round2)

@@ -193,7 +193,8 @@ class InstallSmokeTests(unittest.TestCase):
 
         result = subprocess.run([str(script), 'doctor'], cwd=str(self.outside),
                                 env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Profiles: none', result.stdout)
         self.assertIn('CLI / authentication hints', result.stdout)
 
         code = (

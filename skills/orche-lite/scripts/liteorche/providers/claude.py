@@ -20,13 +20,16 @@ def _usage(record: dict) -> dict:
         ('input_tokens', 'inputTokens', 'input_tokens'),
         ('output_tokens', 'outputTokens', 'output_tokens'),
         ('cached_tokens', 'cacheReadInputTokens', 'cache_read_input_tokens'),
+        ('cache_creation_tokens', 'cacheCreationInputTokens', 'cache_creation_input_tokens'),
         ('cost_usd', 'costUSD', 'cost_usd'),
     ):
         values = [row.get(camel, row.get(snake)) for row in rows]
         if values and all(type(value) in (int, float) for value in values):
             data[field] = sum(values)
-        elif isinstance(fallback, dict) and snake in fallback:
-            data[field] = fallback[snake]
+        elif isinstance(fallback, dict):
+            value = fallback.get(snake, fallback.get(camel))
+            if type(value) in (int, float):
+                data[field] = value
     return data
 
 

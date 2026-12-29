@@ -69,7 +69,8 @@ class PiAdapter(ProviderAdapter):
             # Match Claude: cached_tokens counts hits, not cacheWrite (new entries).
             data = {}
             for key, field in (('input', 'input_tokens'), ('output', 'output_tokens'),
-                               ('cacheRead', 'cached_tokens'), ('reasoning', 'reasoning_tokens')):
+                               ('cacheRead', 'cached_tokens'), ('cacheWrite', 'cache_creation_tokens'),
+                               ('reasoning', 'reasoning_tokens')):
                 if type(usage.get(key)) in (int, float):
                     data[field] = usage[key]
             cost = usage.get('cost')

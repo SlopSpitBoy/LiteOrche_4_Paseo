@@ -582,6 +582,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 'input_tokens': usage_data.get('input_tokens'),
                 'output_tokens': usage_data.get('output_tokens'),
                 'cached_tokens': usage_data.get('cached_tokens'),
+                'cache_creation_tokens': usage_data.get('cache_creation_tokens'),
                 'reasoning_tokens': usage_data.get('reasoning_tokens'),
                 'cost_usd': usage_data.get('cost_usd'),
                 'cost_estimated': bool(usage_data.get('cost_estimated', False)),

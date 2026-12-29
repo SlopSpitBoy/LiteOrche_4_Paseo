@@ -507,11 +507,16 @@ def format_status(result):
     # A saved step error still holds a request that has since been answered.
     settled = {item['step_id'] for item in result['approvals']
                if not item['pending'] and not item.get('error')}
+    quiet = {}
     for step in result['steps']:
+        if (result['status'] == 'running' and not step['error']
+                and step['status'] in ('DONE', 'pending')):
+            quiet.setdefault(step['status'], []).append(step['step_id'])
+            continue
         line = '%s %s' % (step['step_id'], step['status'])
         if step['status'] in LIVE_STEPS and step['phase']:
             line += ' (%s)' % step['phase']
-        if step['error'] and step['step_id'] not in settled:
+        if step['error'] and (step['step_id'] not in settled or step['status'] == 'FAILED'):
             error, cut = SCRIPT_OUTPUT.subn(r'\1', step['error'])
             line += ': ' + error
             if cut and result.get('state_path'):
@@ -521,13 +526,19 @@ def format_status(result):
                 if log.is_file():
                     line += '; log: %s' % log
         lines.append(line)
+    for status, ids in quiet.items():
+        if len(ids) == 1:
+            lines.append('%s %s' % (ids[0], status))
+        else:
+            latest = 'last listed: ' + ids[-1] if status == 'DONE' else 'first: ' + ids[0]
+            lines.append('%s: %d (%s)' % (status, len(ids), latest))
     for item in result['approvals']:
-        if item['pending']:  # the same line ``inspect`` prints
+        if item['pending']:
             try:
                 directory = engine.lookup(item['worker_id'], result['run_id']).worker_dir
             except (OSError, ValueError):
                 directory = None
-            lines.append(engine.format_permission(item['pending'], directory=directory))
+            lines.append(engine.format_permission(item['pending'], directory=directory, compact=False))
         else:
             lines.append('%s: %s' % (item['step_id'],
                                      item.get('error') or 'no unanswered approval request'))
@@ -536,9 +547,8 @@ def format_status(result):
         lines.append(line + (' (%s)' % item['reason'] if item['reason'] else ''))
     if result['exit_code'] is not None:
         lines.append('EXIT: %s' % result['exit_code'])
-    # The log tail repeats step reasons and requests; show it only when nothing else does.
-    if result['error'] and not (result['approvals']
-                                or any(step['error'] for step in result['steps'])):
+    # Keep distinct failure details even when approvals or other errors coexist.
+    if result['error'] and not any(result['error'] in line for line in lines):
         lines.append('OUTPUT: ' + result['error'])
     if result['status'] == 'needs_input':
         then = 'check status again.' if result['running'] else 'rerun the same command and state.'

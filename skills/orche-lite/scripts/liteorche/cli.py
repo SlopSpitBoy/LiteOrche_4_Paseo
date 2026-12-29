@@ -59,7 +59,9 @@ def cmd_init(args):
 
 
 NO_PERMISSION_SWITCH = ('pi and generic providers have no permission switch; '
-                        'this choice does not change them.')
+                        'this choice does not change them. For both ask and auto, '
+                        'agy defaults to auto (commands run without approval); '
+                        'codex uses the workspace sandbox.')
 
 
 def ask_permissions():
@@ -68,6 +70,7 @@ def ask_permissions():
     print('  1 ask    - stop for each risky command')
     print('  2 auto   - routine work proceeds, risky actions are blocked or asked (recommended)')
     print('  3 bypass - never asks; destructive commands run without confirmation')
+    print(NO_PERMISSION_SWITCH)
     choices = dict(zip('123', profiles.PERMISSION_CHOICES))
     while True:
         try:
@@ -113,8 +116,12 @@ def init_permissions(config, args):
 
 def cmd_doctor(args):
     print('CLI / authentication hints (not verified):')
+    detected = []
     for name in profiles.AUTH_HINTS:
-        print(f"  {name}: {detect_cli(name) or 'not found'}; auth: {profiles.auth_hint(name)}")
+        executable = detect_cli(name)
+        if executable:
+            detected.append(name)
+        print(f"  {name}: {executable or 'not found'}; auth: {profiles.auth_hint(name)}")
     roster = profiles.check_profiles(Path.cwd())
     generic = profiles.load_providers()
     for name, spec in generic.items():
@@ -126,6 +133,9 @@ def cmd_doctor(args):
     print(NO_PERMISSION_SWITCH)
     if not roster:
         print('Profiles: none. Run init or add a profile to profiles.json.')
+        if detected:
+            print('Usable by direct name (authentication unverified):', ', '.join(detected))
+        return 1
     missing = set()
     for name, entry in roster.items():
         provider = entry['provider']
@@ -183,7 +193,7 @@ def format_usage(summary, probes):
     total = summary.get('total') or {}
     parts = ['%s=%s' % (label, total[key]) for label, key in (
         ('runs', 'runs'), ('in', 'input_tokens'), ('out', 'output_tokens'),
-        ('cached', 'cached_tokens'), ('cost_usd', 'cost_usd'))
+        ('cached', 'cached_tokens'), ('cache_write', 'cache_creation_tokens'), ('cost_usd', 'cost_usd'))
         if total.get(key) is not None]
     lines.append('ledger: ' + (' '.join(parts) or 'empty'))
     return '\n'.join(lines)

@@ -55,7 +55,7 @@ RECORD_FIELDS = (
 
 DELTA_FIELDS = TOKEN_FIELDS + ("cost_usd",)
 # Stored and summed only when reported, so other records keep their shape.
-OPTIONAL_FIELDS = ("total_tokens",)
+OPTIONAL_FIELDS = ("total_tokens", "cache_creation_tokens")
 
 
 def _utcnow():

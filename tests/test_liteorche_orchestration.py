@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'))
 
-from liteorche import cli
+from liteorche import cli, detach
 from liteorche import orchestration as orch
 from liteorche import runtime as rt
 from liteorche.platform_compat import acquire_lock, atomic_write_json
@@ -842,6 +842,59 @@ class PermissionApprovalTests(OrchestrationTestBase):
 
 
 class RunAndBatchTests(OrchestrationTestBase):
+    def test_running_status_groups_quiet_steps_without_losing_action_items(self):
+        steps = [dict(step_id=str(i), status='pending', phase='', error='') for i in range(20)]
+        steps.append(dict(step_id='bad', status='FAILED', phase='', error='failure' * 120))
+        pending = dict(request={'command': 'command' * 100}, worker_id='w', track='live',
+                       attempt_id='a', request_id='p', scope='command')
+        result = dict(status='running', command='run', elapsed_sec=1, previous=None, steps=steps,
+                      approvals=[dict(step_id='ask', worker_id='w', pending=pending)], run_id='r', log='',
+                      steer=[dict(step_id='s', request_id='q', status='refused', reason='why' * 300)],
+                      exit_code=None, error='distinct failure')
+        store = rt.WorkerStore(None, 'r', 'w')
+        with patch.object(orch, 'lookup', return_value=store):
+            text = detach.format_status(result)
+        self.assertIn('pending: 20', text)
+        self.assertNotIn('19 pending', text)
+        for detail in ('failure' * 120, 'command' * 100, 'why' * 300, 'distinct failure',
+                       '--attempt-id a --request-id p', 'STEER s q: refused'):
+            self.assertIn(detail, text)
+        self.assertEqual(len(result['steps']), 21)
+
+    def test_review_diff_scoped_bounded_and_untracked(self):
+        repo = self._git_repo()
+        step = self._step('s1', review=True, review_provider='pi', allow=['a.txt', 'new.txt'])
+        run = orch.Run(self._plan([step], repo), self.root / 'state.json', 'rdiff')
+        run.state['snapshots']['s1'] = orch.snapshot(cwd=repo)
+        (repo / 'a.txt').write_text('updated\n')
+        (repo / 'allowed.txt').write_text('out-of-scope\n')
+        (repo / 'new.txt').write_text('untracked\n')
+        row = dict(changed=['a.txt', 'new.txt', 'allowed.txt'])
+        for make in (run.review_brief, run.rereview_brief):
+            prompt = make(step, row)
+            self.assertIn('+updated', prompt)
+            self.assertNotIn('out-of-scope', prompt)
+            self.assertIn('uncovered files directly: new.txt', prompt)
+        (repo / 'a.txt').write_text('界' * 4200, encoding='utf-8')
+        prompt = run.review_brief(step, row)
+        self.assertNotIn('界', prompt)
+        self.assertIn('uncovered files directly: a.txt, new.txt', prompt)
+
+    def test_short_context_requires_known_bounded_usage(self):
+        self.assertTrue(orch._short_context(dict(total_tokens=32000)))
+        self.assertTrue(orch._short_context(dict(input_tokens=30000, cached_tokens=29000,
+                                                 output_tokens=500), 'codex'))
+        self.assertTrue(orch._short_context(dict(input_tokens=500, output_tokens=200), 'claude'))
+        self.assertTrue(orch._short_context(dict(input_tokens=500, output_tokens=200,
+                                                 cached_tokens=1000), 'pi'))
+        self.assertTrue(orch._short_context(dict(input_tokens=500, output_tokens=200,
+                                                 cache_creation_tokens=1000), 'claude'))
+        for usage in (None, {}, dict(input_tokens=5), dict(total_tokens=True),
+                      dict(total_tokens=32001), dict(input_tokens=10, output_tokens=3,
+                      cached_tokens=20000, cache_creation_tokens=12000),
+                      dict(input_tokens=10, output_tokens=3, cached_tokens=True)):
+            self.assertFalse(orch._short_context(usage))
+
     def test_pi_review_reads_files_without_shell(self):
         for provider in ('pi/test-model', 'claude/test-model', 'agy/test-model'):
             with self.subTest(provider=provider):
@@ -871,6 +924,8 @@ class RunAndBatchTests(OrchestrationTestBase):
 
     def _review_flow_script(self, log=None):
         return self._script('''
+            emit({'kind': 'usage', 'input_tokens': 21, 'output_tokens': 8,
+                  'cached_tokens': 10, 'cache_creation_tokens': 4})
             if tag == 's1':
                 with open('a.txt', 'w', encoding='utf-8') as f:
                     f.write('impl')
@@ -1048,8 +1103,58 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertEqual([r['tag'] for r in records],
                          ['s1', 's1-rev1', 's1-fix1', 's1-rev2'])
         self.assertIsNone(records[1]['resume'])
+        self.assertEqual(records[2]['resume'], 'sess-impl')
+        self.assertEqual(row['agent_id'], row['fix_agent_id'])
+        self.assertEqual(sum(m['cache_creation_tokens'] for m in row['stats']['tokens'].values()), 16)
         self.assertEqual(records[3]['resume'], 'sess-review')
         self.launcher.wait_idle()
+
+    def test_fix_checks_session_and_permission_before_launch(self):
+        repo = self._git_repo()
+        FakeAdapter.script = str(self._review_flow_script())
+        orch.ADAPTERS['claude'] = FakeAdapter
+        plan = self._plan([self._step('s1', allow=['a.txt'], review=True, review_provider='claude')], repo)
+        run = orch.Run(plan, self.root / 'state.json', 'rpermissions')
+        select = run.fix_session
+
+        def change_permissions(row):
+            worker = select(row)
+            self.assertTrue(worker)
+            store = orch.lookup(worker, run.run_id)
+            state = store.read_state()
+            with patch.object(orch, 'archived', return_value=True):
+                self.assertIsNone(select(row))
+            for fields in (dict(status=rt.RUNNING), dict(session_id=None), dict(read_only=True),
+                           dict(usage=None), dict(usage={'total_tokens': 32001})):
+                with patch.object(rt.WorkerStore, 'read_state', return_value=dict(state, **fields)):
+                    self.assertIsNone(select(row))
+            saved = orch.config(store, state['attempt_id'])
+            saved['permissions']['granted'] = 'previous-grant'
+            atomic_write_json(store.worker_dir / ('launch-' + state['attempt_id'] + '.json'), saved)
+            return worker
+
+        with patch.object(run, 'fix_session', side_effect=change_permissions):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 0, out + err)
+        row = run.state['steps']['s1']
+        self.assertNotEqual(row['agent_id'], row['fix_agent_id'])
+        self.assertEqual(sum(a['phase'] == 'fix' for a in row['attempts']), 1)
+
+    def test_fix_resume_failure_never_relaunches(self):
+        repo = self._git_repo()
+        log = self.root / 'failed.jsonl'
+        script = self._review_flow_script(log=log)
+        script.write_text(script.read_text().replace("elif tag == 's1-fix1':",
+                          "elif tag == 's1-fix1' and not resume:"))
+        FakeAdapter.script = str(script)
+        orch.ADAPTERS['claude'] = FakeAdapter
+        plan = self._plan([self._step('s1', allow=['a.txt'], review=True, review_provider='claude')], repo)
+        run = orch.Run(plan, self.root / 'state.json', 'rfailed')
+        code, out, err = self._capture(run.execute, out=self._out)
+        self.assertNotEqual(code, 0, out + err)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([c['resume'] for c in calls if c['tag'] == 's1-fix1'], ['sess-impl'])
+        self.assertEqual((repo / 'a.txt').read_text(), 'impl')
 
     def test_run_rereview_falls_back_to_fresh_session(self):
         repo = self._git_repo()

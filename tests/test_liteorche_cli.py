@@ -124,6 +124,41 @@ class CliTests(unittest.TestCase):
         self.assertIn('No supported CLI', self.invoke('init'))
         self.assertEqual(json.loads(config.read_text())['profiles'], {})
 
+    def test_readme_code_mode_previews_only_and_keeps_uncertainty(self):
+        readme = (SCRIPTS.parents[2] / 'README.md').read_text(encoding='utf-8')
+        example = readme.split('### Code mode', 1)[1].split('```python', 1)[1].split('```', 1)[0]
+        reply = 'x.py:1 evidence\n' * 8 + 'Unverified: missing tests'
+        data = dict(ok=True, exit_code=0, result=dict(reply=reply))
+        out = StringIO()
+        with patch.object(tempfile, 'mkdtemp', return_value=str(self.root)), redirect_stdout(out):
+            with patch.object(subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(data).encode())) as run:
+                exec(example, {})
+            calls = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([args[2] for args in calls], ['ask', 'ask', 'run'])
+            self.assertIn('--dry-run', calls[-1])
+            self.assertEqual(out.getvalue().count('Unverified: missing tests'), 2)
+            data['result']['approvals'] = ['approval required']
+            with patch.object(subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(data).encode())) as run:
+                with self.assertRaisesRegex(SystemExit, 'approval required'):
+                    exec(example, {})
+                self.assertEqual(run.call_count, 1)
+
+    def test_permissions_exceptions_appear_before_choice(self):
+        out = StringIO()
+        def choose(prompt):
+            self.assertIn('agy defaults to auto (commands run without approval)', out.getvalue())
+            self.assertIn('codex uses the workspace sandbox', out.getvalue())
+            return '1'
+        with redirect_stdout(out), patch('builtins.input', side_effect=choose):
+            self.assertEqual(cli.ask_permissions(), 'ask')
+
+    def test_doctor_direct_provider_without_profiles(self):
+        self.onboarding()
+        self.mock(cli, 'detect_cli', side_effect=lambda name: name if name == 'pi' else None)
+        out = self.invoke('doctor', code=1)
+        self.assertIn('Profiles: none', out)
+        self.assertIn('direct name (authentication unverified): pi', out)
+
     def test_doctor_local_auth_and_invalid_config(self):
         config = self.onboarding()
         self.mock(Path, 'home', return_value=self.root)
@@ -131,7 +166,8 @@ class CliTests(unittest.TestCase):
         auth.parent.mkdir()
         auth.write_text('private-data')
         with patch.dict(os.environ, OPENAI_API_KEY='', CODEX_API_KEY=''):
-            out = self.invoke('doctor')
+            out = self.invoke('doctor', code=1)
+        self.assertNotIn('direct name', out)
         self.assertIn('credentials file present', out)
         self.assertNotIn('private-data', out)
         self.assertFalse(config.exists())

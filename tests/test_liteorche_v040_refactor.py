@@ -492,6 +492,11 @@ class ParallelAndDryRunTests(RefactorTestBase):
         self.assertEqual(out.getvalue(), '')
         self.assertIn('PARALLEL RUN: rpdry', text)
         self.assertIn('liteorche/rpdry/s1', text)
+        self.assertIn('none (unverified)', text)
+        sequential = orch.Run(plan, state, 'rdry')
+        self.assertIn('none (unverified)', sequential.dry_run())
+        sequential.steps[0]['read_only'] = True
+        self.assertNotIn('unverified', sequential.dry_run())
         self.assertFalse(state.exists())
         collected = []
         self.assertEqual(run.dry_run(out=collected.append), text)

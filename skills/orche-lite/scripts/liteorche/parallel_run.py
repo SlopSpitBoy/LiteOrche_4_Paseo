@@ -299,7 +299,7 @@ class ParallelRun:
                 profile,
                 self._planned_branch(step["step_id"]),
                 setup or "-",
-                verify or "-",
+                verify or ("-" if step.get("read_only") else "none (unverified)"),
             ]))
         text = orch.cap_output(self.scrub("\n".join(lines)), orch.OUTPUT_LIMIT)
         sink = out if out is not None else emit

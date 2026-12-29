@@ -51,7 +51,8 @@ class PiTests(unittest.TestCase):
         self.assertEqual((text.type, text.data), ('MESSAGE', {'text': 'Done'}))
         self.assertEqual(usage.type, 'USAGE')
         self.assertEqual(usage.data, {'input_tokens': 10, 'output_tokens': 3, 'cached_tokens': 5,
-                                      'cost_usd': 0.01, 'raw_cumulative': False, 'usage': counts})
+                                      'cache_creation_tokens': 2, 'cost_usd': 0.01,
+                                      'raw_cumulative': False, 'usage': counts})
         end, = self.parse(type='agent_end', messages=[message])
         self.assertEqual(end.type, 'COMPLETED')
         self.assertFalse(end.data['is_error'])
@@ -61,6 +62,7 @@ class PiTests(unittest.TestCase):
             event, = self.parse(type='message_end', message=dict(role='assistant', usage=counts))
             self.assertEqual(event.data['cached_tokens'], 4)
             self.assertEqual(event.data['usage']['cacheWrite'], counts['cacheWrite'])
+        self.assertEqual(event.data['cache_creation_tokens'], 20)
 
     def test_attempt_usage_snapshots(self):
         def usage(n):

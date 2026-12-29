@@ -8,6 +8,10 @@ Orche-lite works directly with Claude Code, Codex, Pi, Gemini CLI, and Antigravi
 npx skills add SlopSpitBoy/Orche-lite
 ```
 
+**First time? Let your AI set it up.** After installing, open your project in your coding app, select the `orche-lite` skill, and ask:
+
+> Set up Orche-lite only. Check which coding tools are available, explain the permission choices, and ask before saving anything. Then check the setup and tell me what's ready. Don't start a task or send test requests to providers.
+
 - **`/orche-lite`** runs planned steps, checks which files changed, and coordinates verification and review.
 - **`/handoff-lite`** records progress and open questions so the next session can pick up where you left off.
 
@@ -17,17 +21,12 @@ The engine uses only the Python 3.9+ standard library. No MCP server or orchestr
 
 ## Why This Exists
 
-Off-the-shelf subagent orchestration often burns tokens fast for 4 reasons:
-1. **Parent context bleed:** Forked or over-briefed subagents re-read long coordinator chats.
-2. **Whole-repo re-exploration:** Vague prompts force every fresh worker to search and read the repository from scratch.
-3. **MCP schema tax:** Keeping orchestration MCP tools enabled adds heavy tool schemas to every turn of every session, even when you aren't orchestrating.
-4. **Coordinator bloat:** Verbose worker logs and reasoning streams pile up in the coordinator's context.
+Orche-lite aims to reduce coordinator turns by grouping routine work, running independent checks outside the model and letting a different model review the result. Total token use depends on the task, retries and provider caching. For a small edit, working directly may cost less.
 
-How Orche-lite keeps the coordinator's workload small:
 - **MCP off, CLI on:** A single Python helper (`orche_helper.py`) launches and supervises provider CLIs directly from the terminal only when invoked (`/orche-lite`).
 - **`.md`-driven execution:** The coordinator writes exact step specs in `workflow/PLAN.md` and tracks progress in `workflow/BOARD.md` (<= 20 lines). Workers start in a clean room, read ONLY their step and listed files, and return a 5–8 line summary.
 - **Cross-provider tiering:** Mix Claude, Codex, pi, Gemini, and Antigravity (`agy`) profiles under one coordinator — always picking the lowest tier that fits, with cross-family code review.
-- **Smart cache TTL & worker rotation:** Reuses the same worker session across up to 2–3 consecutive same-model steps on related files to preserve prompt cache, rotates automatically when switching to unrelated files or when a Claude-family worker sits idle (`>=50m`), and verifies file scope and every reply strictly via `orche_helper.py`.
+- **Targeted session reuse:** A review fix can resume the completed implementation session when its permissions match and reported usage fits the 32,000-token limit. An uncertain resume stops the run rather than launching a second editor.
 - **Resumable batches & autonomous plan runs:** `run-batch` dispatches 1–3 workers, waits, validates replies, checks files and archives finished workers (`DONE` prints 1 line). `run` executes a sequential `plan.json` end-to-end with `--dry-run` approval tables, direct engine verification (`verify_cmd`), test-file change flagging, optional cross-review + 1x auto-fix, `checkpoint` pauses, label-based deduplicated resume, and 1-shot completion notifications.
 - **Multi-worktree parallel runs:** `run-parallel` runs independent steps concurrently in isolated Git worktrees, validates changed files against `allow`, runs per-step `verify_cmd` directly in each worktree, predicts conflicts with `git merge-tree` (falling back to changed-path overlap on older Git), and exposes approval-gated `merge` and `clean`.
 - **Profiles & usage ledger:** Profiles live in `~/.liteorche/` (overridable via `LITEORCHE_HOME`), with project-local `.liteorche.json` limited to safe scalar overrides. Every worker records a usage ledger entry, and `usage` summarizes the ledger and runs optional user-global external `usage_probes`.
@@ -45,7 +44,7 @@ How Orche-lite keeps the coordinator's workload small:
 | `agy` | Yes | No | No | Yes | Antigravity CLI 1.6.4 stream-json; prompt via `--print` only (stdin unused); read-only sessions use `--mode plan` (best effort); denials fail (no exact per-action retry grant) |
 | [Generic CLI](#generic-providers) | Optional | No | No | Optional | Configure `resume_args` and a session ID for resume and steering. Map usage events to track tokens. |
 
-`ask`, `debate`, and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`). `agy` read-only sessions use `--mode plan`, which is best effort: your own `agy` allow rules can still apply. `gemini` cannot enforce read-only mode and is blocked for read-only sessions (`ask`, `debate`, `review`, and `doctor --smoke`). Implementation workers use `agy --mode auto` by default, so they can run commands without asking (set the profile mode to `accept-edits` to limit them to file edits); `--dangerously-skip-permissions` requires `allow_dangerous` or your global `bypass` choice, and only allowlisted `agy` profile arguments are accepted. Unless the mode is `auto`, `agy` workers are told not to run shell commands, because a denied command fails the worker; use `verify_cmd` for checks. Reviewers read changed files directly.
+`ask`, `debate`, and `review` run in enforced read-only mode for `claude` (`--tools Read,Grep,Glob --strict-mcp-config --permission-prompts none`), `codex` (`--sandbox read-only`), and `pi` (`--no-mcp --tools read,grep,find,ls`). `agy` read-only sessions use `--mode plan`, which is best effort: your own `agy` allow rules can still apply. `gemini` cannot enforce read-only mode and is blocked for read-only sessions (`ask`, `debate`, `review`, and `doctor --smoke`). Implementation workers use `agy --mode auto` by default, so they can run commands without asking (set the profile mode to `accept-edits` to limit them to file edits); `--dangerously-skip-permissions` requires `allow_dangerous` or your global `bypass` choice, and only allowlisted `agy` profile arguments are accepted. Unless the mode is `auto`, `agy` workers are told not to run shell commands, because a denied command fails the worker; use `verify_cmd` for checks. Reviewers without shell access receive a bounded diff and read uncovered files directly.
 
 ## Quick Setup
 
@@ -73,7 +72,9 @@ How Orche-lite keeps the coordinator's workload small:
 
    - **Optional packaged CLI:** from a repository checkout you can install the CLI with `pip install .` (or `pip install -e .` for an editable install) and then run `liteorche ...` directly, e.g. `liteorche doctor`. The no-install `python3 "$H" ...` path keeps working unchanged.
 
-2. **Discover CLIs and check your setup.** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python` instead of `python3`.
+2. **Ask your AI to finish setup** using the [first-time prompt above](#orche-lite). You don't need a task plan yet. Depending on the app, you may need to invoke the skill manually. Check that the app can run Python and sees the same CLI tools on its PATH as your terminal. Review the proposed settings before approving them. The local check looks for signs of authentication but cannot confirm that a provider will accept requests.
+
+   **Prefer manual setup?** From your project root, set `H` to the installed helper path. On Windows PowerShell use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python` instead of `python3`.
    ```bash
    H="$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"
    python3 "$H" init --dry-run
@@ -85,7 +86,7 @@ How Orche-lite keeps the coordinator's workload small:
 
    **Worker permissions:** on a terminal, `init` asks once; otherwise run `init --permissions ask|auto|bypass` (run it again to change). `ask` stops for risky commands, `auto` (recommended) lets routine work proceed, `bypass` never asks, so destructive commands run without confirmation. Settings in a profile or step still win (including `allow_dangerous: false`, which blocks `bypass`), `ask`/`debate`/review workers stay read-only, and `pi` and generic providers are not affected. `codex` uses the same workspace sandbox for `ask` and `auto`; `agy` runs both in its `auto` mode, which does not ask before commands.
 
-   `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini) cannot run it.
+   `doctor` checks PATH, merged profile settings and local authentication hints without launching providers or quota probes. With no registered profiles it exits 1, even if detected built-ins can be used by name. A key or credentials file does not prove a login works; `unknown` can mean a system keychain is in use. For a **token-consuming** test, explicitly choose one available profile, e.g. `python3 "$H" doctor --smoke --profile codex`. This sends one short read-only request; providers without enforced read-only mode (currently Gemini) cannot run it.
 
    **Optional workflow:** `init --workflow` creates missing `workflow/PLAN.md`, `BOARD.md` and `NOTES.md` starters without replacing existing files. Add `--dry-run` to preview. For full templates see [templates/](https://github.com/SlopSpitBoy/Orche-lite/tree/main/templates) in the repository or extracted kit, not the installed skill folder. Put the plan and board in `workflow/branches/<branch-with-slashes-replaced-by-dashes>/` for feature branches.
 
@@ -256,7 +257,7 @@ JSON results are not truncated at 3 KB. Secret values from step environments and
 
 ### Code mode
 
-When several calls chain together, or long results need comparing or filtering, run the `--json` commands from one short script: independent calls run concurrently, raw output goes to files outside the tree and only the needed lines are printed. A single command needs no script. This example launches two read-only workers, then one worker that edits `src/parser.py`, so get approval first.
+Prefer built-in commands for single tasks. With approval for two read-only lookups, this example keeps evidence and uncertainties, then previews a plan. Review the findings and plan before requesting separate approval to execute it.
 
 ```python
 import json
@@ -265,68 +266,36 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 H = Path.home() / ".agents/skills/orche-lite/scripts/orche_helper.py"
 out = Path(tempfile.mkdtemp())  # outside the worktree
 questions = ["Which file parses user input?", "Which tests cover input parsing?"]
-run_ids = [f"ask-{uuid.uuid4().hex[:8]}" for _ in questions]
-print("run ids:", run_ids, "raw output:", out)  # record before calling
-
-
-def ask(run_id, question):
-    raw = out / f"{run_id}.json"
-    with raw.open("wb") as f:
-        code = subprocess.run(
-            [sys.executable, str(H), "ask", "--run-id", run_id, "--provider", "codex",
-             "--cwd", ".", "--question", question, "--json"], stdout=f).returncode
-    try:
-        data = json.loads(raw.read_text(encoding="utf-8"))
-    except ValueError:
-        data = {}
-    return run_id, code, data
-
-
-with ThreadPoolExecutor() as pool:
-    replies = list(pool.map(ask, run_ids, questions))
-
-failed, findings = False, []
-for run_id, code, data in replies:
-    result = data.get("result") or {}
-    if code or not data.get("ok") or data.get("exit_code") != 0:
-        failed = True
-        print("failed:", run_id, result.get("worker_id"), (data.get("error") or {}).get("code"), code)
-        continue
-    lines = [line for line in result.get("reply", "").splitlines()
-             if re.search(r":\d+|^Unverified:", line)]
-    print(run_id, *lines[:5], sep="\n")
-    findings += lines[:5]
-if failed:
-    sys.exit(1)
+helper = [sys.executable, str(H)]
+for question in questions:
+    lookup = "ask-" + uuid.uuid4().hex[:8]
+    print(lookup, out)
+    proc = subprocess.run(helper + ["ask", "--run-id", lookup, "--provider", "codex",
+                          "--cwd", ".", "--question", question, "--json"], stdout=subprocess.PIPE)
+    (out / f"{lookup}.json").write_bytes(proc.stdout)
+    data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    res = data.get("result") or {}
+    if proc.returncode or not data.get("ok") or data.get("exit_code") or res.get("pending") or res.get("approvals"):
+        sys.exit(str(data or proc.returncode))
+    for line in res["reply"].splitlines():
+        if re.search(r":\d+|Unverified:", line):
+            print(line)
 
 plan, state = out / "plan.json", out / "state.json"
 run_id = f"run-{uuid.uuid4().hex[:8]}"
-brief = "Fix empty input handling without changing other results. Findings:\n" + "\n".join(findings)
+brief = "Fix empty input handling without changing other results."
 plan.write_text(json.dumps({"cwd": str(Path.cwd()), "steps": [{
     "step_id": "S1", "title": "Update parser", "provider": "codex",
-    "brief": brief, "allow": ["src/parser.py"]}]}), encoding="utf-8")
-print("run id:", run_id, "state:", state)  # record before calling
-raw = out / f"{run_id}.json"
-with raw.open("wb") as f:
-    code = subprocess.run(
-        [sys.executable, str(H), "run", "--plan", str(plan), "--state", str(state),
-         "--run-id", run_id, "--json"], stdout=f).returncode
-try:
-    data = json.loads(raw.read_text(encoding="utf-8"))
-except ValueError:
-    data = {}
-result = data.get("result") or {}
-if code or not data.get("ok") or data.get("exit_code") != 0 or result.get("status") != "completed":
-    workers = [step.get("agent_id") for step in result.get("steps") or []]
-    print("stopped:", run_id, workers, result.get("status"), "state:", state)
-    sys.exit(1)
-print("completed:", run_id)
+    "brief": brief, "allow": ["src/parser.py"],
+    "verify_cmd": [sys.executable, "-m", "unittest", "discover", "-s", "tests"]}]}), encoding="utf-8")
+print("run id:", run_id, "state:", state)
+subprocess.run(helper + ["run", "--plan", str(plan), "--state", str(state),
+                         "--run-id", run_id, "--dry-run"], check=True)
 ```
 
 ### Python API

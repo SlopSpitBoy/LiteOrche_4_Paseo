@@ -13,9 +13,12 @@ Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permis
 ## Start
 
 - CLI: `python3 <skill dir>/scripts/orche_helper.py` (Windows `python`; pip `liteorche`).
+- For setup-only requests, follow [Setup](reference.md#setup) and stop before planning or launching workers. No plan is required.
 - Read `workflow/PLAN.md`, `BOARD.md` (≤20 lines); on a branch: `workflow/branches/<branch, / as ->/`. Only you update the board and `NOTES.md`.
 - `git status --short`: get approval to touch already-edited targets; never auto-commit them. Keep each tree's base SHA through review/fixes.
 - Run `run-id`, `profiles` once; never read raw credentials. Lowest adequate tier/thinking within the approved ceiling; review with another model family.
+
+- Prefer built-in execution. Use [Scripting](reference.md#scripting) only for multiple lookups or condensing long results; stop before execution.
 
 ## Approval
 
@@ -28,6 +31,8 @@ Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permis
 - Permission requests: show the exact scope and wait for the user. If marked `CUT`, first read the whole `full:` file and explain it. Match attempt and request IDs. Codex `--sandbox` covers one retry, not one command.
 
 ## Run
+
+Give each implementation step a `verify_cmd` or explain why it is omitted.
 
 1. Write UTF-8 briefs literally (no shell interpolation). Briefs, plans, specs, state: unique temp paths outside the tree; IDs unique per run. Never rewrite an active plan or spec.
 2. Preview `run --plan PLAN --state STATE --dry-run`; after approval replace `--dry-run` with `--detach`.
@@ -55,7 +60,8 @@ Verify: <checks and acceptance criteria>.
 ## Review
 
 - Review each implementation batch once, including untracked targets. One verification retry, or one read-only re-report if output is malformed but checks are clean; new attempts need fresh IDs, briefs, specs, states.
+- Skip review only for small, low-risk changes after `verify_cmd` passes; always review public API, security or test changes.
 - On `needs-fix`: one fix and one re-review against the original base (`run` does this). Stop if unresolved.
 - Read summaries, then bounded `peek`, then at most one `ask`. No whole logs or unfiltered diffs (except `full:`). Direct reads per task: ≤50 source, 20 search, 30 log/diff lines.
-- Complete only after verification, scope checks and review pass; record blockers. Archive finished workers unless reused at once; `cleanup RUN_ID` only when resolved.
+- Complete only after verification, scope checks and any required review pass; record blockers. Archive finished workers unless reused at once; `cleanup RUN_ID` only when resolved.
 - At `HANDOFF_RECOMMENDED` or ~80k context, stop between batches, report progress, blockers, routing (≤10 lines), ask the user to run `/handoff-lite`; never self-invoke.

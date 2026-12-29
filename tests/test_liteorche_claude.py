@@ -77,6 +77,15 @@ class ClaudeTests(unittest.TestCase):
         self.assertIs(usage.data['raw_cumulative'], False)
         self.assertEqual(end.data, {'result': 'done', 'is_error': False, 'permission_denials': []})
 
+    def test_cache_creation_separate_from_hits(self):
+        models = {'a': {'cacheCreationInputTokens': 5}, 'b': {'cache_creation_input_tokens': 7}}
+        event, _ = self.parse(type='result', model_usage_since_last_result=models)
+        self.assertEqual(event.data['cache_creation_tokens'], 12)
+        self.assertIsNone(event.data.get('cached_tokens'))
+        for key in ('cacheCreationInputTokens', 'cache_creation_input_tokens'):
+            event, _ = self.parse(type='result', usage={key: 0})
+            self.assertEqual(event.data['cache_creation_tokens'], 0)
+
     def test_usage_fallback_and_error(self):
         counts = {'input_tokens': 4, 'output_tokens': 6, 'cache_read_input_tokens': 22}
         denials = [{'tool_name': 'Bash', 'tool_use_id': 't1', 'tool_input': {'command': 'pwd'}}]

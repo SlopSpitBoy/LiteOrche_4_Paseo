@@ -171,9 +171,10 @@ def format_stats(sid, stats):
         ("retries", "retries"), ("replaced", "replacements"), ("findings", "findings"))
         if stats[key])
     short = dict(zip(usage.TOKEN_FIELDS, ("in", "out", "cached", "reasoning")))
+    short["cache_creation_tokens"] = "cache_write"
     for model, counts in (stats["tokens"] or {}).items():
-        known = ["%s=%s" % (short[f], counts[f]) for f in usage.TOKEN_FIELDS
-                 if counts[f] is not None]
+        known = ["%s=%s" % (label, counts[f]) for f, label in short.items()
+                 if counts.get(f) is not None]
         if known:
             parts.append(" ".join([model] + known))
     return "STATS: " + " | ".join(parts)

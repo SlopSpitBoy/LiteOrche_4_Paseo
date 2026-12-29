@@ -196,7 +196,9 @@ class DebateCliTests(unittest.TestCase):
             self.assertNotIn('model-two', call['prompt'])
         alpha_round2 = next(c for c in second_round if c['token'] == 'TOKONE')
         self.assertIn('TOKTWO R1 answer', alpha_round2['prompt'])
-        self.assertIn('TOKONE R1 answer', alpha_round2['prompt'])
+        self.assertNotIn('TOKONE R1 answer', alpha_round2['prompt'])
+        self.assertNotIn('Question:', alpha_round2['prompt'])
+        self.assertNotIn('Your round 1 answer:', alpha_round2['prompt'])
         states = self.states('rdeb1')
         self.assertEqual(len(states), 2)
         for state in states.values():
@@ -355,6 +357,9 @@ class DebateCliTests(unittest.TestCase):
                          if c['token'] == 'TOKONE' and c['resume'] is None
                          and 'Other participants' in c['prompt']]
                 self.assertEqual(len(retry), 1)
+                self.assertIn('Question: Q?', retry[0]['prompt'])
+                self.assertIn('TOKONE R1 answer', retry[0]['prompt'])
+                self.assertIn('TOKTWO R1 answer', retry[0]['prompt'])
 
     def test_zero_timeout_stops_before_launching_participants(self):
         self.profiles({
@@ -466,15 +471,17 @@ class DebateCliTests(unittest.TestCase):
                         if 'Other participants' in call['prompt']]
         self.assertEqual(len(second_round), 2)
         for call in second_round:
+            receives_pi = call['token'] == 'TOKTWO' or call['resume'] is None
             for kept in ('api.py:12', 'pipeline', 'compile', 'CLAUDE.md',
                          'providers/pi.py'):
-                self.assertIn(kept, call['prompt'])
+                self.assertEqual(kept in call['prompt'], receives_pi)
             without_paths = re.sub(r'\S+\.\w+(?::\d+)?', '', call['prompt'])
             self.assertIsNone(re.search(r'(?<![A-Za-z0-9])pi(?![A-Za-z0-9])',
                                         without_paths))
             self.assertNotIn('model-alpha', call['prompt'])
             self.assertNotIn('alpha', call['prompt'])
-            self.assertIn('[REDACTED]', call['prompt'])
+            if receives_pi:
+                self.assertIn('[REDACTED]', call['prompt'])
 
     def test_hide_identities_simple_rule_table(self):
         from liteorche import _debate

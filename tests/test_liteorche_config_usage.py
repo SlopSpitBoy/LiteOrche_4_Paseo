@@ -307,6 +307,14 @@ class UsageLedgerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "state"
 
+    def test_cache_creation_cumulative_and_legacy_records(self):
+        base = dict(run_id='r', worker_id='w', raw_cumulative=True)
+        for i, count in enumerate((4, 11)):
+            record = usage_mod.record_usage(self.root, dict(base, attempt_id=str(i),
+                ended_at=f'2026-01-01T00:00:0{i}Z', cache_creation_tokens=count))
+        self.assertEqual(record['delta']['cache_creation_tokens'], 7)
+        self.assertEqual(usage_mod.summarize_usage(self.root)['total']['cache_creation_tokens'], 11)
+
     def test_record_usage_writes_per_attempt_file_with_none_values(self):
         started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
         ended = started + timedelta(seconds=12.5)
@@ -337,6 +345,7 @@ class UsageLedgerTests(unittest.TestCase):
         self.assertIsNone(stored["input_tokens"])
         self.assertEqual(stored["output_tokens"], 40)
         self.assertIsNone(stored["cached_tokens"])
+        self.assertIsNone(stored.get('cache_creation_tokens'))
         self.assertIsNone(stored["reasoning_tokens"])
         self.assertIsNone(stored["cost_usd"])
         self.assertIs(stored["cost_estimated"], True)
