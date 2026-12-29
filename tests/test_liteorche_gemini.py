@@ -20,7 +20,7 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(self.adapter.capabilities, Capabilities(
             supports_resume=True, supports_live_permission=False,
             supports_retry_approval=False, supports_pretool_hook=False,
-            supports_usage_stream=True, approval_scope='none'))
+            supports_usage_stream=True, supports_steer=True, approval_scope='none'))
 
     def test_launch_and_resume(self):
         prompt = 'Check & echo %PATH%\n"second line"'

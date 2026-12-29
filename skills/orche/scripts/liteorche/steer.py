@@ -59,7 +59,7 @@ def _file(store, attempt, record):
         atomic_write_json(_path(store, attempt), record)
 
 
-def blocker(state):
+def blocker(state, home=None):
     """Why this worker cannot be interrupted and resumed now, or ''."""
     status = state.get('status')
     if status in (rt.WAITING_PERMISSION, rt.WAITING_INPUT, rt.RETRY_WITH_APPROVAL):
@@ -73,8 +73,11 @@ def blocker(state):
     if status != rt.RUNNING:
         return 'The worker is not running (status %s).' % status
     provider = state.get('provider')
-    adapter = rt.ADAPTERS.get(provider)
-    if adapter is None or not adapter().capabilities.supports_steer:
+    try:
+        adapter = rt.make_adapter(provider, home)
+    except rt.ProfileError:
+        adapter = None
+    if adapter is None or not adapter.capabilities.supports_steer:
         return ('Provider %s cannot be steered. Let the run finish, or cancel the worker and '
                 'start a new step with the new instruction.' % provider)
     if not state.get('session_id'):
@@ -143,7 +146,7 @@ def request_steer(state_path, message, step_id=None, *, home=None, env=None,
     if previous and previous.get('status') in OPEN:
         raise Refused('An earlier instruction is still being delivered. '
                       'Wait a few seconds, then steer again.')
-    reason = blocker(state)
+    reason = blocker(state, store.root)
     if reason:
         raise Refused(reason)
     # The lock cmd run holds for as long as a process is executing this state.

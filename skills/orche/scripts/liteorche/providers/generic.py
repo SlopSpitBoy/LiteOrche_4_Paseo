@@ -136,6 +136,7 @@ class GenericAdapter(ProviderAdapter):
         self.keep_blank_lines = not jsonl
         self.capabilities = Capabilities(
             supports_resume='resume_args' in spec,
+            supports_steer='resume_args' in spec,
             supports_usage_stream=any(r['emit'] == 'USAGE' for r in spec.get('events', ())))
         self._lines = []
         self._usage = {}

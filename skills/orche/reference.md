@@ -83,7 +83,7 @@ After the user decides: `approve ID --attempt-id A --request-id R --decision all
 ## steer
 
 - Put the instruction literally in FILE, then `steer --state STATE [--step ID] --message-file FILE --json`.
-- Works only for the implementation worker of a running `run` step on `claude`, `codex`, `pi`.
+- Works only for the implementation worker of a running `run` step on `claude`, `codex`, `pi`, `agy`, `gemini` or a generic provider with `resume_args`. Wait for the worker to report a session ID.
 - While `delivery: queued`, add `--request REQUEST_ID` to the `status` wait until it shows delivered or refused, then drop it.
 - Report and follow any refusal reason; nothing changed unless it says the worker stopped.
 

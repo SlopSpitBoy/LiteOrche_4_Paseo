@@ -1485,7 +1485,7 @@ class Run:
                 elif deadline - time.monotonic() < 1:
                     reason = 'The step is out of time. Rerun the same run command, then steer.'
                 else:
-                    reason = steer.blocker(state)
+                    reason = steer.blocker(state, store.root)
                 if not reason:
                     # Build the resume first: a problem must not cost a running worker.
                     try:
