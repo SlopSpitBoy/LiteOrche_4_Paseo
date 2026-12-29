@@ -680,3 +680,70 @@ class UsagePartialFieldsTests(unittest.TestCase):
                          ['output_tokens'])
         self.assertNotIn('partial_fields', usage_mod._build_bucket([full, full]))
         self.assertNotIn('partial_fields', usage_mod._build_bucket([]))
+
+
+class CodexLocalQuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.codex_home = Path(self.tmp.name) / "codex"
+        self.sessions = self.codex_home / "sessions" / "2026" / "12" / "29"
+        self.sessions.mkdir(parents=True)
+        self.now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_reads_latest_codex_5h_and_weekly_limits(self):
+        future_5h = int((self.now + timedelta(hours=3)).timestamp())
+        future_wk = int((self.now + timedelta(days=4)).timestamp())
+        rollout = self.sessions / "rollout-new.jsonl"
+        rollout.write_text(
+            "not json\n"
+            + json.dumps({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {"used_percent": 12.5, "window_minutes": 300, "resets_at": future_5h},
+                        "secondary": {"used_percent": 30.0, "window_minutes": 10080, "resets_at": future_wk},
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        entries = usage_mod.read_codex_local_quota(codex_home=self.codex_home, now=self.now)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["provider"], "codex")
+        self.assertEqual(entries[0]["label"], "5h")
+        self.assertEqual(entries[0]["remaining_percent"], 87.5)
+        self.assertEqual(entries[1]["label"], "weekly")
+        self.assertEqual(entries[1]["remaining_percent"], 70.0)
+
+    def test_skips_expired_windows_and_missing_dir(self):
+        past = int((self.now - timedelta(minutes=5)).timestamp())
+        future = int((self.now + timedelta(hours=1)).timestamp())
+        rollout = self.sessions / "rollout-expired.jsonl"
+        rollout.write_text(
+            json.dumps({
+                "rate_limits": {
+                    "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": past},
+                    "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": future},
+                }
+            }) + "\n",
+            encoding="utf-8",
+        )
+        entries = usage_mod.read_codex_local_quota(codex_home=self.codex_home, now=self.now)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["label"], "weekly")
+        self.assertEqual(entries[0]["remaining_percent"], 80.0)
+        self.assertEqual(usage_mod.read_codex_local_quota(codex_home=Path(self.tmp.name) / "missing"), [])
+
+    def test_load_and_run_appends_codex_local_only_when_no_ok_codex_probe(self):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        _write_json(home / "profiles.json", {"profiles": {}})
+        fake_local = [{
+            "name": "codex-local", "status": "ok", "provider": "codex",
+            "remaining_percent": 88.0, "reset_at": None, "label": "5h",
+        }]
+        with patch.object(usage_mod, "read_codex_local_quota", return_value=fake_local):
+            results = usage_mod.load_and_run_usage_probes(home=home, timeout=5)
+        self.assertEqual(results, fake_local)

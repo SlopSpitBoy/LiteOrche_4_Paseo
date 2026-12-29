@@ -575,10 +575,131 @@ def run_usage_probes(probes_config, timeout=15):
     return results
 
 
-def load_and_run_usage_probes(home=None, timeout=15):
-    """Load user-global probes only (ignoring project-local) and run them."""
+CODEX_TAIL_BYTES = 256 * 1024
+CODEX_MAX_FILES = 10
+
+
+def _codex_window_label(slot, window_minutes):
+    if isinstance(window_minutes, (int, float)) and not isinstance(window_minutes, bool):
+        mins = int(window_minutes)
+        if mins == 300:
+            return "5h"
+        if mins == 10080:
+            return "weekly"
+        if mins > 0:
+            return "%dm" % mins
+    return slot
+
+
+def _read_tail_lines(path, max_bytes=CODEX_TAIL_BYTES):
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size > max_bytes:
+            handle.seek(size - max_bytes)
+        else:
+            handle.seek(0)
+        data = handle.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]
+    return lines
+
+
+def read_codex_local_quota(codex_home=None, now=None):
+    """Read recent Codex 5h/weekly rate limits from local session logs.
+
+    Reads only Codex rollout JSONL telemetry (never auth/credential files).
+    Skips expired windows and silently returns ``[]`` if unavailable.
+    """
+    if codex_home is not None:
+        base = Path(codex_home)
+    elif os.environ.get("CODEX_HOME"):
+        base = Path(os.environ["CODEX_HOME"])
+    else:
+        base = Path.home() / ".codex"
+    sessions_dir = base / "sessions"
+    if not sessions_dir.is_dir():
+        return []
+
+    candidates = []
+    try:
+        for path in sessions_dir.rglob("*.jsonl"):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((mtime, path))
+    except OSError:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    now_ts = (_utcnow() if now is None else now).timestamp()
+    for _, path in candidates[:CODEX_MAX_FILES]:
+        try:
+            lines = _read_tail_lines(path)
+        except OSError:
+            continue
+        for raw in reversed(lines):
+            if "rate_limits" not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            source = payload if isinstance(payload, dict) else obj
+            limits = source.get("rate_limits")
+            if not isinstance(limits, dict):
+                continue
+            entries = []
+            for slot in ("primary", "secondary"):
+                win = limits.get(slot)
+                if not isinstance(win, dict):
+                    continue
+                used = win.get("used_percent")
+                if not isinstance(used, (int, float)) or isinstance(used, bool):
+                    continue
+                resets_at = win.get("resets_at")
+                reset_iso = None
+                if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+                    if resets_at <= now_ts:
+                        continue
+                    reset_iso = datetime.fromtimestamp(
+                        resets_at, tz=timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                remaining = round(max(0.0, min(100.0, 100.0 - float(used))), 1)
+                entries.append(
+                    {
+                        "name": "codex-local",
+                        "status": "ok",
+                        "provider": "codex",
+                        "remaining_percent": remaining,
+                        "reset_at": reset_iso,
+                        "label": _codex_window_label(slot, win.get("window_minutes")),
+                    }
+                )
+            if entries:
+                return entries
+    return []
+
+
+def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True):
+    """Load user-global probes only (ignoring project-local) and run them.
+
+    When ``include_builtin`` is true and no user probe succeeds for ``codex``,
+    appends local Codex session quota readings if available.
+    """
     try:
         probes_config = load_usage_probes(home=home)
     except Exception as exc:
-        return [_probe_error("usage_probes", exc)]
-    return run_usage_probes(probes_config, timeout=timeout)
+        results = [_probe_error("usage_probes", exc)]
+    else:
+        results = run_usage_probes(probes_config, timeout=timeout)
+    if include_builtin and not any(
+        r.get("status") == "ok" and r.get("provider") == "codex" for r in results
+    ):
+        results.extend(read_codex_local_quota())
+    return results

@@ -3,7 +3,7 @@ name: orche-lite
 description: Manually delegate planned coding and review steps to fresh workers via Orche-lite.
 user-invocable: true
 disable-model-invocation: true
-argument-hint: "[--auto] [--max-usage <pct>] [--timeout <sec>] [step or task]"
+argument-hint: "[--confirm] [--max-usage <pct>] [--timeout <sec>] [step or task]"
 ---
 
 Explicit `/orche-lite` only; for tiny edits, ask whether to work directly. Delegate verifiable steps; investigate only if no brief can be written yet.
@@ -18,24 +18,23 @@ Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permis
 - `git status --short`: get approval to touch already-edited targets; never auto-commit them. Keep each tree's base SHA through review/fixes.
 - Run `run-id`, `profiles` once; never read raw credentials. Lowest adequate tier/thinking within the approved ceiling; review with another model family.
 
-- Prefer built-in execution. Use [Scripting](reference.md#scripting) only for multiple lookups or condensing long results; stop before execution.
+- Prefer built-in execution. Use [Scripting](reference.md#scripting) only for multiple lookups or condensing long results.
 
-## Approval
+## Execution & Boundaries
 
-- Interactive: show step, profile, thinking, one-line scope; get approval before every launch and review fix.
-- `--auto`: get prior approval for the full table (timeouts, retry/fix caps, usage routing); run sequentially unless parallel is approved.
-- Separate permission always: commits, pushes, merges, destructive Git, worktree cleanup, releases, publishing, production installs, version bumps, system changes.
-- Never pick the permission mode for the user. `agy` implementation runs commands unasked.
-- Check `usage` before each step (used = 100 − `remaining`). Block quota providers at 90% used (5-hour or weekly; weekly 95% if reset is within 24 h) or at `--max-usage`, which overrides both and blocks without fresh data; else flag missing data.
-- Stop on unsupported assignments, missing approval, unresolved permissions, checkpoints, conflicts, failed checks, nonzero file checks or exhausted retries. No silent provider substitution. At a stop give the reason and exactly one next command with real IDs/paths; never imply approval.
-- Permission requests: show the exact scope and wait for the user. If marked `CUT`, first read the whole `full:` file and explain it. Match attempt and request IDs. Codex `--sandbox` covers one retry, not one command.
+- **One-time permissions:** Worker permissions (`ask` / `auto` / `bypass`) are chosen once during initial setup (`orche init`) and reused silently. Once set, never re-ask about permissions unless the user asks to change them.
+- **Autonomous by default:** When the user invokes `/orche-lite` for a task, run the full sequence end-to-end (investigate if needed → implement → `verify_cmd` → cross-review → up to one fix & re-review → archive finished workers) without stopping between steps. Pause for step-by-step confirmation only when the user passes `--confirm`.
+- **Ask only for irreversible actions:** commits, pushes, `merge --approve`, destructive Git, worktree deletion (`clean --approve`), releases, publishing, production installs, version bumps, system changes.
+- Check `usage` before launching (used = 100 − `remaining`). When quota data is available (built-in Codex local telemetry or configured `usage_probes`), block at 90% used (5-hour or weekly; weekly 95% if reset is within 24 h) or at `--max-usage`, which overrides both and requires fresh data; when a provider has no quota data, proceed normally.
+- Stop only on real blockers: unsupported assignments, unresolved provider permission prompts (`needs_input`), conflicts, failed checks, unexpected file edits, or exhausted retries. No silent provider substitution. At a stop give the reason and one next command with real IDs/paths.
+- If a provider emits a `needs_input` permission request: show the exact scope and wait (if marked `CUT`, read the full file first). Use `orche approve WORKER allow|deny` after the user decides.
 
 ## Run
 
 Give each implementation step a `verify_cmd` or explain why it is omitted.
 
 1. Write UTF-8 briefs literally (no shell interpolation). Briefs, plans, specs, state: unique temp paths outside the tree; IDs unique per run. Never rewrite an active plan or spec.
-2. Preview `orche run PLAN STATE -n`; after approval replace `-n` with `-d`. The long flags also work.
+2. Start directly with `orche run PLAN STATE -d` (use `-n` preview first only with `--confirm`). The long flags also work.
 3. Tell the user once (their language): "Work runs in the background. Press Stop (safe) and send to reply or redirect at once; else a message may wait 270 seconds."
 4. Keep the turn open, one `status --state STATE --wait 270 --wake` at a time (lower `--wait` if shell limit is shorter), no other polling, log reading or `watch`. Answer new messages between calls; report each finished step in one line.
 
