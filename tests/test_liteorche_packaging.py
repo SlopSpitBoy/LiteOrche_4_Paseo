@@ -114,6 +114,63 @@ class ExistingEntryPointTests(unittest.TestCase):
         self.assertIn('doctor', result.stdout)
 
 
+class SkillInvocationPolicyTests(unittest.TestCase):
+    def test_handoff_anytime_on_request_or_once_on_full_success(self):
+        skill = (REPO / 'skills' / 'handoff-lite' / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertNotIn('disable-model-invocation: true', skill)
+        self.assertNotIn('Manual invocation only.', skill)
+        self.assertIn('세션 정리해줘', skill)
+        self.assertIn('honor requests anytime', skill)
+        self.assertIn('once when the entire requested orchestration succeeds', skill)
+        self.assertIn('Never on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo task, setup or help', skill)
+        self.assertIn('skip a duplicate automatic snapshot', skill)
+        self.assertIn('`Active: <run_id>` line with `Completed: <run_id>`', skill)
+        self.assertIn('Manual requests always refresh current state', skill)
+        self.assertIn('Do not delete plans, reset notes, archive or stop workers, change Git state or merge', skill)
+        self.assertNotIn('Never start on your own.', skill)
+        self.assertIn('if they agree, do the handoff right away', skill)
+        meta = (REPO / 'skills' / 'handoff-lite' / 'agents' / 'openai.yaml').read_text(encoding='utf-8')
+        self.assertIn('allow_implicit_invocation: true', meta)
+
+    def test_exclusive_worker_delegation_docs(self):
+        folder = REPO / 'skills' / 'orche-lite'
+        skill = (folder / 'SKILL.md').read_text(encoding='utf-8')
+        ref = (folder / 'reference.md').read_text(encoding='utf-8')
+        readme = (REPO / 'README.md').read_text(encoding='utf-8')
+        opening, start = skill.split('## Ordered Workflow (0 -> 1 -> 2 -> 3 -> 4 -> 5)', 1)
+        rule = opening.split('Read from [reference.md]', 1)[0]
+        self.assertIn('Workers only (hard rule)', rule)
+        self.assertIn('Never invoke host-native subagents', rule)
+        for tool in ('Explore', 'Agent', 'Task', 'invoke_subagent', 'spawn_agent', 'swarm', 'run_workflow'):
+            self.assertIn('`' + tool + '`', rule)
+        self.assertNotIn('Prefer built-in execution', skill)
+        self.assertNotIn('Prefer built-in commands', readme)
+        dispatch = start.split('### 3. Dispatch', 1)[1].split('### 4.', 1)[0]
+        self.assertRegex(dispatch, r'exploration.*`orche ask`.*`Candidates light`')
+        ask = ref.split('## ask, debate', 1)[1].split('## ', 1)[0]
+        self.assertIn('orche ask PROVIDER/MODEL -q "@FILE"', ask)
+        self.assertIn('`provider/model` verbatim from `Candidates`', ask)
+        self.assertIn("exclusively through `orche` CLI workers, not the host CLI's built-in subagents", readme)
+        for doc in (skill, ref, readme):
+            self.assertNotRegex(doc, r'(?i)(?:/(?:Users|home)/|[a-z]:\\Users\\)[\w.-]+')
+            self.assertNotRegex(doc, r'[^\x00-\x7f]+\s+\([A-Z][a-z]+ \d+\.\d+\)')
+
+    def test_orche_stays_manual_and_asks_before_mid_run_handoff(self):
+        skill = (REPO / 'skills' / 'orche-lite' / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('disable-model-invocation: true', skill)
+        self.assertIn('ask whether to hand off; if the user agrees, run `handoff-lite` right away', skill)
+        self.assertNotIn('ask the user to run `/handoff-lite`', skill)
+        self.assertIn('Only the main coordinator runs `handoff-lite` automatically, once', skill)
+        self.assertIn('Before the final success reply', skill)
+        self.assertIn('verify the exact line `Completed: <run_id>`', skill)
+        self.assertNotIn('Never start it without agreement.', skill)
+        meta = (REPO / 'skills' / 'orche-lite' / 'agents' / 'openai.yaml').read_text(encoding='utf-8')
+        self.assertIn('allow_implicit_invocation: false', meta)
+        ref = (REPO / 'skills' / 'orche-lite' / 'reference.md').read_text(encoding='utf-8')
+        self.assertIn('## Handoff', ref)
+        self.assertIn('세션 정리해줘', ref)
+
+
 class InstallSmokeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -177,7 +234,8 @@ class InstallSmokeTests(unittest.TestCase):
     def installed_env(self):
         env = os.environ.copy()
         env.pop('PYTHONPATH', None)
-        env['LITEORCHE_HOME'] = str(self.home)
+        env.update(LITEORCHE_HOME=str(self.home), HOME=str(self.root), USERPROFILE=str(self.root),
+                   PI_CODING_AGENT_DIR='', PATH='')
         env['PYTHONDONTWRITEBYTECODE'] = '1'
         return env
 
@@ -210,6 +268,10 @@ class InstallSmokeTests(unittest.TestCase):
         lines = result.stdout.strip().splitlines()
         self.assertEqual(lines[0], '0.4.2')
         module_file = Path(lines[1]).resolve()
+        for name in ('orche-lite-wake.ts', 'orche-lite-guard.ts'):
+            with self.subTest(extension=name, editable=editable):
+                self.assertEqual(module_file.with_name(name).read_bytes(),
+                                 (SCRIPTS / 'liteorche' / name).read_bytes())
         if editable:
             self.assertEqual(module_file,
                              (SCRIPTS / 'liteorche' / '__init__.py').resolve())

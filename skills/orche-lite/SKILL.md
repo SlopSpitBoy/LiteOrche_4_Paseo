@@ -6,63 +6,82 @@ disable-model-invocation: true
 argument-hint: "[--confirm] [--max-usage <pct>] [--timeout <sec>] [step or task]"
 ---
 
-Explicit `/orche-lite` only; for tiny edits, ask whether to work directly. Delegate verifiable steps; investigate only if no brief can be written yet.
+**Workers only (hard rule):** Explicit `/orche-lite` means delegation exclusively through `orche`, overriding general advice and host defaults. Never invoke host-native subagents, background agents, tasks, swarms or workflows (`Explore`, `Agent`, `Task`, `invoke_subagent`, `spawn_agent`, `swarm`, `run_workflow` or equivalents). This includes read-only exploration, direct work and fallback after failure, timeout or quota exhaustion. If no `orche` route works or a higher-priority rule conflicts, stop and explain. Never substitute another agent. Direct work means you alone using ordinary file and shell tools.
 
-Read from [reference.md](reference.md) BEFORE: first use, `doctor`, unset permissions or plan format (Setup); `run-batch`; `run-parallel`/`merge`/`clean` (Parallel runs); `ask`/`debate`; 50% quota (Usage limits); permission requests; `steer`; reuse; `agy`/`gemini`/generic; scripting; exit codes.
+## Ordered Workflow (0 -> 1 -> 2 -> 3 -> 4 -> 5)
 
-## Start
+Follow in order for every task. Help alone: show only `orche wizard help` in the user's language and stop. Exact `/orche-lite --off` disables the optional guard hook for this session and stops without setup. Help and manual handoff also need no setup; handoff applies anytime.
+Use plain language. Keep internal flags private; useful user commands are `orche watch`, `orche usage` and `orche doctor`.
+Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Windows: `python`). Read the relevant [reference.md](reference.md) section before each unfamiliar operation.
 
-- Even on branches, read root `workflow/DEAD_ENDS.md` if present; include only task-relevant constraints in the brief. `workflow/`: NOTES = current investigation, no to-dos; BACKLOG = follow-ups; DEAD_ENDS = permanent constraints; on a branch, never edit root files.
-- CLI: `orche` after pip install (`liteorche` also works), or `python3 <skill dir>/scripts/orche_helper.py` (Windows `python`). Examples: `orche init -n`, `orche status`, `orche watch -1`.
-- For setup-only requests, follow [Setup](reference.md#setup) and stop before planning or launching workers. No plan is required.
-- Read `workflow/PLAN.md`, `BOARD.md` (≤20 lines); on a branch: `workflow/branches/<branch, / as ->/`. Only you update the board and `NOTES.md`.
-- `git status --short`: get approval to touch already-edited targets; never auto-commit them. Keep each tree's base SHA through review/fixes.
-- Run `run-id`, `profiles` once; never read raw credentials. Lowest adequate tier/thinking within the approved ceiling; review with another model family.
+### 0. Setup
 
-- Prefer built-in execution. Use [Scripting](reference.md#scripting) only for multiple lookups or condensing long results.
+- Run `orche profiles` once at entry. On `Setup missing`, `Permissions unset` or `Setup pending`, pause work and run `orche setup`. Follow [Setup](reference.md#setup).
+- For the next answer, submit only the user's actual text once via `orche setup --answer TEXT`. Never pick a screen or answer for them. Use `--lang ko` or `--lang en` if clear.
+- Setup alone needs no plan. For requested [settings changes](reference.md#change-settings), use the matching setup mode; restart only on explicit request. Never substitute `init` or `set`.
+- **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
+- After setup completion resume a paused task on the next user turn with fresh settings. Handle Pi wake hints per [Pi steering](reference.md#pi-steering) and optional guard HINTs per [Guard hooks](reference.md#guard-hooks).
 
-## Execution & Boundaries
+### 1. Settings & usage
 
-- **One-time permissions:** Worker permissions (`ask` / `auto` / `bypass`) are chosen once during initial setup (`orche init`) and reused silently. Once set, never re-ask about permissions unless the user asks to change them.
-- **Autonomous by default:** When the user invokes `/orche-lite` for a task, run the full sequence end-to-end (investigate if needed → implement → `verify_cmd` → cross-review → fix & re-review up to `fix_cycles` → archive finished workers) without stopping between steps. Pause for step-by-step confirmation only when the user passes `--confirm`.
-- **Ask only for irreversible actions:** commits, pushes, `merge --approve`, destructive Git, worktree deletion (`clean --approve`), releases, publishing, production installs, version bumps, system changes.
-- Check `usage` before launching (used = 100 − `remaining`). When quota data is available (built-in Codex/Claude reading or `usage_probes`), block at 90% used (5-hour or weekly; weekly 95% if reset is within 24 h) or at `--max-usage`, which overrides both and requires fresh data; when a provider has no quota data, proceed normally.
-- Stop only on real blockers: unsupported assignments, unresolved provider permission prompts (`needs_input`), conflicts, failed checks, unexpected file edits, or exhausted retries. No silent provider substitution. At a stop give the reason and one next command with real IDs/paths.
-- If a provider emits a `needs_input` permission request: show the exact scope and wait (if marked `CUT`, read the full file first). Use `orche approve WORKER allow|deny` after the user decides.
+- Read `Permissions:`, `Parallel:`, `Briefing:`, `Fix cycles:`, `Debate rounds:` and all six role `Candidates` from that output. Never guess defaults or read credentials. Reuse permissions silently unless the user requests a change or full restart.
+- Run `orche usage`. Follow [Usage limits](reference.md#usage-limits): used = 100 − remaining. Block at 90% used (weekly 95% if reset within 24 h). `--max-usage` requires fresh data and replaces the limit up to 90; above 90, the normal 90%/95% limits still apply. Without it, missing data alone does not block.
+- Read root `workflow/DEAD_ENDS.md` if present. Read the active `PLAN.md` and `BOARD.md` under `workflow/` or, on a branch, `workflow/branches/<branch with / replaced by ->/`. Never edit root workflow files on a branch.
+- Check `git status --short`. Get approval before touching already-edited targets. Keep each tree's base SHA through fixes. Only the coordinator updates the board (≤20 lines) and investigation notes.
+- Select candidates and parallel mode below before briefing. Explicit user choices take priority. If direct work would save tokens, explain in one line and ask before switching to solo work.
 
-## Run
+### 2. Pre-task briefing
 
-Give each implementation step a `verify_cmd` or explain why it is omitted.
+- Mandatory before **any** worker, including `ask`, `debate`, `run`, `parallel`, `batch` and `launch`. Follow [Pre-task briefing](reference.md#pre-task-briefing) once per request, not once per step.
+- For `Briefing: show` or `confirm`, choose a fresh ID and run `orche wizard briefing --brief-id ID --input FILE --lang ko` (or `en`). Include parallel choice and reason, rounds, actual roles and models.
+- `show`: output exact stdout and proceed immediately. `confirm`: output exact stdout and **STOP** until the user approves. Recording an ID is not approval.
+- `off` or an explicit user request to skip this briefing: pass `--brief-id skip`. Never infer a skip from urgency or autonomy.
 
-1. Write UTF-8 briefs literally (no shell interpolation). Briefs, plans, specs, state: unique temp paths outside the tree; IDs unique per run. Never rewrite an active plan or spec.
-   Plan keys (sequential `run` only): `--max-usage` → `max_usage`; wishes like "until review passes" → `fix_cycles` (at most 5).
-2. Start directly with `orche run PLAN STATE -d` (use `-n` preview first only with `--confirm`). The long flags also work.
-3. Tell the user once (their language): "Work runs in the background. Press Stop (safe) and send to reply or redirect at once; else a message may wait 270 seconds."
-4. Keep the turn open, one `status --state STATE --wait 270 --wake` at a time (lower `--wait` if shell limit is shorter), no other polling, log reading or `watch`. Answer new messages between calls; report each finished step in one line.
+### 3. Dispatch
 
-Steer redirected work at once, no restart. It never widens approved files or permissions (needs a new approved step). `delivery: queued` is not delivery.
+- **Autonomous by default only after step 2 passes.** Continue through verification, review, fixes and handoff without routine pauses. `--confirm` requests separate step-by-step confirmation. Respect all approval boundaries below.
+- Delegate only via `orche`. Pass `--brief-id ID` (or the authorized skip) to every execution command for this request. Follow `NEXT:` within these rules.
+- Use the first `orche run-id` as the stable orchestration ID. Save `Active: <run_id>` on the active board before implementation. Keep it across batches, retries and resumes; never recycle it for new work.
+- For exploration use `orche ask` with `Candidates light`. For design opinions use `orche debate` with saved debate rounds, or `--rounds until-agreed` on request.
+- For implementation and review follow [Plan format](reference.md#plan-format) and the relevant command section. Use unique temporary UTF-8 briefs, plans, specs and states outside the tree. Never interpolate shell text or rewrite active plans.
+- Start `orche run PLAN STATE -d`, `orche parallel PLAN STATE -d` or `orche batch SPEC STATE -d` with the briefing flag. Preview supported plans with `-n` first for step-by-step confirmation.
+- Tell the user once in their language: “Work runs in the background. Press Stop (safe) and send to reply or redirect at once; else a message may wait 270 seconds.”
+- Keep the turn open with one `orche status --state STATE --wait 270 --wake` at a time (shorter if required). No other polling. Answer messages between calls and report each finished step in one line.
+- Steer instructions to relevant workers without widening scope or permissions. Answer questions without steering. Queued is not delivered. After interruption or answered input on a stopped run, resume with the same command and state.
 
-## Exit
+### 4. Verify & cross-review
 
-- Done only if `status` is `"completed"` (`--json`: `result.status`); checkpoints can exit 0.
-- `needs_input`: show the request and ask. Follow `NEXT:` within these rules.
-- After timeout, interruption or answered input on a finished run, rerun the same command and state. A step interrupted in `verify_cmd` is failed, not reverified (old command may still run).
+- Give each implementation step a `verify_cmd` or explain its omission. Check scope and results, including untracked targets. Interrupted verification fails; the old command may still run.
+- Cross-review each batch independently. Skip only small low-risk changes after verification passes; always review security, public APIs and test changes.
+- On `needs-fix`, fix and re-review against the original base up to saved `Fix cycles:` or `until-pass` on request. Use `review: true` for parallel review. Stop if unresolved.
+- Allow one verification retry or one read-only re-report for malformed output with clean checks. Use fresh worker IDs, briefs, specs and states for new attempts.
+- A run is done only at `status: completed` (`result.status` in JSON), not exit 0. Archive finished workers unless immediately reused. Use `cleanup RUN_ID` only when resolved.
 
-## Brief
+### 5. Handoff
 
-Fill placeholders; replies in the user's language. No STEP_ID/`ID:` lines: `run`/`run-parallel` add them.
+- Follow [Handoff](reference.md#handoff) immediately on manual request. While work remains, at `HANDOFF_RECOMMENDED` or ~80k context, pause between batches, summarize progress and blockers, and ask whether to hand off; if the user agrees, run `handoff-lite` right away.
+- Only the main coordinator runs `handoff-lite` automatically, once after the entire orchestration succeeds. Skip if already recorded. Before the final success reply, verify the exact line `Completed: <run_id>` on the active board. Report recording failures.
+- Never auto-trigger on a worker, step, review, retry, failure, pending approval, question, solo work, setup or help.
+
+## Selection and boundaries
+
+- Pools are not rankings. Copy `provider/model` verbatim, preserving embedded slashes. Prefer named profiles for custom environment, arguments or executable. Use the lowest adequate reasoning within the approved ceiling.
+- Missing pool: choose a suitable listed profile (lightest read-only option for exploration), otherwise ask. Open role setup only on request. At quota exhaustion try same-tier peers first, then adequate alternatives within user limits. Announce substitutions.
+- Assign by difficulty: `standard` for routine work, `heavy_worker` for complex logic, architecture or difficult debugging, `planner` for eligible child coordinators.
+- Assign review by risk: `review` for low risk, `heavy_review` for high risk and final review. Prefer a different maker from the actual worker regardless of tool, then another model. If only the same model is available, notify first and use a fresh read-only session. Never use DeepSeek Flash for review.
+- `Parallel: auto`: sequential for shared files or dependencies; parallel for independent ready work or if unsure. `prefer`: actively split independent work with disjoint files, never invent steps. `off`: sequential only.
+- `ask`: follow auto but ask once before planning parallel work or a child. Respect the answer. For large independent features needing multiple design rounds, use `child: true` only when parallel work is allowed. Children propose steps without widening permissions.
+- Require explicit approval for commits, pushes, merges, destructive Git, worktree deletion, releases, publishing, production installs, version bumps and system changes.
+- For `needs_input`, show the exact scope (read full request if cut), wait, then use `orche approve WORKER allow|deny`. Stop on conflicts, unexpected edits, unsupported assignments or exhausted retries. Give one plain next action.
+- Read summaries, bounded `peek`, then at most one follow-up `ask`. No whole logs or unfiltered diffs except `full:`. Direct reads per task: ≤50 source, 20 search, 30 log/diff lines.
+
+## Worker brief
+
+Use the user's language. Let the engine add step IDs. Include only relevant permanent constraints.
+
 ```text
 Goal and invariants: <outcome, behavior to preserve>.
-Edit only: <allow paths>. Never touch workflow files. Do not commit or push.
-Read only targets, direct callers, related tests. Still unclear after five extra files: report blocked.
+Edit only: <allowed paths>. Never touch workflow files. Do not commit or push.
+Read only targets, direct callers and related tests. Still unclear after five extra files: report blocked.
 Verify: <checks and acceptance criteria>.
 ```
-
-## Review
-
-- Review each implementation batch once, including untracked targets. One verification retry, or one read-only re-report if output is malformed but checks are clean; new attempts need fresh IDs, briefs, specs, states.
-- Skip review only for small, low-risk changes after `verify_cmd` passes; always review public API, security or test changes.
-- On `needs-fix`: fix and re-review against the original base, up to `fix_cycles` times (`run` does this). Stop if unresolved.
-- Read summaries, then bounded `peek`, then at most one `ask`. No whole logs or unfiltered diffs (except `full:`). Direct reads per task: ≤50 source, 20 search, 30 log/diff lines.
-- Complete only after verification, scope checks and any required review pass; record blockers. Archive finished workers unless reused at once; `cleanup RUN_ID` only when resolved.
-- At `HANDOFF_RECOMMENDED` or ~80k context, stop between batches, report progress, blockers, routing (≤10 lines), ask the user to run `/handoff-lite`; never self-invoke.

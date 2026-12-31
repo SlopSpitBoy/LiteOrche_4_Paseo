@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'))
-from liteorche.platform_compat import acquire_lock
+from liteorche.platform_compat import acquire_lock, detached_popen_kwargs
 from liteorche.runtime import prepare_launch
 from liteorche.supervisor import _redact, main, process_start_time
 from liteorche.providers.base import Capabilities, Event, ProviderAdapter
@@ -161,6 +161,23 @@ class SupervisorTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.store = WorkerStore(self.root, 'run-1', 'worker-1')
 
+    def test_windows_hidden_console_flags(self):
+        with patch.multiple('subprocess', create=True, CREATE_NO_WINDOW=0x08000000,
+                            CREATE_NEW_PROCESS_GROUP=0x200, DETACHED_PROCESS=0x8), \
+                patch.object(os, 'name', 'nt'):
+            hidden = detached_popen_kwargs(no_window=True)
+            default = detached_popen_kwargs()
+        self.assertEqual(hidden['creationflags'], 0x08000000 | 0x200)
+        self.assertEqual(default['creationflags'], 0x8 | 0x200)
+
+    def test_worker_requests_hidden_console(self):
+        cli = self._write('normal_cli.py', NORMAL_CLI)
+        with patch('liteorche.supervisor.detached_popen_kwargs',
+                   wraps=detached_popen_kwargs) as options:
+            run_supervisor(self.store, FakeAdapter(), [sys.executable, str(cli)], 'hello',
+                           str(self.root), 'att-1', usage_root=self.root, poll_interval=0.02)
+        options.assert_called_once_with(no_window=True)
+
     def test_module_target_ignores_same_named_project_file(self):
         config = self._write('launch.json', '{"attempt_id":"a"}')
         self._write('liteorche.supervisor', 'raise AssertionError')
@@ -169,6 +186,7 @@ class SupervisorTests(unittest.TestCase):
         os.chdir(self.root)
         with patch('liteorche.supervisor.detached_popen') as spawn:
             launch_detached_supervisor(sys.executable, 'liteorche.supervisor', config, self.store)
+        self.assertIs(spawn.call_args.kwargs['no_window'], True)
         self.assertEqual(spawn.call_args.args[0],
                          [sys.executable, '-m', 'liteorche.supervisor', str(config)])
 

@@ -202,23 +202,32 @@ def _tool_of(data):
     return _describe_tool(data.get('tool_name'), data.get('tool_input'))
 
 
-def _action(worker_dir, state, label):
+def _action(worker_dir, state, label, ids=None):
     status = state.get('status')
-    if status == rt.WAITING_INPUT:
+    if status == rt.WAITING_INPUT and ids is None:
         return 'needs input'
     started = _text(state.get('started_at'))
     events = [event for event in _tail_events(worker_dir / 'events.jsonl')
               if _text(event.get('ts')) >= started]
     if label == 'waiting':
+        if ids is not None:
+            ids.update(worker_id=worker_dir.name, attempt_id=state.get('attempt_id'),
+                       request_id=state.get('permission_request_id') or state.get('attempt_id'))
         for event in reversed(events):
             data = _dict(event.get('data'))
             denials = data.get('permission_denials')
             if event.get('type') == 'PERMISSION_DENIED':
+                req = data.get('req_id')
                 data = _dict(data.get('request'))
             elif isinstance(denials, list) and denials:
                 data = _dict(denials[0])
-            elif event.get('type') != 'PERMISSION_REQUEST':
+                req = data.get('tool_use_id')
+            elif event.get('type') == 'PERMISSION_REQUEST':
+                req = data.get('request_id')
+            else:
                 continue
+            if ids is not None and req and status != rt.WAITING_PERMISSION:
+                ids['request_id'] = str(req)
             # Claude's raw control request nests the tool under "request".
             data = _dict(data.get('request')) or data
             if 'input' in data:
@@ -285,6 +294,18 @@ def _branch(cwd):
     return fallback
 
 
+def _short_model(raw):
+    model = _text(raw).rsplit('/', 1)[-1].strip()
+    model = re.sub(r'-\d{8}$', '', model)
+    model = re.sub(r'-(?:low|medium|high|xhigh)$', '', model)
+    claude = re.fullmatch(r'claude-(sonnet|opus|haiku)-(\d+(?:[-.]\d+)?)', model)
+    if claude:
+        return claude[2].replace('-', '.') + ' ' + claude[1]
+    if model.startswith(('gpt-', 'gemini-')):
+        model = model.split('-', 1)[1].replace('-', ' ')
+    return model or '-'
+
+
 def collect(root, watch_started, now, *, show_all=False):
     """Visible workers, most urgent first."""
     rows = []
@@ -331,7 +352,7 @@ def collect(root, watch_started, now, *, show_all=False):
         spec = _dict(launch.get('spec'))
         provider = _text(launch.get('provider_name')) or _text(row['state'].get('provider'))
         name = _text(spec.get('provider')) or provider or '?'
-        model = _text(launch.get('model'))
+        model = _text(launch.get('model')) or _text(row['state'].get('model'))
         if name == provider and model:
             name = provider + '/' + model
         raw_status = _text(row['state'].get('status'))
@@ -347,10 +368,11 @@ def collect(root, watch_started, now, *, show_all=False):
         if isinstance(allow, list) and allow and _text(allow[0]):
             target = allow[0] + (' +%d' % (len(allow) - 1) if len(allow) > 1 else '')
         phase = _text(spec.get('phase'))
+        nested = re.fullmatch(r'(child|worker|fix|review) [0-5]/[1-5]', phase)
         fields = dict(title=_text(spec.get('step_title')) or _text(spec.get('title')) or '-',
-                      phase=phase if phase in ('impl', 'fix', 'review') else '-',
-                      branch=_branch(_text(spec.get('cwd'))), target=target,
-                      action=_action(row['dir'], row['state'], row['label']))
+                      phase=phase if nested or phase in ('impl', 'fix', 'review') else '-',
+                      model=_short_model(model), branch=_branch(_text(spec.get('cwd'))), target=target,
+                      action=_action(row['dir'], row['state'], row['label'], row if nested else None))
         if show_all:
             fields['worker'] = row['dir'].name
         row.update(name=name, step=_text(spec.get('step_id')) or '-', elapsed=elapsed,
@@ -365,23 +387,31 @@ def render(rows, width, height=None):
              % ((datetime.datetime.now().strftime('%H:%M:%S'),) + tuple(counts))]
 
     details = any('worker' in r for r in rows)
-    available = width - (18 if details else 0)
-    sizes = (max(8, min(32, available // 4)), 6, max(6, min(24, available // 5)), 9, 7)
+    available = width - 13 - (18 if details else 0)
+    phase_width = 10 if any(len(r['phase']) > 6 for r in rows) else 6
+    sizes = (max(8, min(32, available // 4)), phase_width, 12, max(6, min(24, available // 5)), 9, 7)
     if details:
         sizes += (17,)
 
-    def row(title, phase, branch, status, elapsed, worker, action):
-        cells = (title, phase, branch, status, elapsed, worker)
+    def row(title, phase, model, branch, status, elapsed, worker, action):
+        cells = (title, phase, model, branch, status, elapsed, worker)
         return ' '.join([_fit(c, n, True) for c, n in zip(cells, sizes)] + [_clean(action)])
 
-    lines.append(row('TASK TITLE', 'PHASE', 'BRANCH/WORKTREE', 'STATUS', 'TIME', 'WORKER', 'TARGET/ACTION'))
+    lines.append(row('TASK TITLE', 'PHASE', 'MODEL', 'BRANCH/WORKTREE', 'STATUS', 'TIME', 'WORKER', 'TARGET/ACTION'))
     shown = rows
-    if height and len(rows) > height - 3:
-        shown = rows[:max(0, height - 4)]
+    if height:
+        space = height - 3
+        for index, item in enumerate(rows):
+            space -= 4 if item.get('request_id') else 1
+            if space < 0 or (space == 0 and index + 1 < len(rows)):
+                shown = rows[:index]
+                break
     for r in shown:
         action = r['target'] + (' / ' + r['action'] if r['action'] else '')
-        lines.append(row(r['title'], r['phase'], r['branch'], r['label'], r['elapsed'],
+        lines.append(row(r['title'], r['phase'], r.get('model', '-'), r['branch'], r['label'], r['elapsed'],
                          r.get('worker', ''), action))
+        if r.get('request_id'):
+            lines.extend(f"  {name}: {r[name]}" for name in ('worker_id', 'attempt_id', 'request_id'))
     if len(shown) < len(rows):
         lines.append('... %d more' % (len(rows) - len(shown)))
     elif not rows:

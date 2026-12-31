@@ -40,6 +40,9 @@ class RefactorTestBase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        home = patch.dict(os.environ, {'LITEORCHE_HOME': str(self.root / 'liteorche')})
+        home.start()
+        self.addCleanup(home.stop)
 
     def repo(self, name='repo'):
         path = self.root / name
@@ -291,6 +294,16 @@ class GitErrorTests(RefactorTestBase):
 
 
 class EnvMergeTests(RefactorTestBase):
+    def test_clean_env_defaults_bytecode_setting_only_when_absent(self):
+        key = 'PYTHONDONTWRITEBYTECODE'
+        self.assertEqual(pc.clean_env(base={})[key], '1')
+        self.assertEqual(pc.clean_env(base={key: ''})[key], '')
+        self.assertEqual(pc.clean_env({key: '0'}, base={})[key], '0')
+        merged = pc.clean_env({key.lower(): ''}, base={key: '0'}, case_insensitive=True)
+        self.assertEqual(merged[key.lower()], '')
+        self.assertNotIn(key, merged)
+        self.assertNotIn(key, pc.clean_env(base={key.lower(): '0'}, case_insensitive=False))
+
     def test_clean_env_strips_git_and_merges_case_insensitively(self):
         base = {'GIT_DIR': 'x', 'PATH': '/bin', 'Path': '/old', 'KEEP': '1'}
         merged = pc.clean_env({'Path': '/new', 'GIT_INDEX_FILE': 'bad', 'EXTRA': '2'},

@@ -18,7 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scrip
 sys.path.insert(0, str(SCRIPTS))
 try:
     import liteorche
-    from liteorche import api, cli
+    from liteorche import api, cli, steer
 finally:
     sys.path.pop(0)
 
@@ -58,6 +58,12 @@ elif mode == 'empty':
     reply = ' '
 else:
     reply = token + (' R2 reply' if round2 else ' R1 answer')
+    if 'New instruction' in prompt:
+        reply = token + ' FOLLOWUP'
+    if mode == 'agree' and round2:
+        vote = 'yes' if token == 'ALPHA' or 'Round 4 task:' in prompt else (
+            'no' if 'Round 2 task:' in prompt else 'yes!')
+        reply += '\\nCONCLUDED: ' + vote
     secret = os.environ.get('API_TOKEN')
     if secret:
         reply += ' ' + secret
@@ -66,17 +72,25 @@ else:
     if os.environ.get('FAKE_LONG'):
         reply += ' ' + 'x' * 3000
 session = resume or ('sess-' + token)
-if os.environ.get('FAKE_FORMAT') == 'pi':
-    if not os.environ.get('FAKE_NO_SESSION'):
+pi_format = os.environ.get('FAKE_FORMAT') == 'pi'
+if not os.environ.get('FAKE_NO_SESSION'):
+    if pi_format:
         print(json.dumps({'type': 'session', 'id': session}), flush=True)
+    else:
+        print(json.dumps({'type': 'system', 'subtype': 'init',
+                          'session_id': session}), flush=True)
+hold = os.environ.get('FAKE_HOLD')
+if hold and not resume:
+    with open(os.path.join(hold, 'started-' + token), 'w', encoding='utf-8') as marker:
+        marker.write('1')
+    while not os.path.exists(os.path.join(hold, 'go')):
+        time.sleep(0.02)
+if pi_format:
     print(json.dumps({'type': 'message_end', 'message': {
         'role': 'assistant', 'content': [{'type': 'text', 'text': reply}]}}), flush=True)
     print(json.dumps({'type': 'agent_end', 'messages': [
         {'role': 'assistant', 'stopReason': 'stop'}]}), flush=True)
     sys.exit(0)
-if not os.environ.get('FAKE_NO_SESSION'):
-    print(json.dumps({'type': 'system', 'subtype': 'init',
-                      'session_id': session}), flush=True)
 print(json.dumps({'type': 'assistant', 'message': {'content': [
     {'type': 'text', 'text': reply}]}}), flush=True)
 print(json.dumps({'type': 'result', 'result': reply, 'is_error': False}), flush=True)
@@ -106,7 +120,7 @@ class DebateCliTests(unittest.TestCase):
             env = {'FAKE_TAG': extra.get('token', name.upper()),
                    'FAKE_LOG': str(self.log)}
             for key in ('FAKE_MODE', 'FAKE_NO_SESSION', 'FAKE_LONG', 'FAKE_IDENTITY',
-                        'FAKE_FORMAT'):
+                        'FAKE_FORMAT', 'FAKE_HOLD'):
                 if key in extra:
                     env[key] = extra[key]
             profiles[name] = {
@@ -149,22 +163,30 @@ class DebateCliTests(unittest.TestCase):
         doc = json.loads(config.read_text())
         doc['settings'] = {'debate_rounds': 1}
         config.write_text(json.dumps(doc))
-        for value in (True, 0, 4, 1.5, '2', None):
+        for value in (True, 0, 'until-pass', 1.5, '2', None):
             with self.assertRaisesRegex(api.InvalidRequestError, 'debate_rounds'):
                 api.debate('Question?', ['alpha', 'beta'], rounds=value, cwd=self.root)
         self.assertFalse(self.calls())
         result = api.debate('Question?', ['alpha', 'beta'], cwd=self.root)
         self.assertEqual(len(result['rounds']), 1)
         self.assertEqual(len(self.calls()), 2)
-        code, out, err = self.invoke('debate', '--rounds', '3', '--participants', 'alpha,beta',
+        code, out, err = self.invoke('debate', '--rounds', '4', '--participants', 'alpha,beta',
                                      '-q', 'Question?', '--cwd', str(self.root), '--json')
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(len(json.loads(out)['result']['rounds']), 3)
+        self.assertEqual(len(json.loads(out)['result']['rounds']), 4)
         third = [c for c in self.calls() if 'Round 3 task:' in c['prompt']]
         self.assertEqual(len(third), 2)
         for call in third:
             self.assertIn('R2 reply', call['prompt'])
             self.assertNotIn('R1 answer', call['prompt'])
+
+    def test_until_agreed_requires_every_final_vote(self):
+        self.profiles({name: {'FAKE_MODE': 'agree'} for name in ('alpha', 'beta')})
+        result = api.debate('Question?', ['alpha', 'beta'], rounds='until-agreed',
+                            cwd=self.root, timeout=20)
+        self.assertEqual(len(result['rounds']), 4)
+        for index, call in enumerate(self.calls()):
+            self.assertEqual('CONCLUDED: yes' in call['prompt'], index >= 2)
 
     def test_two_rounds_reuse_sessions_and_hide_identities(self):
         self.profiles({
@@ -665,6 +687,99 @@ class DebateCliTests(unittest.TestCase):
         self.assertIn('Labels: A=alpha, B=beta', out)
         for line in out.splitlines():
             self.assertLessEqual(len(line.encode('utf-8')), 2048)
+
+
+    def _worker_with_tag(self, run_id, tag):
+        workers = self.home / 'runs' / run_id / 'workers'
+        for state_path in workers.glob('*/state.json'):
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+            if not state.get('session_id'):
+                continue
+            configs = list(state_path.parent.glob('launch-*.json'))
+            if configs:
+                launch = json.loads(configs[0].read_text(encoding='utf-8'))
+                if launch.get('model') == 'model-' + tag.lower():
+                    return state_path.parent.name
+        return None
+
+    def test_ask_steer_continues_same_session_without_cancelling(self):
+        hold = self.root / 'hold-ask'
+        hold.mkdir()
+        self.profiles({'alpha': {'token': 'ALPHA', 'FAKE_HOLD': str(hold)}})
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(
+            ask=api.ask('Question?', provider='alpha', run_id='rask', cwd=self.root, timeout=20)))
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (hold / 'started-ALPHA').exists():
+                    worker = self._worker_with_tag('rask', 'ALPHA')
+                    if worker:
+                        break
+                time.sleep(0.02)
+            else:
+                self.fail('ask worker did not start')
+            steered = {}
+            steer_thread = threading.Thread(target=lambda: steered.update(
+                item=steer.request_steer(worker, 'NEW INSTRUCTION')))
+            steer_thread.start()
+            time.sleep(0.2)
+            (hold / 'go').write_text('1')
+            steer_thread.join(timeout=10)
+            self.assertFalse(steer_thread.is_alive())
+        finally:
+            (hold / 'go').write_text('1')
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(steered['item']['delivery'], 'delivered')
+        self.assertEqual(result['ask']['reply'], 'ALPHA FOLLOWUP')
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0]['resume'])
+        self.assertEqual(calls[1]['resume'], 'sess-ALPHA')
+        self.assertIn('NEW INSTRUCTION', calls[1]['prompt'])
+
+    def test_debate_steer_continues_same_session_without_cancelling(self):
+        hold = self.root / 'hold-debate'
+        hold.mkdir()
+        self.profiles({'alpha': {'token': 'ALPHA', 'FAKE_HOLD': str(hold)},
+                       'beta': {'token': 'BETA'}})
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(
+            debate=api.debate('Question?', ['alpha', 'beta'], run_id='rdeb', cwd=self.root,
+                              rounds=1, timeout=20)))
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (hold / 'started-ALPHA').exists():
+                    worker = self._worker_with_tag('rdeb', 'ALPHA')
+                    if worker:
+                        break
+                time.sleep(0.02)
+            else:
+                self.fail('debate worker did not start')
+            steered = {}
+            steer_thread = threading.Thread(target=lambda: steered.update(
+                item=steer.request_steer(worker, 'NEW INSTRUCTION')))
+            steer_thread.start()
+            time.sleep(0.2)
+            (hold / 'go').write_text('1')
+            steer_thread.join(timeout=10)
+            self.assertFalse(steer_thread.is_alive())
+        finally:
+            (hold / 'go').write_text('1')
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(steered['item']['delivery'], 'delivered')
+        answers = {a['label']: a['reply'] for a in result['debate']['rounds'][0]['answers']}
+        self.assertEqual(answers, {'A': 'ALPHA FOLLOWUP', 'B': 'BETA R1 answer'})
+        alpha_calls = [c for c in self.calls() if c['token'] == 'ALPHA']
+        self.assertEqual(len(alpha_calls), 2)
+        self.assertIsNone(alpha_calls[0]['resume'])
+        self.assertEqual(alpha_calls[1]['resume'], 'sess-ALPHA')
+        self.assertIn('NEW INSTRUCTION', alpha_calls[1]['prompt'])
 
 
 if __name__ == '__main__':

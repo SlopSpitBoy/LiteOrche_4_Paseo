@@ -62,6 +62,20 @@ class CoreTests(unittest.TestCase):
                 from liteorche.platform_compat import run_process_group
                 run_process_group([name], cwd=str(target), timeout=5)
 
+    def test_windows_curdir_match_does_not_shadow_safe_executable(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        safe = self.root / 'bin'
+        safe.mkdir()
+        for folder in (self.root, safe):
+            (folder / 'fake.exe').touch(mode=0o755)
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.dict(os.environ, PATH=str(safe), PATHEXT='.cmd;.exe'), \
+                patch('liteorche.platform_compat.shutil.which',
+                      return_value=os.path.join(os.curdir, 'fake.exe')):
+            for name in ('fake.exe', 'fake'):
+                self.assertEqual(resolve_safe_executable(name), str(safe / 'fake.exe'))
+
     def test_safe_executable_searches_each_folder_and_rejects_curdir(self):
         folder_one = self.root / 'first'
         folder_two = self.root / 'second'

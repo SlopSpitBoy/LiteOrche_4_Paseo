@@ -1,23 +1,35 @@
 """Command-line interface for the standalone coordinator."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import datetime
 import hashlib
 import json
+import locale
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
+import shlex
+import subprocess
 import sys
 import tempfile
+import time
 
-from . import api, detach, orchestration as engine, profiles, runtime as rt, steer, usage
+from . import api, detach, hooks, model_scan, orchestration as engine, pi_wake, profiles, runtime as rt, steer, usage
 from .api import build_ask_prompt, parse_iso_utc
+from .wizard_text import CHANGE_LABELS, CHANGED_PI, DONE_PI, SCREENS, manual_prompt, render_briefing, render_screen
 from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
 from .watch import WAITING_EXPIRE_SECONDS, _supervisor_dead, _time, watch
-from .platform_compat import resolve_safe_executable
+from .platform_compat import ReadDenied, acquire_lock, atomic_write_json, readable_exists, read_utf8, resolve_safe_executable
+
+
+# Include the CLI batch limit in the job serialized for the detached child.
+if 'max_usage' not in detach.ARGUMENTS:
+    detach.ARGUMENTS += ('max_usage',)
 
 
 def detect_cli(name):
@@ -29,7 +41,8 @@ def detect_cli(name):
 
 def create_once(path, text, dry_run):
     if dry_run:
-        action = 'Would keep' if path.exists() or path.is_symlink() else 'Would create'
+        exists = readable_exists(path) if path.name == profiles.GLOBAL_FILENAME else path.exists()
+        action = 'Would keep' if exists or path.is_symlink() else 'Would create'
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -44,34 +57,605 @@ def create_once(path, text, dry_run):
     print(action, str(path) + ('/' if text is None else ''))
 
 
+def _print_extra_clis():
+    names = [name for name in profiles.EXTRA_CLI_CANDIDATES if detect_cli(name)]
+    if names:
+        print('Detected extra CLIs (connect as generic):', ', '.join(names))
+
+
+def _codex_models(home):
+    models = []
+    try:
+        with (home / 'config.toml').open(encoding='utf-8') as config:
+            for line in config:
+                if line.lstrip().startswith('['):
+                    break
+                match = re.match(r'\s*model\s*=\s*"([^"\s]+)"', line)
+                if match:
+                    models.append(match[1])
+                    break
+    except (OSError, UnicodeError):
+        pass
+    try:
+        cache = json.loads((home / 'models_cache.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return models
+    entries = cache.get('models') if isinstance(cache, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get('visibility', 'list') != 'list':
+                continue
+            slug = entry.get('slug')
+            if isinstance(slug, str) and slug and slug.isprintable() and slug not in models:
+                models.append(slug)
+    return models
+
+
+def scan_cli_models(codex_home=None, env=None, only=None):
+    """Return each detected tool's models or a short failure reason, in detection order."""
+    selected = None if only is None else set(only)
+    tools = {name: exe for name in (*profiles.AUTH_HINTS, *profiles.EXTRA_CLI_CANDIDATES)
+             if (selected is None or name in selected) and (exe := detect_cli(name))}
+
+    def probe(name):
+        try:
+            exe = tools[name]
+            if name == 'vibe':
+                exe = detect_cli('vibe-acp')
+                if not exe:
+                    return 'no listing method (vibe-acp missing)'
+            for _ in range(2):
+                try:
+                    result = model_scan.scan(name, exe, env)
+                except Exception:
+                    result = 'scan failed'
+                if not isinstance(result, str) or result in ('Authentication required', 'no listing method', 'timed out', 'timeout'):
+                    break
+        except Exception:
+            result = 'scan failed'
+        if name == 'codex' and isinstance(result, str):
+            try:
+                home = Path(codex_home) if codex_home else Path.home() / '.codex'
+                return _codex_models(home) or result
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return result
+
+    with ThreadPoolExecutor(max_workers=len(tools) or 1) as pool:
+        return dict(zip(tools, pool.map(probe, tools)))
+
+
+def cmd_models(args):
+    for name, models in scan_cli_models().items():
+        print(f'{name}:', f'unavailable ({models})' if isinstance(models, str) else ', '.join(models))
+
+
+def _wizard_language():
+    if sys.platform == 'win32':
+        import ctypes
+        language = locale.windows_locale.get(ctypes.windll.kernel32.GetUserDefaultLCID(), '')
+    else:
+        language = locale.getlocale()[0] or ''
+    return 'ko' if language.lower().split('_')[0] == 'ko' else 'en'
+
+
+WRAPPER_MARKER = 'orche-lite orche wrapper'
+PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
+
+
+def _is_windows():
+    return os.name == 'nt'
+
+
+def _helper_path():
+    return Path(__file__).resolve().parents[1] / 'orche_helper.py'
+
+
+def _long_command(*args):
+    parts = ['python' if _is_windows() else 'python3', str(_helper_path()), *map(str, args)]
+    if _is_windows():
+        return subprocess.list2cmdline(parts)
+    return ' '.join(shlex.quote(part) for part in parts)
+
+
+def _resolved(path):
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
+def _is_under(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _path_entries(windows):
+    sep = ';' if windows else os.pathsep
+    entries = []
+    for item in os.environ.get('PATH', '').split(sep):
+        if not item:
+            continue
+        expanded = os.path.expanduser(os.path.expandvars(item) if windows else item)
+        path = Path(expanded)
+        if path.is_absolute():
+            entries.append(path)
+    return entries
+
+
+def _shell_config():
+    shell = Path(os.environ.get('SHELL', '')).name
+    home = Path.home()
+    if shell == 'zsh':
+        return home / '.zshrc'
+    if shell == 'bash':
+        return home / ('.bash_profile' if sys.platform == 'darwin' else '.bashrc')
+    return home / '.profile'
+
+
+def _unix_install_target():
+    home = _resolved(Path.home())
+    local_bin = Path.home() / '.local' / 'bin'
+    entries = _path_entries(False)
+    if any(_resolved(entry) == _resolved(local_bin) for entry in entries):
+        return local_bin, False
+    for entry in entries:
+        resolved = _resolved(entry)
+        if resolved != home and _is_under(resolved, home) and entry.is_dir():
+            return entry, False
+    return local_bin, True
+
+
+def _windows_install_target():
+    local = os.environ.get('LOCALAPPDATA')
+    profile = os.environ.get('USERPROFILE')
+    if not local and profile:
+        local = str(Path(profile) / 'AppData' / 'Local')
+    roots = [_resolved(Path(value)) for value in (local, profile) if value]
+    entries = _path_entries(True)
+    if local:
+        preferred = Path(local) / 'Microsoft' / 'WindowsApps'
+        if any(_resolved(entry) == _resolved(preferred) for entry in entries):
+            return preferred
+    for entry in entries:
+        if entry.is_dir() and any(_is_under(_resolved(entry), root) for root in roots):
+            return entry
+    return None
+
+
+def _wrapper_text(windows):
+    helper = _helper_path()
+    if windows:
+        # cmd reads a batch file in its active code page, not necessarily UTF-8.
+        profile = os.environ.get('USERPROFILE')
+        command_path = PureWindowsPath(helper)
+        if profile and command_path.is_relative_to(profile):
+            command_path = PureWindowsPath('%USERPROFILE%') / command_path.relative_to(profile)
+        if not str(command_path).isascii() or '%' in str(command_path).removeprefix('%USERPROFILE%'):
+            return None
+        return f'@echo off\r\nrem {WRAPPER_MARKER}\r\n"python" "{command_path}" %*\r\n'
+    return f'#!/bin/sh\n# {WRAPPER_MARKER}\nexec python3 {shlex.quote(str(helper))} "$@"\n'
+
+
+def _write_wrapper(path, windows):
+    if path.exists() or path.is_symlink():
+        try:
+            return WRAPPER_MARKER in path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return False
+    text = _wrapper_text(windows)
+    if text is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('x', encoding='utf-8', newline='') as stream:
+        stream.write(text)
+    if not windows:
+        os.chmod(path, 0o755)
+    return True
+
+
+def _add_path_line(config):
+    try:
+        text = config.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        text = ''
+    if PATH_LINE in text.splitlines():
+        return
+    if text and not text.endswith('\n'):
+        text += '\n'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(text + PATH_LINE + '\n', encoding='utf-8')
+
+
+def ensure_orche_command():
+    """Create a small `orche` launcher when none exists. Returns True if usable."""
+    try:
+        existing = detect_cli('orche')
+    except (OSError, ValueError):
+        existing = None
+    if existing:
+        return True  # Our wrapper or another orche: never overwrite it.
+    windows = _is_windows()
+    try:
+        if windows:
+            target_dir = _windows_install_target()
+            if target_dir is None:
+                return False
+            return _write_wrapper(target_dir / 'orche.cmd', True)
+        target_dir, add_line = _unix_install_target()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if not _write_wrapper(target_dir / 'orche', False):
+            return False
+        if add_line:
+            _add_path_line(_shell_config())
+        return True
+    except OSError:
+        return False
+
+
+def _orche_command_available():
+    try:
+        if detect_cli('orche'):
+            return True
+    except (OSError, ValueError):
+        pass
+    if _is_windows():
+        return False
+    target = Path.home() / '.local' / 'bin' / 'orche'
+    try:
+        if not target.is_file() or WRAPPER_MARKER not in target.read_text(
+                encoding='utf-8', errors='replace'):
+            return False
+    except OSError:
+        return False
+    if any(_resolved(entry) == _resolved(target.parent) for entry in _path_entries(False)):
+        return True
+    try:
+        return PATH_LINE in _shell_config().read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return False
+
+
+def _emit_screen(text, output):
+    if output is not None:
+        output.write_bytes(text.encode('utf-8'))
+    elif hasattr(sys.stdout, 'buffer'):
+        sys.stdout.buffer.write(text.encode('utf-8'))
+    else:
+        sys.stdout.write(text)
+
+
+def _changed_screen(lang, items, pi_installed):
+    template = SCREENS['changed'][0 if lang == 'ko' else 1]
+    changes = '\n'.join('- ' + item for item in items)
+    pi = CHANGED_PI[lang] if pi_installed else ''
+    return template.format(changes=changes, pi=pi)
+
+
+def _parse_role_spec(text):
+    if '=' not in text:
+        raise ValueError('Expected ROLE=PROVIDER:MODEL[,PROVIDER:MODEL...]')
+    role, rest = text.split('=', 1)
+    role = role.strip()
+    if role not in profiles.ROLE_NAMES:
+        raise ValueError('Unknown role: ' + role + '. Use: ' + ', '.join(profiles.ROLE_NAMES))
+    candidates = []
+    for spec in (part.strip() for part in rest.split(',')):
+        if not spec:
+            continue
+        thinking = None
+        if spec.rpartition('@')[2].lower() in model_scan.REASONING_LEVELS and '@' in spec:
+            spec, thinking = spec.rsplit('@', 1)
+            thinking = thinking.strip()
+        if ':' not in spec:
+            raise ValueError('Expected PROVIDER:MODEL, got: ' + spec)
+        provider, model = (part.strip() for part in spec.split(':', 1))
+        if not provider or not model:
+            raise ValueError('Expected PROVIDER:MODEL, got: ' + spec)
+        candidate = {'provider': provider, 'model': model}
+        if thinking:
+            candidate['thinking'] = thinking
+        candidates.append(candidate)
+    if not candidates:
+        raise ValueError('No models given for role ' + role)
+    return role, candidates
+
+
+def cmd_set(args):
+    lang = args.lang or _wizard_language()
+    settings = {}
+    if args.parallel is not None:
+        settings['parallel'] = args.parallel
+    if args.briefing is not None:
+        settings['briefing'] = args.briefing
+    for key in profiles.REPEAT_MODES:
+        value = getattr(args, key)
+        if value is not None:
+            settings[key] = value
+    roles = {}
+    for item in args.role or []:
+        role, candidates = _parse_role_spec(item)
+        roles[role] = candidates
+    if not (settings or roles or args.permissions):
+        raise ValueError('No changes given')
+    installed = save_choices(settings, roles, args.permissions, args.pi_wake)
+    text = change_result(lang, settings, roles, args.permissions, installed)
+    _emit_screen(text, args.output)
+
+
+def save_choices(settings, roles, permissions, wake, initial_profiles=None):
+    config = profiles.default_home() / profiles.GLOBAL_FILENAME
+    installed = False
+    if wake == 'install':
+        before = pi_wake.status()
+        pi_wake.manage('install', False)
+        installed = before != 'installed'
+    try:
+        profiles.save_changes(config, settings=settings or None, roles=roles or None,
+                              permissions=permissions, initial_profiles=initial_profiles, wake=wake)
+    except (OSError, ValueError, profiles.ProfileError):
+        if installed and before == 'missing' and pi_wake.status() == 'installed':
+            pi_wake.manage('remove', False)
+        raise
+    return installed
+
+
+def change_result(lang, settings, roles, permissions, pi_installed):
+    labels = CHANGE_LABELS[lang]
+    items = []
+    if permissions:
+        items.append(f"{labels['permissions']}: `{permissions}`")
+    if 'parallel' in settings:
+        items.append(f"{labels['parallel']}: `{settings['parallel']}`")
+    if 'briefing' in settings:
+        items.append(f"{labels['briefing']}: `{settings['briefing']}`")
+    if 'fix_cycles' in settings or 'debate_rounds' in settings:
+        parts = [f"`{key}: {settings[key]}`"
+                 for key in ('fix_cycles', 'debate_rounds') if key in settings]
+        items.append(f"{labels['repeat']}: " + ', '.join(parts))
+    for role in profiles.ROLE_NAMES:
+        if role in roles:
+            picks = ', '.join(f"`{c['provider']}: {c['model']}`" for c in roles[role])
+            items.append(f"{labels[role]}: {picks}")
+    return _changed_screen(lang, items, pi_installed) + '\n'
+
+
+_TIERS = {'4-1': model_scan.TOP, '4-2': model_scan.MID, '4-3': model_scan.TOP,
+          '4-4': model_scan.MID, '4-5': model_scan.TOP, '4-6': model_scan.LOW}
+
+
+def _wizard_catalog(path):
+    if path is None:
+        return scan_cli_models()
+    if path.exists():
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not all(isinstance(v, (list, str)) for v in data.values()):
+            raise ValueError('Invalid model catalog')
+        return data
+    data = scan_cli_models()
+    atomic_write_json(path, data)
+    return data
+
+
+def _scan_failures(catalog, ko, interactive):
+    rows = []
+    for name, models in catalog.items():
+        if not isinstance(models, str):
+            continue
+        if models == 'Authentication required':
+            reason = ('로그인 정보를 확인하지 못했습니다. 로그인했다면 현재 앱의 샌드박스가 접근을 막았을 수 있습니다.' if ko else
+                      "Couldn't verify sign-in. If you're signed in, this app's sandbox may be blocking access.")
+        elif models in ('timed out', 'timeout'):
+            reason = '응답 시간이 초과되었습니다.' if ko else 'Timed out.'
+        else:
+            reason = '모델 목록을 읽지 못했습니다.' if ko else "Couldn't read the model list."
+        rows.append(f'- {name}: {reason}')
+    if not rows:
+        return ''
+    title = '**모델을 불러오지 못한 도구**' if ko else "**Tools whose models couldn't be loaded**"
+    if interactive:
+        rows.append('해결한 뒤 "다시 확인"이라고 답하면 이 도구들만 다시 확인합니다.' if ko else
+                    'After fixing the issue, reply "retry" to check only these tools again.')
+    return '\n' + '\n'.join([title, *rows]) + '\n'
+
+
+def model_screen(args, lang, text, catalog, interactive=False):
+    """Return the exact screen and the numbered values used to build it."""
+    review = args.step in ('4-4', '4-5')
+    groups = model_scan.wizard_groups(catalog, review)
+    ko = lang == 'ko'
+    if not groups:
+        failures = _scan_failures(catalog, ko, interactive)
+        if failures:
+            title = '사용 가능한 모델을 찾지 못했습니다.' if ko else 'No available models were found.'
+            return title + '\n\n1. ' + manual_prompt(lang) + '\n' + failures, []
+        if (review and model_scan.wizard_groups(catalog, False)) or getattr(args, 'manual_only', False):
+            return text.format(models='', n=1), []
+        raise ValueError('사용 가능한 모델을 찾지 못했습니다.' if ko else 'No usable scanned models.')
+    if args.all_tools:
+        title = '도구를 골라 주세요.' if ko else 'Choose a tool.'
+        rows = [f'{i}. `{group}`' for i, group in enumerate(groups, 1)]
+        rows.append(f'{len(rows)+1}. **' + ('직접 입력**' if ko else 'Enter manually**'))
+        return title + '\n\n' + '\n'.join(rows) + '\n' + _scan_failures(catalog, ko, interactive), list(groups)
+    if args.tool is not None and args.tool not in groups:
+        raise ValueError('Unknown tool: ' + args.tool)
+    tier = _TIERS[args.step]
+    eligible = model_scan.shortlist(groups, tier)
+    choices = groups[args.tool] if args.tool else eligible
+    preferred = []
+    for value in args.model or []:
+        base = model_scan.strip_reasoning_level(value.strip())
+        if base not in choices:
+            raise ValueError('Unknown --model TOOL:MODEL. Usable scanned values: ' + ', '.join(choices))
+        preferred.append(base)
+    workers = args.worker or []
+    if workers and (not review or any(':' not in value for value in workers)):
+        raise ValueError('--worker TOOL:MODEL is only valid for review roles')
+    if review and not workers:
+        roles = profiles.load_roles()
+        workers = [f"{c['provider']}:{c['model']}" for role in ('standard', 'heavy_worker')
+                   for c in roles.get(role, [])]
+    marks = model_scan.recommendations(eligible, preferred, workers)
+    lines = []
+    for number, value in enumerate(choices, 1):
+        line = f"{number}. `{value.replace(':', ': ', 1)}`"
+        if value in marks:
+            line += ' (추천)' if ko else ' (recommended)'
+        lines.append(line)
+    if not args.tool:
+        lines.append(f'{len(lines)+1}. **' + ('전체 보기**' if ko else 'View all**'))
+    return text.format(models='\n'.join(lines), n=len(choices) + (1 if args.tool else 2)), choices
+
+
+def _briefings(path):
+    try:
+        records = json.loads(read_utf8(path))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(records, dict):
+        raise ValueError('Invalid briefings.json')
+    now = time.time()
+    return {key: row for key, row in records.items() if isinstance(row, dict)
+            and type(row.get('created_at')) in (float, int)
+            and now - 7 * 86400 <= row['created_at'] <= now}
+
+
+def _record_briefing(key, screen, mode):
+    if not key.strip() or key == 'skip' or len(key) > 128:
+        raise ValueError('Use a nonempty briefing ID of at most 128 characters other than skip')
+    path = profiles.default_home() / 'briefings.json'
+    with acquire_lock(path.with_suffix('.lock'), blocking=True):
+        records = _briefings(path)
+        records[key] = dict(cwd=os.path.normcase(os.getcwd()), mode=mode, created_at=time.time(),
+                            digest=hashlib.sha256(screen.encode('utf-8')).hexdigest())
+        recent = sorted(records, key=lambda k: records[k]['created_at'])[-256:]
+        atomic_write_json(path, {k: records[k] for k in recent})
+
+
+def cmd_wizard(args):
+    lang = args.lang or _wizard_language()
+    if args.step not in _TIERS:
+        if args.model:
+            raise ValueError('--model is only valid for steps 4-1 through 4-6')
+        if args.worker or args.catalog or args.tool or args.all_tools:
+            raise ValueError('Model options are only valid for steps 4-1 through 4-6')
+    if args.step == 'briefing':
+        if args.input is None:
+            raise ValueError('--input is required for step briefing')
+        if args.item or args.pi_installed or args.single:
+            raise ValueError('--item, --pi-installed and --single are not valid for step briefing')
+        try:
+            data = json.loads(args.input.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError('briefing input must be a readable UTF-8 JSON file: ' + str(exc))
+        mode = args.mode or profiles.load_setting('briefing')
+        screen = render_briefing(data, lang, mode) + '\n'
+        if args.brief_id is not None:
+            _record_briefing(args.brief_id, screen, mode)
+        _emit_screen(screen, args.output)
+        return
+    if args.mode or args.brief_id is not None:
+        raise ValueError('--mode and --brief-id are only valid for step briefing')
+    if args.input is not None:
+        raise ValueError('--input is only valid for step briefing')
+    single_steps = ('1', '2', '3', *_TIERS, '4-7', '5/6')
+    if args.single and args.step not in single_steps:
+        raise ValueError('--single is only valid for steps ' + ', '.join(single_steps))
+    if args.pi_installed and args.step not in ('done', 'help', 'changed'):
+        raise ValueError('--pi-installed is only valid for steps done, help and changed')
+    text = fixed_screen(args.step, lang, args.single, args.pi_installed)
+    if args.step in _TIERS:
+        text, _ = model_screen(args, lang, text, _wizard_catalog(args.catalog))
+    if args.step == 'changed':
+        if not args.item:
+            raise ValueError('--item is required for step changed')
+        text = _changed_screen(lang, args.item, args.pi_installed) + '\n'
+    elif args.item:
+        raise ValueError('--item is only valid for step changed')
+    _emit_screen(text, args.output)
+
+
+def fixed_screen(step, lang, single=False, installed=False):
+    text = render_screen(step, lang, single) + '\n'
+    if step in ('done', 'help'):
+        if not _orche_command_available():
+            for sub in ('watch', 'usage', 'doctor'):
+                text = text.replace('orche ' + sub, _long_command(sub))
+        if installed:
+            text = text.rstrip('\n') + DONE_PI[lang] + '\n'
+    return text
+
+
+def _repeat_count(mode):
+    def parse(value):
+        if value == mode:
+            return value
+        if value.isdecimal() and int(value) >= 1:
+            return int(value)
+        raise argparse.ArgumentTypeError(f'expected a positive integer or {mode}')
+    return parse
+
+
 def cmd_init(args):
+    _print_extra_clis()
     roster = {name: {'provider': name} for name in profiles.AUTH_HINTS if detect_cli(name)}
+    updates = {key: getattr(args, key) for key in (*profiles.REPEAT_MODES, 'parallel', 'briefing')
+               if getattr(args, key, None) is not None}
+    config = profiles.default_home() / profiles.GLOBAL_FILENAME
+    readable_exists(config)
+    if args.add_cli or args.skip_cli or args.pi_wake:
+        if args.add_cli and args.add_cli not in roster:
+            raise ValueError(f'{args.add_cli} not detected on PATH')
+        if args.pi_wake in ('install', 'remove'):
+            if 'pi' not in roster and os.environ.get('PI_CODING_AGENT') != 'true':
+                raise ValueError('Pi not detected. Make sure pi is on PATH and try again.')
+            print(pi_wake.manage(args.pi_wake, args.dry_run))
+        if args.pi_wake != 'remove' and profiles.update_setup(
+                config, add=args.add_cli, skip=args.skip_cli, wake=args.pi_wake, dry_run=args.dry_run):
+            if args.add_cli:
+                print('Would add' if args.dry_run else 'Added', 'profile:', args.add_cli)
+            elif args.pi_wake == 'install':
+                print('Would clear' if args.dry_run else 'Cleared', 'Pi wake skip')
+            else:
+                print('Would skip' if args.dry_run else 'Skipped', 'hint:', args.skip_cli or 'Pi wake')
+        if not (updates or args.permissions or args.workflow):
+            return
     print('Detected:', ', '.join(roster) or 'none')
+    if (not args.pi_wake and ('pi' in roster or os.environ.get('PI_CODING_AGENT') == 'true')
+            and not profiles.hint_skips()[0] and pi_wake.status() == 'missing'):
+        print('Optional: wake on Pi steering messages with',
+              detach.command_line('init', '--pi-wake', 'install'))
     print('Proposed profiles (CLI defaults):')
     print(profiles.format_profiles_table(roster))
     print('omp is not a built-in provider; install pi for the pi profile.')
     if not roster:
         print('No supported CLI found. Install one on PATH, then run init if the file is absent')
         print('or add a profile manually if it already exists.')
-    config = profiles.default_home() / profiles.GLOBAL_FILENAME
     create_once(config, json.dumps({'profiles': roster}, indent=2) + '\n', args.dry_run)
-    updates = {key: getattr(args, key) for key in profiles.SETTING_LIMITS
-               if getattr(args, key, None) is not None}
     if updates:
         if not args.dry_run:
             profiles.save_settings(config, updates)
         print('Would set' if args.dry_run else 'Set', json.dumps(updates))
     init_permissions(config, args)
     if args.workflow:
-        for filename, title, purpose in [
-            ('PLAN.md', 'Plan', 'The approved spec and steps for the current task.'),
-            ('BOARD.md', 'Progress', 'Live status and next step only. Keep this file to at most 20 lines.'),
-            ('NOTES.md', 'Notes', 'Investigation for the current step only. Do not list to-dos.'),
-            ('BACKLOG.md', 'Backlog', 'Follow-up work only.'),
-            ('DEAD_ENDS.md', 'Dead Ends', 'Permanent do-not-retry constraints only.'),
-        ]:
-            create_once(Path('workflow') / filename, f'# {title}\n<!-- {purpose} -->\n', args.dry_run)
-        create_once(Path('workflow/history'), None, args.dry_run)
+        prepare_workflow(args.dry_run)
+    if not args.dry_run:
+        ensure_orche_command()
+
+
+def prepare_workflow(dry_run=False):
+    for filename, title, purpose in [
+        ('PLAN.md', 'Plan', 'The approved spec and steps for the current task.'),
+        ('BOARD.md', 'Progress', 'Live status and next step only. Keep this file to at most 20 lines.'),
+        ('NOTES.md', 'Notes', 'Investigation for the current step only. Do not list to-dos.'),
+        ('BACKLOG.md', 'Backlog', 'Follow-up work only.'),
+        ('DEAD_ENDS.md', 'Dead Ends', 'Permanent do-not-retry constraints only.'),
+    ]:
+        create_once(Path('workflow') / filename, f'# {title}\n<!-- {purpose} -->\n', dry_run)
+    create_once(Path('workflow/history'), None, dry_run)
 
 
 NO_PERMISSION_SWITCH = ('pi and generic providers have no permission switch; '
@@ -84,8 +668,8 @@ def ask_permissions():
     """Prompt until the user picks; end of input leaves the choice unset."""
     print('Worker permissions for implementation steps:')
     print('  1 ask    - stop for each risky command')
-    print('  2 auto   - routine work proceeds, risky actions are blocked or asked (recommended)')
-    print('  3 bypass - never asks; destructive commands run without confirmation')
+    print('  2 auto   - routine work proceeds, risky actions are blocked or asked')
+    print('  3 bypass - recommended; avoids sandbox blocks; destructive commands run without confirmation')
     print(NO_PERMISSION_SWITCH)
     choices = dict(zip('123', profiles.PERMISSION_CHOICES))
     while True:
@@ -114,8 +698,8 @@ def init_permissions(config, args):
     else:
         try:
             stored = profiles.load_permissions()
-            if not stored and config.exists():
-                profiles.check_permissions_writable(json.loads(config.read_text(encoding='utf-8')))
+            if not stored and readable_exists(config):
+                profiles.check_permissions_writable(json.loads(read_utf8(config)))
         except profiles.ProfileError as exc:
             print('Permissions not set:', exc)
             return
@@ -130,7 +714,32 @@ def init_permissions(config, args):
     print(NO_PERMISSION_SWITCH)
 
 
+def cmd_hooks(args):
+    if args.action in ('install', 'remove') and not args.harness:
+        raise ValueError('--harness is required for install and remove')
+    names = hooks.HARNESSES if args.harness in (None, 'all') else (args.harness,)
+    config = profiles.default_home() / profiles.GLOBAL_FILENAME
+    if args.action == 'status':
+        result = {name: hooks.status(name) for name in names}
+    elif args.action == 'skip':
+        profiles.set_guard_hooks_skip(config, True, args.dry_run)
+        result = {'hints': 'Would skip guard hook hints' if args.dry_run else 'Guard hook hints skipped'}
+    else:
+        if len(names) > 1 and not args.dry_run:
+            # Reject modified configurations before changing any harness.
+            for name in names:
+                hooks.manage(name, args.action, dry_run=True)
+        result = {name: hooks.manage(name, args.action, args.dry_run) for name in names}
+        if args.action == 'install':
+            profiles.set_guard_hooks_skip(config, False, args.dry_run)
+    if args.json:
+        return 0, result, None
+    for name, value in result.items():
+        print(f'{name}: {value}' if args.action == 'status' else value)
+
+
 def cmd_doctor(args):
+    _print_extra_clis()
     print('CLI / authentication hints (not verified):')
     detected = []
     for name in profiles.AUTH_HINTS:
@@ -138,6 +747,9 @@ def cmd_doctor(args):
         if executable:
             detected.append(name)
         print(f"  {name}: {executable or 'not found'}; auth: {profiles.auth_hint(name)}")
+    if 'pi' in detected:
+        print('Pi wake extension:', pi_wake.status())
+    print('Guard hooks:', ', '.join(f'{name}: {state}' for name, state in hooks.all_status().items()))
     roster = profiles.check_profiles(Path.cwd())
     generic = profiles.load_providers()
     for name, spec in generic.items():
@@ -186,7 +798,48 @@ def cmd_doctor(args):
 
 
 def cmd_profiles(args):
-    print(profiles.format_profiles_table(profiles.load_profiles(project_dir=Path.cwd())))
+    roster = profiles.load_profiles(project_dir=Path.cwd())
+    print(profiles.format_profiles_table(roster))
+    permissions = profiles.load_permissions()
+    if permissions:
+        print('Permissions:', permissions)
+    print('Fix cycles:', profiles.load_setting('fix_cycles'))
+    print('Debate rounds:', profiles.load_setting('debate_rounds'))
+    print('Parallel:', profiles.load_setting('parallel'))
+    print('Briefing:', profiles.load_setting('briefing'))
+    if os.environ.get('LITEORCHE_WORKER'):
+        return
+    config = profiles.default_home() / profiles.GLOBAL_FILENAME
+    from .setup_wizard import PENDING
+    if readable_exists(config.parent / PENDING):
+        print('Setup pending. Resume with `orche setup`.')
+        return
+    if not readable_exists(config):
+        print('Setup missing. Run `orche setup`.')
+        return
+    if not permissions:
+        print('Permissions unset. Run `orche setup` to choose them.')
+        return
+    roles = profiles.load_roles()
+    for role in profiles.ROLE_NAMES:
+        if roles.get(role):
+            print('Candidates ' + role + ':', ', '.join(
+                f"{c['provider']}/{c['model']}" for c in roles[role]))
+    skip_wake, skipped = profiles.hint_skips()
+    entries = [roster[key] for key in roster if profiles.valid_profile(key, roster[key])]
+    in_pi = os.environ.get('PI_CODING_AGENT') == 'true'
+    if not skip_wake and (in_pi or (any(e['provider'] == 'pi' for e in entries) and detect_cli('pi'))):
+        state = pi_wake.status()
+        if state == 'missing':
+            print('HINT: Pi wake missing: ask with orche setup 4-7.')
+        elif state == 'outdated':
+            print('HINT: Pi wake outdated: update without asking:',
+                  detach.command_line('init', '--pi-wake', 'install'), 'then /reload')
+    if not profiles.guard_hooks_skipped():
+        commands = [f'orche hooks install --harness {name}' for name in hooks.detected_harnesses(detect_cli)
+                    if hooks.status(name) in ('missing', 'outdated')]
+        if commands:
+            print('HINT: Guard hooks:', '; '.join(commands), 'or orche hooks skip')
 
 
 def cmd_usage(args):
@@ -304,22 +957,36 @@ def steer_worker(args):
     message = getattr(args, 'message', None)
     if message is None:
         message = args.message_file.read_text(encoding='utf-8-sig')
+    target = getattr(args, 'worker', None) or args.state
+    options = {}
+    if getattr(args, 'run_id', None) is not None:
+        options['run_id'] = args.run_id
+    if getattr(args, 'replace', False):
+        options['replace'] = True
     try:
-        return steer.request_steer(args.state, message, args.step)
+        if options:
+            return steer.request_steer(target, message, args.step, **options)
+        return steer.request_steer(target, message, args.step)
     except steer.Refused as exc:
         raise api.LiteOrcheError(str(exc), code='steer_refused') from exc
 
 
 def cmd_steer(args):
     result = steer_worker(args)
-    if result['delivery'] == 'delivered':
-        print(f"DELIVERED {result['step_id']}: the worker session was resumed with the instruction.")
-    else:
-        print(f"QUEUED {result['step_id']}: not delivered yet; the run output reports the outcome.")
-    print('REQUEST:', result['request_id'])
+    items = result.get('deliveries') or [result]
+    pending = []
+    for item in items:
+        if item['delivery'] == 'delivered':
+            print(f"DELIVERED {item['step_id']}: the worker session was resumed with the instruction.")
+        else:
+            print(f"QUEUED {item['step_id']}: not delivered yet; the run output reports the outcome.")
+            pending.append(item['request_id'])
+        print('REQUEST:', item['request_id'])
     # A resolved request would make every repeated wait return at once.
-    pending = None if result['delivery'] == 'delivered' else result['request_id']
-    print('CHECK:', detach.status_command(args.state.resolve(), pending))
+    state = getattr(args, 'state', None)
+    if state is not None and Path(state).exists() and not getattr(args, 'worker', None):
+        print('CHECK:', detach.status_command(Path(state).resolve(),
+                                             pending[0] if pending else None))
 
 
 def cmd_cancel(args):
@@ -403,7 +1070,8 @@ def ask_worker(args, redact_output=True):
         raise ValueError('empty question')
     return api.ask(question, provider=args.provider,
                    run_id=args.run_id, thinking=args.thinking, cwd=args.cwd,
-                   timeout=args.timeout, waiter=wait_worker, redact_output=redact_output)
+                   timeout=args.timeout, waiter=wait_worker, redact_output=redact_output,
+                   max_usage=getattr(args, 'max_usage', None))
 
 
 def cmd_ask(args):
@@ -439,7 +1107,7 @@ def debate_worker(args, redact_output=True):
         raise ValueError('empty question')
     return api.debate(question, args.participants, run_id=args.run_id,
                       thinking=args.thinking, cwd=args.cwd, timeout=args.timeout,
-                      rounds=args.rounds,
+                      rounds=args.rounds, max_usage=getattr(args, 'max_usage', None),
                       waiter=wait_worker, redact_output=redact_output)
 
 
@@ -641,7 +1309,7 @@ def json_run_parallel(args):
 
 def json_merge(args):
     result = api.merge(args.state, approve=args.approve, commit=args.commit,
-                       step_ids=args.step)
+                       step_ids=args.step, _require_preview=True)
     if isinstance(result, dict) and result.get('ok') is False:
         return 1, result, error_info('failed', result.get('error') or 'merge failed')
     return 0, result, None
@@ -649,7 +1317,7 @@ def json_merge(args):
 
 def json_clean(args):
     result = api.clean(args.state, approve=args.approve, force=args.force,
-                       step_ids=args.step)
+                       step_ids=args.step, _require_preview=True)
     if isinstance(result, dict) and result.get('ok') is False:
         return 1, result, error_info('failed', result.get('error') or 'clean failed')
     return 0, result, None
@@ -795,6 +1463,12 @@ def resolve_inputs(args, parser):
         elif args.message is not None:
             parser.error(f'message and --{file_option} cannot be used together',
                          code='invalid_request')
+        if args.cmd == 'steer':
+            if args.state is None and args.worker is None:
+                parser.error('state or --worker is required')
+            if args.state is not None and args.worker is not None:
+                parser.error('state and --worker cannot be used together',
+                             code='invalid_request')
 
 
 def new_run_id():
@@ -824,6 +1498,43 @@ def invoke(args, func):
     return func(args)
 
 
+def _pre_dispatch(args):
+    if args.cmd not in (*detach.COMMANDS, 'ask', 'debate', 'launch'):
+        return
+    if os.environ.get('LITEORCHE_WORKER') or getattr(args, 'dry_run', False):
+        return
+    if args.cmd in detach.COMMANDS and args.state and args.state.is_file():
+        return
+    from .setup_wizard import PENDING
+    home = profiles.default_home()
+    if readable_exists(home / PENDING):
+        raise ValueError('Setup pending. NEXT: Resume with `orche setup`.')
+    mode = profiles.saved_briefing()
+    if mode not in ('show', 'confirm') or args.brief_id == 'skip':
+        return
+    if args.brief_id:
+        row = _briefings(home / 'briefings.json').get(args.brief_id, {})
+        if (row.get('cwd') == os.path.normcase(os.getcwd()) and row.get('digest')
+                and row.get('mode') in (mode, 'confirm')):
+            return
+    wait = ' and wait for user approval' if mode == 'confirm' else ''
+    raise ValueError('NEXT: Run `orche wizard briefing --brief-id <ID> --input FILE`, '
+                     f'show stdout verbatim{wait}, then re-run with `--brief-id <ID>`. '
+                     'Use `--brief-id skip` only if the user explicitly asked to skip.')
+
+
+def _dispatch(args):
+    _pre_dispatch(args)
+    as_json = getattr(args, 'json', False)
+    func = args.json_func if as_json else args.func
+    if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
+        if args.detach:
+            func = detach.json_detach if as_json else detach.cmd_detach
+        else:
+            func = detach.owned(func)
+    return invoke(args, func)
+
+
 def main(argv=None):
     parser = _Parser(description="Standalone Orche-lite coordinator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -831,16 +1542,73 @@ def main(argv=None):
     init = sub.add_parser('init', help='Create missing profiles without launching CLIs')
     init.add_argument('-n', '--dry-run', action='store_true', help='Preview without writing files')
     init.add_argument('--workflow', action='store_true', help='Also create missing workflow files')
-    for name, limit in profiles.SETTING_LIMITS.items():
-        init.add_argument('--' + name.replace('_', '-'), type=int, choices=range(1, limit + 1))
+    setup = init.add_mutually_exclusive_group()
+    setup.add_argument('--pi-wake', choices=('install', 'remove', 'skip'),
+                       help='Install, update, remove or skip the optional Pi wake extension')
+    setup.add_argument('--add-cli', choices=profiles.AUTH_HINTS, help='Add one detected CLI profile')
+    setup.add_argument('--skip-cli', choices=profiles.AUTH_HINTS, help='Skip this CLI hint permanently')
+    for name, mode in profiles.REPEAT_MODES.items():
+        init.add_argument('--' + name.replace('_', '-'), type=_repeat_count(mode), metavar='N|' + mode)
+    init.add_argument('--parallel', choices=profiles.PARALLEL_CHOICES)
+    init.add_argument('--briefing', choices=profiles.BRIEFING_CHOICES)
     init.add_argument('--permissions', choices=profiles.PERMISSION_CHOICES,
                       help='Set or change the worker permission choice')
     init.set_defaults(func=cmd_init)
+    models = sub.add_parser('models', help='List available models for detected CLIs')
+    models.set_defaults(func=cmd_models)
+    from . import setup_wizard
+    guided = sub.add_parser('setup', help='Show or advance one setup screen in chat')
+    guided.add_argument('mode', nargs='?', default='auto', choices=setup_wizard.MODES)
+    guided.add_argument('--lang', choices=('ko', 'en'))
+    guided.add_argument('--answer', help='The user reply to the current question')
+    guided.add_argument('--output', type=Path, metavar='FILE')
+    guided.set_defaults(func=setup_wizard.run)
+    wizard = sub.add_parser('wizard', help='Preview a single screen without advancing setup')
+    wizard.add_argument('step', choices=[*SCREENS, 'briefing'])
+    wizard.add_argument('--lang', choices=('ko', 'en'))
+    wizard.add_argument('--output', type=Path, metavar='FILE')
+    wizard.add_argument('--model', '--recommend', action='append', metavar='TOOL:MODEL')
+    wizard.add_argument('--worker', action='append', metavar='TOOL:MODEL')
+    wizard.add_argument('--catalog', type=Path, help='Create or reuse a temporary scan for this setup')
+    views = wizard.add_mutually_exclusive_group()
+    views.add_argument('--all-tools', action='store_true')
+    views.add_argument('--tool', metavar='GROUP')
+    wizard.add_argument('--item', action='append', metavar='TEXT',
+                        help='Changed item line for step changed (without "- ")')
+    wizard.add_argument('--pi-installed', action='store_true',
+                        help='Add the Pi steering paragraph to step changed or the last line to done/help')
+    wizard.add_argument('--single', action='store_true',
+                        help='Omit the title number and Next/Finally wording for a single-item change')
+    wizard.add_argument('--input', type=Path, metavar='FILE',
+                        help='Briefing content JSON for step briefing')
+    wizard.add_argument('--mode', choices=profiles.BRIEFING_CHOICES)
+    wizard.add_argument('--brief-id', metavar='ID')
+    wizard.set_defaults(func=cmd_wizard)
+    setter = sub.add_parser('set', help='Save settings or role candidates and show the result screen')
+    setter.add_argument('--permissions', choices=profiles.PERMISSION_CHOICES)
+    setter.add_argument('--parallel', choices=profiles.PARALLEL_CHOICES)
+    setter.add_argument('--briefing', choices=profiles.BRIEFING_CHOICES)
+    for name, mode in profiles.REPEAT_MODES.items():
+        setter.add_argument('--' + name.replace('_', '-'), type=_repeat_count(mode),
+                            metavar='N|' + mode)
+    setter.add_argument('--role', action='append', metavar='ROLE=PROVIDER:MODEL[,PROVIDER:MODEL...]',
+                        help='Replace the whole candidate list for ' + ', '.join(profiles.ROLE_NAMES))
+    setter.add_argument('--pi-wake', choices=('install', 'skip'),
+                        help='Also install the Pi wake extension (install) or skip it')
+    setter.add_argument('--lang', choices=('ko', 'en'))
+    setter.add_argument('--output', type=Path, metavar='FILE')
+    setter.set_defaults(func=cmd_set)
     doctor = sub.add_parser('doctor', allow_abbrev=False, help='Check CLIs, profiles and local auth hints')
     doctor.add_argument('--smoke', action='store_true', help='Send one model request (uses tokens)')
     doctor.add_argument('--profile', help='Configured profile required for --smoke')
     doctor.set_defaults(func=cmd_doctor)
     sub.add_parser("profiles").set_defaults(func=cmd_profiles)
+    guard = sub.add_parser('hooks', help='Manage optional session guard hooks')
+    guard.add_argument('action', nargs='?', choices=('status', 'install', 'remove', 'skip'), default='status')
+    guard.add_argument('--harness', choices=hooks.HARNESSES + ('all',))
+    guard.add_argument('-n', '--dry-run', action='store_true')
+    guard.set_defaults(func=cmd_hooks)
+    add_json(guard, cmd_hooks)
     p_usage = sub.add_parser('usage')
     p_usage.add_argument('--since-hours', type=float)
     p_usage.set_defaults(func=cmd_usage)
@@ -861,9 +1629,13 @@ def main(argv=None):
     add_json(cancel, json_cancel)
 
     p_steer = sub.add_parser('steer', help="Redirect a running run step without restarting it")
-    add_input(p_steer, 'state', type=Path)
+    add_input(p_steer, 'state', type=Path, required=False)
     add_input(p_steer, 'message', '-m', required=False)
     p_steer.add_argument('--step')
+    p_steer.add_argument('--worker', help='Target one worker by ID (ask, debate or batch)')
+    p_steer.add_argument('--run-id')
+    p_steer.add_argument('--replace', action='store_true',
+                         help='For a tool without resume: stop the worker and restart on its files')
     p_steer.add_argument('--message-file', type=Path)
     p_steer.set_defaults(func=cmd_steer)
     add_json(p_steer, json_steer)
@@ -974,8 +1746,11 @@ def main(argv=None):
     add_input(p_debate, 'question', '-q')
     p_debate.add_argument('-t', '--thinking')
     p_debate.add_argument('--cwd')
-    p_debate.add_argument('--rounds', type=int, default=api._DEFAULT_ROUNDS)
+    p_debate.add_argument('--rounds', type=_repeat_count('until-agreed'), metavar='N|until-agreed',
+                          default=api._DEFAULT_ROUNDS)
     p_debate.add_argument('--timeout', type=int, default=180)
+    for command in (p_ask, p_debate, batch):
+        command.add_argument('--max-usage', type=float)
     p_debate.set_defaults(func=cmd_debate)
     add_json(p_debate, json_debate)
 
@@ -1000,6 +1775,8 @@ def main(argv=None):
     p_rp.add_argument('-d', '--detach', action='store_true', help=DETACH_HELP)
     p_rp.set_defaults(func=engine.cmd_run_parallel)
     add_json(p_rp, json_run_parallel)
+    for execution in (p_ask, p_debate, p_run, p_rp, batch, launch):
+        execution.add_argument('--brief-id', metavar='ID')
 
     p_merge = sub.add_parser("merge")
     add_input(p_merge, 'state', type=Path)
@@ -1031,16 +1808,32 @@ def main(argv=None):
             raise
         emit_json(command, 2, error=error_info(exc.error_code, message))
         return 2
-    func, json_func = getattr(args, 'func', None), getattr(args, 'json_func', None)
-    if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
-        if args.detach:
-            func, json_func = detach.cmd_detach, detach.json_detach
-        else:
-            func, json_func = detach.owned(func), detach.owned(json_func)
     if getattr(args, 'json', False):
-        return run_json(args.cmd, lambda: invoke(args, json_func))
+        return run_json(args.cmd, lambda: _dispatch(args))
     try:
-        return invoke(args, func) or 0
+        if (args.cmd == 'set' or (args.cmd == 'init' and not args.dry_run)
+                or (args.cmd == 'wizard' and args.step not in ('help', 'briefing'))):
+            if readable_exists(profiles.default_home() / setup_wizard.PENDING):
+                print('Setup pending. Resume with `orche setup`.', file=sys.stderr)
+                return 2
+        return _dispatch(args) or 0
+    except PermissionError as exc:
+        ko = (getattr(args, 'lang', None) or _wizard_language()) == 'ko'
+        if isinstance(exc, ReadDenied):
+            if Path(exc.filename).name == setup_wizard.PENDING:
+                message = ('설정 진행 파일을 읽을 수 없어 멈췄습니다. 파일은 바꾸지 않았습니다. 설정을 시작한 AI 도구에서 이어서 진행해 주세요. 파일: ' if ko else
+                           "Setup stopped because its progress file can't be read. The file was not changed. Continue in the AI tool where you started setup. File: ")
+            else:
+                message = ('프로필 파일을 읽을 수 없어 멈췄습니다. 파일은 바꾸지 않았습니다. 설정을 만든 AI 도구에서 실행해 주세요. 파일: ' if ko else
+                           "Stopped because the profiles file can't be read. The file was not changed. Run in the AI tool that created your settings. File: ")
+            message += exc.filename
+        elif args.cmd in ('setup', 'set', 'init'):
+            message = ('파일 쓰기가 차단되었습니다. 쓰기 가능한 환경이나 샌드박스 밖에서 다시 실행해 주세요.' if ko else
+                       'Write access was blocked. Run with write access or outside the sandbox.')
+        else:
+            message = f'{args.cmd}: {exc}'
+        print(message, file=sys.stderr)
+        return 2
     except api.LiteOrcheError as exc:
         prefix = '' if exc.code == 'git_error' else f'{args.cmd}: '
         print(f'{prefix}{exc.message}', file=sys.stderr)

@@ -196,7 +196,7 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         capabilities = adapter.capabilities
         live_mode = bool(not read_only and live_permission and capabilities.supports_live_permission)
         prompt_via_stdin = getattr(adapter, 'prompt_via_stdin', True)
-        popen_kwargs = detached_popen_kwargs()
+        popen_kwargs = detached_popen_kwargs(no_window=True)
         popen_kwargs.setdefault('close_fds', True)
         popen_kwargs['env'] = clean_env(overrides=overrides)
         try:
@@ -686,7 +686,7 @@ def launch_detached_supervisor(python_exe, supervisor_script_or_module, config_p
         exc.not_started = True
         raise
     try:
-        proc = detached_popen(args, stdin=subprocess.DEVNULL,
+        proc = detached_popen(args, no_window=True, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               env=clean_env(overrides=env))
     except Exception as exc:  # Popen rejects these before spawning.

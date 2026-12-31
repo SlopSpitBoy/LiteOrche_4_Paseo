@@ -39,7 +39,7 @@ READY_TIMEOUT = 30
 WOKE = 'answer any new user message first, then run the same command again in this turn.'
 DUPLICATE_EXIT = 75
 LIVE_STEPS = ('launching', 'RUNNING', 'NEEDS_INPUT', 'checking', 'VERIFYING', 'VERIFY_PENDING')
-ARGUMENTS = ('plan', 'spec', 'state', 'run_id', 'notify_agent', 'max_parallel', 'timeout')
+ARGUMENTS = ('plan', 'spec', 'state', 'run_id', 'notify_agent', 'max_parallel', 'timeout', 'max_usage')
 PATHS = ('plan', 'spec', 'state')
 RECENT_LIMIT = 10
 
@@ -306,6 +306,10 @@ def _outcome(state, code):
             return 'failed'
         reason = data.get('stop_reason')
         return reason if reason in ('checkpoint', 'limit') else 'completed'
+    # A parallel run may also have a failed or timed-out worker while draining.
+    if (code in (1, 124) and isinstance(data, dict) and 'worktrees' in data
+            and data.get('stop_reason') == 'limit'):
+        return 'limit'
     if code == 124:
         return 'timeout'
     data = data or {}
@@ -361,22 +365,26 @@ def _workers_dir(run_id):
 
 
 def _steers(run_id, rows):
-    """Every filed ``steer`` request of the run's implementation workers."""
+    """Every filed ``steer`` request of the run's steerable workers."""
     found = []
+    seen = set()
     for row in rows.values():
-        worker = row.get('impl_worker_id')
-        if not worker:
-            continue
-        control = _workers_dir(run_id) / rt._component(worker) / 'control'
-        for path in control.glob('*/steer.json'):
-            item = _read_json(path)
-            if not item or item.get('run_id') != run_id:
+        workers = [row.get(phase + '_worker_id') for phase in steer.STEERABLE_PHASES]
+        workers.extend([row.get('worker_id'), row.get('agent_id')])
+        for worker in workers:
+            if not worker or worker in seen:
                 continue
-            raw = item.get('status')
-            shown = ('queued' if raw in steer.OPEN else
-                     'refused' if raw == 'rejected' else raw)
-            found.append(dict(request_id=item.get('request_id'), step_id=item.get('step_id'),
-                              status=shown, reason=item.get('reason') or ''))
+            seen.add(worker)
+            control = _workers_dir(run_id) / rt._component(worker) / 'control'
+            for path in control.glob('*/steer.json'):
+                item = _read_json(path)
+                if not item or item.get('run_id') != run_id:
+                    continue
+                raw = item.get('status')
+                shown = ('queued' if raw in steer.OPEN else
+                         'refused' if raw == 'rejected' else raw)
+                found.append(dict(request_id=item.get('request_id'), step_id=item.get('step_id'),
+                                  status=shown, reason=item.get('reason') or ''))
     return found
 
 
@@ -411,14 +419,17 @@ def snapshot(state, redact=False):
         else:
             record = latest
     data = _read_json(state) or {}
+    rows = data.get('steps') if isinstance(data.get('steps'), dict) else {}
     if record is None and data.get('stop_reason') == 'limit' and not _owner_held(state):
         record = dict(status='limit')
+    if record is None and any(row.get('max_rounds') and row.get('status') == 'NEEDS_INPUT'
+                              for row in rows.values()) and not _owner_held(state):
+        record = dict(status='needs_input')
     if record is None:
         if not _owner_held(state):
             raise ValueError('No background or running run is recorded for this state: %s'
                              % state)
         record = dict(status='running')  # a foreground run
-    rows = data.get('steps') if isinstance(data.get('steps'), dict) else {}
     run_id = data.get('run_id') or ''
     status = record['status']
     if status == 'completed' and data.get('stop_reason') == 'limit':
@@ -435,6 +446,12 @@ def snapshot(state, redact=False):
     steps = [dict(step_id=sid, status=row.get('status'), phase=row.get('phase'),
                   error='' if sid in asking else row.get('error') or '')
              for sid, row in rows.items()]
+    for step in steps:
+        row = rows[step['step_id']]
+        if row.get('max_rounds'):
+            step.update(round=row['round'], max_rounds=row['max_rounds'])
+        if row.get('review_required'):
+            step['review_status'] = row.get('review_status') or ''
     started = record.get('started_at')
     end = record.get('finished_at') or (time.time() if running else None)
     result = dict(
@@ -458,7 +475,8 @@ def snapshot(state, redact=False):
                           'Answer with approve, then rerun the same command and state.')
     elif status == 'limit':
         result['error'] = data.get('limit_reason') or ''
-        result['next'] = 'Rerun the same command and state when the limit clears.'
+        result['next'] = ('Answer with approve, then rerun the same command and state when the limit clears.'
+                          if asking else 'Rerun the same command and state when the limit clears.')
     elif status == 'interrupted':
         result['next'] = 'Inspect the files, then rerun the same command and state.'
     if redact:
@@ -497,8 +515,7 @@ def watch(state, wait=0, request_id=None, redact=False, wakeable=False):
     launch = result['launch_id']
     detector = woke = None
     early = False
-    if wakeable and wait and result['status'] == 'running':
-        detector = wake.Detector()
+    check_pi = wakeable and wait > 0
     while result['status'] == 'running' and result['launch_id'] == launch:
         if request_id and any(item['request_id'] == request_id and item['status'] != 'queued'
                               for item in result['steer']):
@@ -507,6 +524,14 @@ def watch(state, wait=0, request_id=None, redact=False, wakeable=False):
         if now_failed - failed or now_resolved - resolved:
             break
         # Only reached while the job has nothing to report, so its state always wins.
+        if check_pi:
+            pending = wake.pi_pending()
+            if pending is None:
+                check_pi = False
+                detector = wake.Detector()
+            elif pending:
+                early = True
+                break
         if woke == 'input' and detector.spend():
             early = True
             break
@@ -514,7 +539,7 @@ def watch(state, wait=0, request_id=None, redact=False, wakeable=False):
         if remaining <= 0:
             break
         pause = detector.pause if detector else time.sleep
-        woke = pause(min(.5, remaining))
+        woke = pause(min(.2 if check_pi else .5, remaining))
         result = snapshot(state, redact)
     if wait and result['running'] and (result['status'] == 'needs_input'
                                        or _marks(result)[0] - failed):
@@ -555,8 +580,10 @@ def format_status(result):
             quiet.setdefault(step['status'], []).append(step['step_id'])
             continue
         line = '%s %s' % (step['step_id'], step['status'])
-        if step['status'] in LIVE_STEPS and step['phase']:
-            line += ' (%s)' % step['phase']
+        if (step['status'] in LIVE_STEPS or step.get('max_rounds')) and step['phase']:
+            line += ' (%s)' % engine.phase_label(step)
+        if step.get('review_status') and step['status'] in ('DONE', 'FAILED'):
+            line += ' (review: %s)' % step['review_status']
         if step['error'] and (step['step_id'] not in settled or step['status'] == 'FAILED'):
             error, cut = SCRIPT_OUTPUT.subn(r'\1', step['error'])
             line += ': ' + error

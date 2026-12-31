@@ -1,7 +1,8 @@
 """Exercise the standalone CLI without launching providers or Git."""
 
+from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scrip
 sys.path.insert(0, str(SCRIPTS))
 try:
     from liteorche import cli
+    from liteorche.wizard_text import CHANGED_PI, SCREENS
 finally:
     sys.path.pop(0)
 
@@ -27,6 +29,9 @@ class CliTests(unittest.TestCase):
         self.file = self.root / 'input.txt'
         self.file.write_text('first\nsecond\n', encoding='utf-8')
         self.state = self.root / 'state.json'
+        env = patch.dict(os.environ, LITEORCHE_HOME=str(self.root / 'isolated'))
+        env.start()
+        self.addCleanup(env.stop)
         self.run_args = ['run', '--plan', self.file, '--state', self.state]
         self.batch_args = ['run-batch', '--spec', self.file, '--run-id', 'r',
                            '--state', self.state]
@@ -78,6 +83,33 @@ class CliTests(unittest.TestCase):
         self.assertIn('CHECK: orche status', text)
         self.assertEqual(detach.recent_states(), [self.state.resolve()])
         self.assertIn('STATUS: completed | run-parallel', self.invoke('status'))
+
+    def test_detached_batch_forwards_and_enforces_max_usage(self):
+        self.mock(cli.detach, '_validate')
+        step = dict(step_id='check', title='Check', kind='review', provider='claude',
+                    brief_file='unused', cwd=str(self.root))
+        self.file.write_text(json.dumps(dict(batch_index=1, steps=[step])), encoding='utf-8')
+        probes = self.mock(cli.engine.usage, 'load_and_run_usage_probes')
+        dispatch = self.mock(cli.engine, 'dispatch')
+
+        def start_child(command, **kwargs):
+            job = json.loads(command[-1])
+            self.assertEqual(job['command'], 'run-batch')
+            args = Namespace(**job['args'])
+            self.assertEqual(args.max_usage, 75)
+            args.spec, args.state = Path(args.spec), Path(args.state)
+            for entries in ([], [dict(provider='claude', status='ok', remaining_percent=20)]):
+                probes.return_value = entries
+                with self.assertRaisesRegex(ValueError, 'claude quota'):
+                    cli.engine.Batch(args).dispatch()
+            dispatch.assert_not_called()
+            cli.detach.atomic_write_json(cli.detach.record_path(self.state),
+                                         {'launch_id': job['launch_id'], 'status': 'running'})
+            return Mock(poll=Mock(return_value=None))
+
+        launch = self.mock(cli.detach, 'detached_popen', side_effect=start_child)
+        self.invoke('batch', self.file, self.state, '-d', '--max-usage', '75')
+        launch.assert_called_once()
 
     def test_recent_detached_states_are_bounded_and_deduplicated(self):
         paths = [self.root / f'state-{i}.json' for i in range(11)]
@@ -150,10 +182,887 @@ class CliTests(unittest.TestCase):
         self.addCleanup(os.chdir, previous)
         os.chdir(self.root)
         home = self.root / 'config'
-        env = patch.dict(os.environ, LITEORCHE_HOME=str(home), PATH='')
+        env = patch.dict(os.environ, LITEORCHE_HOME=str(home), PATH='', HOME=str(self.root),
+                         USERPROFILE=str(self.root), PI_CODING_AGENT_DIR='', PI_CODING_AGENT='',
+                         LITEORCHE_WORKER='')
         env.start()
         self.addCleanup(env.stop)
         return home / 'profiles.json'
+
+    def test_extra_cli_hints(self):
+        self.onboarding()
+        found = set()
+        self.mock(cli, 'detect_cli', side_effect=lambda name: name in found)
+        hint = 'Detected extra CLIs (connect as generic): '
+        for args, code in [(('init', '-n'), 0), (('doctor',), 1)]:
+            found.clear()
+            self.assertNotIn(hint, self.invoke(*args, code=code))
+            found.update(('dsh', 'aider'))
+            self.assertIn(hint + 'dsh, aider', self.invoke(*args, code=code))
+
+    def test_wizard_exact_single_language_screens(self):
+        self.onboarding()
+        self.mock(cli, '_orche_command_available', return_value=True)
+        self.mock(cli, 'scan_cli_models', return_value={
+            'claude': ['opus', 'sonnet'], 'codex': [], 'pi': ['small'], 'agy': ['model-1'],
+            'gemini': ['other'], 'extra': 'timeout', 'codex-auto-review': ['x']})
+        choices = ('opus', 'sonnet', 'opus', 'sonnet', 'opus', None)
+        for step, screens in SCREENS.items():
+            for lang, screen in zip(('ko', 'en'), screens):
+                args = ['wizard', step, '--lang', lang]
+                expected = screen + '\n'
+                if step in cli._TIERS:
+                    value = choices[int(step[-1]) - 1]
+                    rec = ' (추천)' if lang == 'ko' else ' (recommended)'
+                    lines = []
+                    if value:
+                        lines.append(f'1. `claude: {value}`' + rec)
+                    number = 2 if value else 1
+                    lines.append(f'{number}. **' + ('전체 보기**' if lang == 'ko' else 'View all**'))
+                    expected = expected.format(models='\n'.join(lines), n=number + 1)
+                if step == 'changed':
+                    args += ['--item', 'Reviewer: `claude: opus`', '--pi-installed']
+                    expected = expected.format(
+                        changes='- Reviewer: `claude: opus`',
+                        pi=CHANGED_PI['ko' if lang == 'ko' else 'en'])
+                self.assertEqual(self.invoke(*args), expected)
+                with TextIOWrapper(BytesIO(), encoding='cp1252') as stream, redirect_stdout(stream):
+                    self.assertEqual(cli.main(args), 0)
+                    stream.flush()
+                    self.assertEqual(stream.buffer.getvalue(), expected.encode('utf-8'))
+                self.assertEqual(self.invoke(*args, '--output', self.file), '')
+                self.assertEqual(self.file.read_bytes(), expected.encode('utf-8'))
+
+    def test_change_settings_screens_match_confirmed_text(self):
+        self.assertEqual(
+            self.invoke('wizard', 'change', '--lang', 'ko'),
+            '**[설정 바꾸기]**\n\n'
+            '무엇을 바꿀까요?\n\n'
+            '1. 작업 권한\n'
+            '2. 동시 작업\n'
+            '3. 반복 횟수\n'
+            '4. 에이전트 프로필 재설정\n'
+            '5. 작업 전 브리핑\n'
+            '6. 처음부터 다시 설정\n\n'
+            '번호로 답해 주세요.\n')
+        self.assertEqual(
+            self.invoke('wizard', 'change-4', '--lang', 'ko'),
+            '**[에이전트 프로필 재설정]**\n\n'
+            '어떤 역할을 바꿀까요?\n\n'
+            '1. 관제탑\n'
+            '2. 라이트 워커\n'
+            '3. 헤비 워커\n'
+            '4. 라이트 리뷰어\n'
+            '5. 헤비 리뷰어\n'
+            '6. 단순 탐색기\n\n'
+            '번호로 답해 주세요. *(여러 개 선택 가능, 예: `1, 3`)*\n')
+        self.assertEqual(
+            self.invoke('wizard', 'changed', '--lang', 'ko',
+                        '--item', '리뷰어: `claude: opus`, `dsh: deepseek-v4-pro`',
+                        '--pi-installed'),
+            '**설정을 바꿨습니다.**\n\n'
+            '- 리뷰어: `claude: opus`, `dsh: deepseek-v4-pro`\n\n'
+            'Pi 스티어링을 설치했습니다. `/reload`를 입력하거나 새 세션을 열어 주세요.\n\n'
+            '다음 작업부터 적용됩니다.\n')
+        self.assertEqual(
+            self.invoke('wizard', 'changed', '--lang', 'ko',
+                        '--item', '리뷰어: `claude: opus`'),
+            '**설정을 바꿨습니다.**\n\n'
+            '- 리뷰어: `claude: opus`\n\n'
+            '다음 작업부터 적용됩니다.\n')
+        self.invoke('wizard', 'changed', '--lang', 'ko', code=2)
+        self.invoke('wizard', 'change', '--lang', 'ko', '--item', 'x', code=2)
+        self.assertEqual(
+            self.invoke('wizard', '5/6', '--lang', 'ko'),
+            '**5/6 작업 전 브리핑**\n\n'
+            '작업을 시작하기 전에 계획을 요약해서 보여드릴까요?\n\n'
+            '1. 보여주고 바로 시작 (추천)\n'
+            '2. 보여주고 확인받은 뒤 시작\n'
+            '3. 사용 안 함\n\n'
+            '예시:\n\n'
+            '**시작하기 전에 이번 작업을 요약하겠습니다.**\n\n'
+            '**작업:** 게임 모델링 및 스킬 사용 처리\n\n'
+            '**병렬 작업:** 구현 1.1과 1.2는 서로 다른 파일을 고치므로, 각자 분리된 작업 폴더(워크트리)에서 동시에 합니다.\n\n'
+            '**리뷰·수정 횟수:** 최대 2번\n\n'
+            '**단계**\n\n'
+            '1. **구현**\n'
+            '   - 1.1 캐릭터 모델링 연결 (`pi: gpt-6.3-astra`)\n'
+            '   - 1.2 스킬 사용 처리 (`claude: sonnet`)\n'
+            '2. **리뷰:** 1.1과 1.2를 모아서 검토 (`agy: gemini-4-neon`)\n'
+            '3. **수정:** 문제가 나오면 구현한 AI가 이어서 수정 (세션 재활용)\n'
+            '4. **구현** (`pi: gpt-6.3-astra`)\n'
+            '   - 4.1 스킬 효과 연결\n'
+            '5. **최종 리뷰:** 전체를 한 번에 검토 (`claude: opus`)\n'
+            '6. **최종 수정:** 문제가 나오면 수정 (`pi: gpt-6.3-astra`)\n\n'
+            '**특이사항**\n'
+            '- Claude는 주간 한도를 확인하며 사용합니다.\n\n'
+            '**해당 브리핑은 계획이며, 변수 발생 시 기존 에이전트 프로필을 참고해 조금 수정 진행될 수 있습니다.**\n\n'
+            '번호(1, 2, 3)로 답해 주세요.\n')
+        self.assertEqual(
+            self.invoke('wizard', '5/6', '--lang', 'en'),
+            '**5/6 Pre-task briefing**\n\n'
+            'Would you like to see a summary of the plan before starting the task?\n\n'
+            '1. Show it and start right away (recommended)\n'
+            '2. Show it and start after my confirmation\n'
+            "3. Don't use\n\n"
+            'Example:\n\n'
+            "**Before starting, I'll summarize this task.**\n\n"
+            '**Task:** Game modeling and skill usage handling\n\n'
+            '**Parallel work:** Steps 1.1 and 1.2 edit different files, so they run at the same time '
+            'in separate working folders (worktrees).\n\n'
+            '**Review and fix rounds:** Up to 2 times\n\n'
+            '**Steps**\n\n'
+            '1. **Implementation**\n'
+            '   - 1.1 Connect character modeling (`pi: gpt-6.3-astra`)\n'
+            '   - 1.2 Handle skill usage (`claude: sonnet`)\n'
+            '2. **Review:** Review 1.1 and 1.2 together (`agy: gemini-4-neon`)\n'
+            '3. **Fix:** If issues come up, the implementing AI fixes them (session reused)\n'
+            '4. **Implementation** (`pi: gpt-6.3-astra`)\n'
+            '   - 4.1 Connect skill effects\n'
+            '5. **Final review:** Review everything at once (`claude: opus`)\n'
+            '6. **Final fix:** If issues come up, fix them (`pi: gpt-6.3-astra`)\n\n'
+            '**Notes**\n'
+            '- Claude is used while checking the weekly quota.\n\n'
+            '**This briefing is a plan and may change slightly based on existing agent profiles '
+            'if variables come up.**\n\n'
+            'Reply with a number (1, 2, 3).\n')
+
+    def test_usage_guide_matches_confirmed_text(self):
+        self.mock(cli, '_orche_command_available', return_value=True)
+        self.mock(cli, 'scan_cli_models', return_value={
+            'claude': ['opus'], 'pi': ['small'], 'agy': ['model-1']})
+        base = (
+            '**6/6 사용법 안내**\n\n'
+            '**설정이 끝났습니다.**\n\n'
+            '**시작하기**\n\n'
+            '`/orche-lite`는 매번 자동으로 켜지면 토큰을 더 소모할 수 있어서 수동 호출이 기본값입니다. 사용하고 싶으면 직접 입력해야 합니다.\n\n'
+            '새 대화를 열면 `/orche-lite`를 한 번만 입력해 주세요. 그다음부터는 그냥 말하면 됩니다. (Codex에서는 `$orche-lite`)\n\n'
+            '**작업지시 예시**\n\n'
+            '이런 식으로 자연어를 통해 원하는 방식대로 얼마든 명령을 내려도 됩니다.\n\n'
+            '- "로그인에 카카오 계정 연결 기능을 추가할 거야. 클로드는 주간 한도 35%까지만 쓰고, 나머지 작업은 agy로 해."\n'
+            '- "이번엔 결제 화면을 고치고 싶어. 작업 전에 관제탑끼리 토의해서 결론 내고, 그대로 알아서 작업해."\n'
+            '- "검색, 알림, 프로필 화면을 동시에 만들어. 구현은 Astra로 하고 리뷰는 Opus로 해. 다 되면 합치기 전에 나한테 보여줘."\n'
+            '- "앱이 가끔 꺼지는데 원인부터 찾아. 고친 다음엔 다른 회사 AI한테 검토받고, 통과할 때까지 계속 고쳐."\n'
+            '\n*글자 색 변경이나 간단한 문구 수정처럼 짧은 작업은 오케스트레이션을 사용하지 않는 편이 더 빠르고 토큰도 절약됩니다. 이런 작업은 일반 대화에서 AI에게 바로 요청해 주세요.*\n\n'
+            '**작업 중 명령**\n\n'
+            '스티어링이 지원되는 하네스(Claude, ChatGPT, Antigravity 앱 등)를 사용하고 계시면 작업 중에 명령을 내려도 됩니다.\n\n'
+            '- "잠깐, 카카오 말고 구글 로그인부터 해. 지금까지 만든 화면은 그대로 써."\n'
+            '- "클로드 한도 얼마 안 남았으니까 남은 리뷰는 agy로 돌려."\n'
+            '- "지금 어디까지 됐어? 남은 것만 짧게 말해."\n\n'
+            '**설정 바꾸기**\n\n'
+            '지금까지 한 설정은 언제든 다시 바꿔도 됩니다. 아래와 비슷한 맥락으로 AI에게 말하면 됩니다.\n\n'
+            '- "설정 바꿔줘": 설정 메뉴 열기\n'
+            '- "리뷰어 바꿔줘": 그 역할만 바꾸기\n'
+            '- "브리핑 꺼줘": 작업 전 브리핑 끄기\n'
+            '- "도움말": 이 안내 다시 보기\n\n'
+            '**세션 마무리: 핸드오프**\n\n'
+            '관제탑을 닫기 전에 해야 할 일 입니다.\n\n'
+            '핸드오프는 작업 맥락을 기록해서 새 대화에서도 AI가 한 일과 할 일을 기억하고 바로 이어갈 수 있게 해주는 기능입니다.\n\n'
+            '세션이 길어져서 컨텍스트가 찰 수록 토큰을 더 많이 소모하므로, 작업이 끝났거나 대화가 길어졌을 땐 핸드오프를 하고 새로 대화방을 만드는 게 좋습니다.\n\n'
+            '*작업을 마무리하면 자동으로 handoff-lite를 사용하지만 마무리하지 않고 새로운 관제탑을 쓰거나 프로젝트 내에서 orche-lite를 쓰지 않고 단일 AI로 간단한 작업을 하셨으면 직접 `/handoff-lite`를 사용하여 수동으로 해야 합니다. (예시: 지금까지 한 거 `/handoff-lite` 해줘)*\n\n'
+            '- "세션 정리해줘", "핸드오프 해" 등 비슷한 맥락으로 말하면 자동으로 실행됩니다. 명령어를 외울 필요가 없습니다.\n'
+            '- 한 오케스트레이션이 끝나면 자동으로 핸드오프를 합니다.\n'
+            '- 대화가 길어지면 AI가 먼저 정리할지 물어봅니다.\n'
+            '- 정리가 끝나면 새 대화를 열고 `/orche-lite 이어서 해`라고 입력해 주세요.\n\n'
+            '**터미널에서 직접 보기**\n\n'
+            '터미널에서 아래 명령어를 치시면 현재 돌아가는 에이전트들을 확인하고, 각 서비스의 한도조회도 가능합니다.\n\n'
+            '- `orche watch`: 진행 상황\n'
+            '- `orche usage`: 남은 한도\n'
+            '- `orche doctor`: 설정 점검\n\n'
+            '도움말은 언제든 다시 “`/orche-lite 도움말 보여줘.`” 같이 도움말을 요청하면 다시 볼 수 있습니다.\n')
+        self.assertEqual(self.invoke('wizard', 'done', '--lang', 'ko'), base)
+        self.assertEqual(
+            self.invoke('wizard', 'done', '--lang', 'ko', '--pi-installed'),
+            base + '\nPi 스티어링을 켜려면 `/reload`를 입력하거나 새 세션을 열어 주세요.\n')
+        help_text = base.replace('**6/6 사용법 안내**', '**사용법 안내**', 1).replace(
+            '**설정이 끝났습니다.**\n\n', '', 1)
+        self.assertEqual(self.invoke('wizard', 'help', '--lang', 'ko'), help_text)
+        self.assertEqual(
+            self.invoke('wizard', 'help', '--lang', 'ko', '--pi-installed'),
+            help_text + '\nPi 스티어링을 켜려면 `/reload`를 입력하거나 새 세션을 열어 주세요.\n')
+        done_en = self.invoke('wizard', 'done', '--lang', 'en')
+        prefix = '**6/6 Quick Guide**\n\n**Setup is complete.**\n\n'
+        self.assertTrue(done_en.startswith(prefix))
+        self.assertEqual(self.invoke('wizard', 'help', '--lang', 'en'),
+                         '**Quick Guide**\n\n' + done_en[len(prefix):])
+        self.assertNotIn('Setup is complete.', self.invoke('wizard', 'help', '--lang', 'en'))
+        self.invoke('wizard', 'done', '--lang', 'ko', '--single', code=2)
+        self.invoke('wizard', 'help', '--lang', 'ko', '--item', 'x', code=2)
+        self.invoke('wizard', '1', '--lang', 'ko', '--pi-installed', code=2)
+
+    def test_screen_cleanup_and_single_change_variants(self):
+        self.onboarding()
+        self.mock(cli, 'scan_cli_models', return_value={'claude': ['opus']})
+        for step, old_title, new_title in (
+                ('1', '**1/6 작업 권한**', '**작업 권한**'),
+                ('2', '**2/6 동시 작업**', '**동시 작업**'),
+                ('3', '**3/6 반복 횟수**', '**반복 횟수**'),
+                ('4-1', '**[설정 마법사 4/6 — 관제탑 설정 (1/6)]**', '**[설정 마법사 — 관제탑 설정]**'),
+                ('4-2', '**[설정 마법사 4/6 — 라이트 워커 설정 (2/6)]**', '**[설정 마법사 — 라이트 워커 설정]**'),
+                ('4-3', '**[설정 마법사 4/6 — 헤비 워커 설정 (3/6)]**', '**[설정 마법사 — 헤비 워커 설정]**'),
+                ('4-4', '**[설정 마법사 4/6 — 라이트 리뷰어 설정 (4/6)]**', '**[설정 마법사 — 라이트 리뷰어 설정]**'),
+                ('4-5', '**[설정 마법사 4/6 — 헤비 리뷰어 설정 (5/6)]**', '**[설정 마법사 — 헤비 리뷰어 설정]**'),
+                ('4-6', '**[설정 마법사 4/6 — 단순 탐색기 설정 (6/6)]**', '**[설정 마법사 — 단순 탐색기 설정]**'),
+                ('4-7', '**[설정 마법사 4/6 — Pi 스티어링 설정]**', '**[설정 마법사 — Pi 스티어링 설정]**'),
+                ('5/6', '**5/6 작업 전 브리핑**', '**작업 전 브리핑**')):
+            normal = self.invoke('wizard', step, '--lang', 'ko')
+            self.assertIn(old_title, normal)
+            single = self.invoke('wizard', step, '--lang', 'ko', '--single')
+            self.assertIn(new_title, single)
+            self.assertNotIn(old_title, single)
+        for step in cli._TIERS:
+            text = self.invoke('wizard', step, '--lang', 'ko')
+            self.assertIn('\n\n*(안내:', text)
+        self.assertNotIn('Gemini CLI는 제외됩니다', self.invoke('wizard', '4-3', '--lang', 'ko'))
+        self.assertNotIn('읽기 전용을 지원하는 도구만 표시됩니다',
+                         self.invoke('wizard', '4-4', '--lang', 'ko'))
+        self.assertNotIn('Gemini CLI is excluded', self.invoke('wizard', '4-3', '--lang', 'en'))
+        self.assertNotIn('Only tools that support read-only mode are shown',
+                         self.invoke('wizard', '4-4', '--lang', 'en'))
+        self.assertIn('\n\n*(Note:', self.invoke('wizard', '4-3', '--lang', 'en'))
+        self.assertIn('**라이트 워커**를 고릅니다.', self.invoke(
+            'wizard', '4-2', '--lang', 'ko', '--single'))
+        self.assertNotIn('다음으로', self.invoke('wizard', '4-2', '--lang', 'ko', '--single'))
+        self.assertIn('**단순 탐색기**를 고릅니다.', self.invoke(
+            'wizard', '4-6', '--lang', 'ko', '--single'))
+        self.assertNotIn('마지막으로', self.invoke('wizard', '4-6', '--lang', 'ko', '--single'))
+        self.assertIn('Choose the **light worker**.', self.invoke(
+            'wizard', '4-2', '--lang', 'en', '--single'))
+        self.assertNotIn('Next,', self.invoke('wizard', '4-3', '--lang', 'en', '--single'))
+        self.assertNotIn('Finally,', self.invoke('wizard', '4-6', '--lang', 'en', '--single'))
+
+    def test_briefing_screen_matches_confirmed_template(self):
+        content = {
+            'task': '게임 모델링 및 스킬 사용 처리',
+            'parallel': '구현 1.1과 1.2는 서로 다른 파일을 고치므로, 각자 분리된 작업 폴더(워크트리)에서 동시에 합니다.',
+            'rounds': {'max': 2, 'once': False},
+            'steps': [
+                {'kind': 'impl', 'items': [
+                    {'text': '캐릭터 모델링 연결', 'provider': 'pi: gpt-6.3-astra'},
+                    {'text': '스킬 사용 처리', 'provider': 'claude: sonnet'}]},
+                {'kind': 'review', 'text': '1.1과 1.2를 모아서 검토', 'provider': 'agy: gemini-4-neon'},
+                {'kind': 'fix', 'text': '문제가 나오면 구현한 AI가 이어서 수정', 'reuse': True},
+                {'kind': 'impl', 'provider': 'pi: gpt-6.3-astra',
+                 'items': [{'text': '스킬 효과 연결'}]},
+                {'kind': 'final_review', 'text': '전체를 한 번에 검토', 'provider': 'claude: opus'},
+                {'kind': 'final_fix', 'text': '문제가 나오면 수정', 'provider': 'pi: gpt-6.3-astra'},
+            ],
+            'notes': ['Claude는 주간 한도를 확인하며 사용합니다.'],
+        }
+        self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(
+            self.invoke('wizard', 'briefing', '--lang', 'ko', '--input', self.file),
+            '**시작하기 전에 이번 작업을 요약하겠습니다.**\n\n'
+            '**작업:** 게임 모델링 및 스킬 사용 처리\n\n'
+            '**병렬 작업:** 구현 1.1과 1.2는 서로 다른 파일을 고치므로, 각자 분리된 작업 폴더(워크트리)에서 동시에 합니다.\n\n'
+            '**리뷰·수정 횟수:** 최대 2번\n\n'
+            '**단계**\n\n'
+            '1. **구현**\n'
+            '   - 1.1 캐릭터 모델링 연결 (`pi: gpt-6.3-astra`)\n'
+            '   - 1.2 스킬 사용 처리 (`claude: sonnet`)\n'
+            '2. **리뷰:** 1.1과 1.2를 모아서 검토 (`agy: gemini-4-neon`)\n'
+            '3. **수정:** 문제가 나오면 구현한 AI가 이어서 수정 (세션 재활용)\n'
+            '4. **구현** (`pi: gpt-6.3-astra`)\n'
+            '   - 4.1 스킬 효과 연결\n'
+            '5. **최종 리뷰:** 전체를 한 번에 검토 (`claude: opus`)\n'
+            '6. **최종 수정:** 문제가 나오면 수정 (`pi: gpt-6.3-astra`)\n\n'
+            '**특이사항**\n'
+            '- Claude는 주간 한도를 확인하며 사용합니다.\n\n'
+            '**해당 브리핑은 계획이며, 변수 발생 시 기존 에이전트 프로필을 참고해 조금 수정 진행될 수 있습니다.**\n')
+        content['notes'] = []
+        content['rounds'] = {'max': 3, 'once': True}
+        content['steps'] = [{'kind': 'check', 'text': '결과 확인'}]
+        self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
+        output = self.invoke('wizard', 'briefing', '--lang', 'ko', '--input', self.file)
+        self.assertIn('**리뷰·수정 횟수:** 최대 3번 (이번 작업만)\n\n', output)
+        self.assertIn('1. **확인:** 결과 확인 (관제탑)\n\n**해당 브리핑은', output)
+        self.assertNotIn('특이사항', output)
+        content['rounds'] = 'until-pass'
+        content['steps'] = [{'kind': 'impl', 'provider': 'pi: gpt-6.3-astra',
+                             'items': [{'text': '작업'}]}]
+        self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
+        output = self.invoke('wizard', 'briefing', '--lang', 'en', '--input', self.file)
+        self.assertIn('**Review and fix rounds:** Until it passes\n\n', output)
+        self.assertIn('1. **Implementation** (`pi: gpt-6.3-astra`)\n   - 1.1 작업\n', output)
+        for bad in ({}, {'task': 't'}, {**content, 'notes': ['x'] * 6},
+                    {**content, 'steps': [{'kind': 'other', 'text': 'x'}]},
+                    {**content, 'steps': [{'kind': 'check', 'text': 'x', 'provider': 'p'}]},
+                    {**content, 'rounds': 0}):
+            self.file.write_text(json.dumps(bad, ensure_ascii=False), encoding='utf-8')
+            self.invoke('wizard', 'briefing', '--lang', 'ko', '--input', self.file, code=2)
+        self.invoke('wizard', 'briefing', '--lang', 'ko', code=2)
+        self.invoke('wizard', '5/6', '--lang', 'ko', '--input', self.file, code=2)
+
+    def test_briefing_modes_and_execution_gate(self):
+        config = self.onboarding()
+        self.file.write_text(json.dumps(dict(task='t', parallel='no', rounds='none', steps=[
+            dict(kind='explore', text='lookup', provider='p'), dict(kind='debate', text='discuss')
+        ])), encoding='utf-8')
+        wizard = ['wizard', 'briefing', '--input', self.file]
+        ask = ['ask', 'p', 'q']
+        dispatch = self.mock(cli, 'cmd_ask', return_value=0)
+        self.mock(cli, 'cmd_debate', return_value=0)
+        for mode in (None, 'off', 'show', 'confirm'):
+            settings = {} if mode is None else {'briefing': mode}
+            cli.atomic_write_json(config, {'settings': settings})
+            if mode in ('show', 'confirm'):
+                self.invoke(*ask, code=2)
+                self.assertIn('NEXT:', self.error)
+                self.assertEqual('wait for user approval' in self.error, mode == 'confirm')
+                self.invoke(*ask, '--brief-id', 'unknown', code=2)
+                self.invoke(*ask, '--brief-id', 'skip')
+            else:
+                self.invoke(*ask)
+        self.assertEqual(dispatch.call_count, 4)
+        for lang, explore, debate, none, prompt in (
+                ('ko', '조사', '토론', '리뷰 없음', '이대로 진행할까요?'),
+                ('en', 'Exploration', 'Debate', 'No review', 'Proceed with this plan?')):
+            with self.subTest(lang=lang):
+                show = self.invoke(*wizard, '--lang', lang, '--mode', 'show')
+                self.assertIn(f'1. **{explore}:** lookup (`p`)\n2. **{debate}:** discuss', show)
+                self.assertIn(none, show)
+                expected = show + '\n' + prompt + '\n'
+                self.assertEqual(self.invoke(*wizard, '--lang', lang, '--mode', 'confirm'), expected)
+                self.assertEqual(self.invoke(*wizard, '--lang', lang, '--brief-id', 'plan'), expected)
+        self.invoke(*ask, '--brief-id', 'plan')
+        self.invoke('debate', 'a,b', 'q', '--brief-id', 'plan')
+        os.chdir(config.parent)
+        self.invoke(*ask, '--brief-id', 'plan', code=2)
+
+    def test_pre_dispatch_pending_and_exemptions(self):
+        config = self.onboarding()
+        cli.atomic_write_json(config, {'permissions': 'auto', 'settings': {
+            'briefing': 'show', 'fix_cycles': 'until-pass', 'debate_rounds': 5}})
+        self.assertIn('Permissions: auto\nFix cycles: until-pass\nDebate rounds: 5\n', self.invoke('profiles'))
+        pending = config.parent / 'setup-pending.json'
+        cli.atomic_write_json(pending, {})
+        dispatch = self.mock(cli, 'invoke', return_value=0)
+        detach = self.mock(cli.detach, 'cmd_detach')
+        commands = [('ask', 'p', 'q'), ('debate', 'a,b', 'q'), (*self.run_args, '-d'),
+                    ('parallel', self.file, self.state), (*self.batch_args,),
+                    ('launch', '--run-id', 'r', '--provider', 'p', '--title', 't', '--brief-file', self.file)]
+        for command in commands:
+            self.invoke(*command, '--brief-id', 'skip', code=2)
+            self.assertIn('Setup pending', self.error)
+        dispatch.assert_not_called()
+        detach.assert_not_called()
+        self.invoke(*self.run_args, '-n')
+        with patch.dict(os.environ, LITEORCHE_WORKER='1'):
+            self.invoke(*commands[0])
+        self.state.write_text('{}')
+        for command in commands[2:5]:
+            self.invoke(*command)
+        self.assertEqual(dispatch.call_count, 5)
+        pending.unlink()
+        self.state.unlink()
+        for command in commands:
+            self.invoke(*command, code=2)
+            self.assertIn('wizard briefing', self.error)
+        result = json.loads(self.invoke(*self.run_args, '-d', '--json', code=2))
+        self.assertIn('NEXT:', result['error']['message'])
+
+    def test_briefing_setting_init_set_and_profiles(self):
+        config = self.onboarding()
+        self.invoke('init', '--permissions', 'bypass')
+        self.assertEqual(self.invoke('profiles').splitlines()[-1], 'Briefing: show')
+        self.invoke('init', '--briefing', 'invalid', code=2)
+        self.assertIn('--briefing', self.error)
+        self.invoke('init', '--briefing', 'confirm')
+        self.assertEqual(json.loads(config.read_text())['settings'], {'briefing': 'confirm'})
+        self.assertEqual(self.invoke('profiles').splitlines()[-1], 'Briefing: confirm')
+        for choice in ('show', 'confirm', 'off'):
+            with self.subTest(choice=choice):
+                output = self.invoke('set', '--briefing', choice, '--lang', 'ko')
+                self.assertEqual(output, '**설정을 바꿨습니다.**\n\n'
+                                         f'- 작업 전 브리핑: `{choice}`\n\n'
+                                         '다음 작업부터 적용됩니다.\n')
+                self.assertEqual(json.loads(config.read_text())['settings']['briefing'], choice)
+        self.assertEqual(self.invoke('profiles').splitlines()[-1], 'Briefing: off')
+
+    def test_set_saves_changes_preserving_rest_and_shows_result(self):
+        config = self.onboarding()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({
+            'profiles': {'claude': {'provider': 'claude', 'model': 'opus'}},
+            'permissions': 'auto',
+            'settings': {'parallel': 'prefer', 'budget': {'providers': {}}},
+            'roles': {'planner': [{'provider': 'claude', 'model': 'opus'}],
+                      'review': [{'provider': 'codex', 'model': 'old'}]},
+        }), encoding='utf-8')
+        output = self.invoke('set', '--role', 'review=claude:opus,dsh:deepseek-v4-pro',
+                             '--parallel', 'off', '--lang', 'ko')
+        self.assertEqual(
+            output,
+            '**설정을 바꿨습니다.**\n\n'
+            '- 동시 작업: `off`\n'
+            '- 라이트 리뷰어: `claude: opus`, `dsh: deepseek-v4-pro`\n\n'
+            '다음 작업부터 적용됩니다.\n')
+        saved = json.loads(config.read_text(encoding='utf-8'))
+        self.assertEqual(saved['permissions'], 'auto')
+        self.assertEqual(saved['profiles'], {'claude': {'provider': 'claude', 'model': 'opus'}})
+        self.assertEqual(saved['settings'], {'parallel': 'off', 'budget': {'providers': {}}})
+        self.assertEqual(saved['roles'], {
+            'planner': [{'provider': 'claude', 'model': 'opus'}],
+            'heavy_review': [{'provider': 'codex', 'model': 'old'}],
+            'review': [{'provider': 'claude', 'model': 'opus'},
+                       {'provider': 'dsh', 'model': 'deepseek-v4-pro'}]})
+        output = self.invoke('set', '--permissions', 'bypass', '--fix-cycles', '3',
+                             '--lang', 'ko')
+        self.assertEqual(
+            output,
+            '**설정을 바꿨습니다.**\n\n'
+            '- 작업 권한: `bypass`\n'
+            '- 반복 횟수: `fix_cycles: 3`\n\n'
+            '다음 작업부터 적용됩니다.\n')
+        saved = json.loads(config.read_text(encoding='utf-8'))
+        self.assertEqual(saved['permissions'], 'bypass')
+        self.assertEqual(saved['settings']['fix_cycles'], 3)
+        self.assertEqual(saved['settings']['parallel'], 'off')
+        self.invoke('set', code=2)
+        self.invoke('set', '--role', 'unknown=claude:opus', code=2)
+        self.invoke('set', '--role', 'review=opus', code=2)
+
+    def test_set_pi_install_adds_pi_line_only_when_installed_now(self):
+        config = self.onboarding()
+        pi_home = self.root / 'pi'
+        with patch.dict(os.environ, PI_CODING_AGENT_DIR=str(pi_home)):
+            output = self.invoke('set', '--role', 'review=claude:opus',
+                                 '--pi-wake', 'install', '--lang', 'ko')
+            self.assertEqual(
+                output,
+                '**설정을 바꿨습니다.**\n\n'
+                '- 라이트 리뷰어: `claude: opus`\n\n'
+                'Pi 스티어링을 설치했습니다. `/reload`를 입력하거나 새 세션을 열어 주세요.\n\n'
+                '다음 작업부터 적용됩니다.\n')
+            self.assertTrue((pi_home / 'extensions' / 'orche-lite-wake.ts').is_file())
+            output = self.invoke('set', '--role', 'review=codex:gpt', '--lang', 'ko')
+            self.assertEqual(
+                output,
+                '**설정을 바꿨습니다.**\n\n'
+                '- 라이트 리뷰어: `codex: gpt`\n\n'
+                '다음 작업부터 적용됩니다.\n')
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8'))['roles']['review'],
+                         [{'provider': 'codex', 'model': 'gpt'}])
+
+    def test_wizard_done_uses_long_commands_when_orche_missing(self):
+        self.onboarding()
+        os.environ['SHELL'] = '/bin/zsh'
+        self.mock(cli, 'detect_cli', return_value=None)
+        for lang in ('ko', 'en'):
+            output = self.invoke('wizard', 'done', '--lang', lang)
+            for sub in ('watch', 'usage', 'doctor'):
+                self.assertIn(cli._long_command(sub), output)
+                self.assertNotIn('orche ' + sub, output)
+            self.assertIn('/orche-lite', output)
+
+    def test_orche_launcher_created_on_init(self):
+        config = self.onboarding()
+        os.environ['SHELL'] = '/bin/zsh'
+        self.mock(cli, 'detect_cli', return_value=None)
+        self.invoke('init', '--permissions', 'bypass', '--dry-run')
+        self.assertFalse((self.root / '.local').exists())
+        self.assertFalse((self.root / '.zshrc').exists())
+        self.invoke('init', '--permissions', 'bypass')
+        wrapper = self.root / '.local' / 'bin' / 'orche'
+        text = wrapper.read_text(encoding='utf-8')
+        self.assertIn(cli.WRAPPER_MARKER, text)
+        self.assertIn(str(cli._helper_path()), text)
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        self.assertEqual((self.root / '.zshrc').read_text(encoding='utf-8').splitlines(),
+                         [cli.PATH_LINE])
+        self.invoke('init', '--permissions', 'bypass')
+        self.assertEqual((self.root / '.zshrc').read_text(encoding='utf-8').splitlines(),
+                         [cli.PATH_LINE])
+        self.assertTrue(cli._orche_command_available())
+
+    def test_orche_launcher_uses_existing_user_path_folder(self):
+        self.onboarding()
+        os.environ['SHELL'] = '/bin/zsh'
+        self.mock(cli, 'detect_cli', return_value=None)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        os.environ['PATH'] = str(bin_dir)
+        self.assertTrue(cli.ensure_orche_command())
+        self.assertTrue((bin_dir / 'orche').is_file())
+        self.assertFalse((self.root / '.zshrc').exists())
+        self.assertFalse((self.root / '.local' / 'bin' / 'orche').exists())
+
+    def test_orche_launcher_never_overwrites_other_orche(self):
+        self.onboarding()
+        os.environ['SHELL'] = '/bin/zsh'
+        self.mock(cli, 'detect_cli', return_value=None)
+        wrapper = self.root / '.local' / 'bin' / 'orche'
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text('#!/bin/sh\necho other\n', encoding='utf-8')
+        self.assertFalse(cli.ensure_orche_command())
+        self.assertEqual(wrapper.read_text(encoding='utf-8'), '#!/bin/sh\necho other\n')
+        self.assertFalse((self.root / '.zshrc').exists())
+        other = self.root / 'other-orche'
+        other.write_text('#!/bin/sh\n', encoding='utf-8')
+        self.mock(cli, 'detect_cli', return_value=str(other))
+        self.assertTrue(cli.ensure_orche_command())
+        self.assertTrue(cli._orche_command_available())
+
+    def test_orche_launcher_failure_falls_back_to_long_commands(self):
+        self.onboarding()
+        os.environ['SHELL'] = '/bin/zsh'
+        self.mock(cli, 'detect_cli', return_value=None)
+        (self.root / '.zshrc').mkdir()
+        self.assertFalse(cli.ensure_orche_command())
+        self.assertFalse(cli._orche_command_available())
+        output = self.invoke('wizard', 'done', '--lang', 'ko')
+        self.assertIn(cli._long_command('watch'), output)
+        self.assertNotIn('orche watch', output)
+
+    def test_windows_orche_launcher(self):
+        self.onboarding()
+        local = self.root / 'AppData' / 'Local'
+        apps = local / 'Microsoft' / 'WindowsApps'
+        apps.mkdir(parents=True)
+        with patch.dict(os.environ, LOCALAPPDATA=str(local), USERPROFILE=str(self.root),
+                        PATH=str(apps)):
+            self.mock(cli, 'detect_cli', return_value=None)
+            self.mock(cli, '_is_windows', return_value=True)
+            self.mock(cli, '_helper_path', return_value=self.root / 'skills' / 'orche_helper.py')
+            self.assertTrue(cli.ensure_orche_command())
+            cmd = apps / 'orche.cmd'
+            text = cmd.read_text(encoding='utf-8')
+            self.assertIn(cli.WRAPPER_MARKER, text)
+            self.assertIn('"python"', text)
+            self.assertIn(r'%USERPROFILE%\skills\orche_helper.py', text)
+            self.assertIn('%*', text)
+            self.assertTrue(cli.ensure_orche_command())
+
+    def test_windows_launcher_uses_ascii_for_unicode_profile(self):
+        profile = self.root / '사용자 이름'
+        helper = profile / 'skills' / 'orche_helper.py'
+        wrapper = self.root / 'orche.cmd'
+        with patch.dict(os.environ, USERPROFILE=str(profile)), patch.object(cli, '_helper_path', return_value=helper):
+            self.assertTrue(cli._write_wrapper(wrapper, True))
+            self.assertIn(r'"%USERPROFILE%\skills\orche_helper.py"', wrapper.read_text(encoding='ascii'))
+        with patch.object(cli, '_helper_path', return_value=self.root / '다른 위치' / 'orche_helper.py'):
+            fallback = self.root / 'other.cmd'
+            self.assertFalse(cli._write_wrapper(fallback, True))
+            self.assertFalse(fallback.exists())
+
+    def test_pi_steering_screen_without_model_scan(self):
+        self.mock(cli, 'scan_cli_models', side_effect=AssertionError)
+        self.assertEqual(self.invoke('wizard', '4-7', '--lang', 'ko'),
+                         '**[설정 마법사 4/6 — Pi 스티어링 설정]**\n\n'
+                         '작업 중 Pi에게 명령을 내릴 수 있는 스티어링 기능을 설치하시겠습니까?\n\n'
+                         '1. 설치 (추천)\n2. 설치 안 함\n\n번호(1, 2)로 답해 주세요.\n')
+        self.assertEqual(self.invoke('wizard', '4-7', '--lang', 'en'),
+                         '**[Setup wizard 4/6 — Pi steering]**\n\n'
+                         'Would you like to install the steering feature that lets you give Pi instructions '
+                         'while it is working?\n\n1. Install (recommended)\n2. Do not install\n\n'
+                         'Reply with a number (1, 2).\n')
+        self.invoke('wizard', '4-7', '--model', 'pi:small', code=2)
+        self.assertIn('--model is only valid', self.error)
+
+    def fake_tools(self, names, script):
+        source = self.root / 'probe.py'
+        source.write_text('import json, os, sys, time\nname, *args = sys.argv[1:]\n' + script)
+        tools = {}
+        for name in names.split():
+            if os.name == 'nt':
+                path = self.root / (name + '.cmd')
+                path.write_text(f'@"{sys.executable}" "{source}" {name} %*\n')
+            else:
+                path = self.root / name
+                path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{source}" {name} "$@"\n')
+                path.chmod(0o755)
+            tools[name] = str(path)
+        self.mock(cli, 'detect_cli', side_effect=tools.get)
+
+    def test_models_protocols(self):
+        self.fake_tools('claude codex pi agy dsh gemini grok aider amp', '''
+if name == 'claude':
+    assert args == ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+    msg = json.loads(input())
+    assert msg['type'] == 'control_request' and msg['request'] == {'subtype': 'initialize'}
+    models = [{'value': v, 'resolvedModel': 'same'} for v in ('default', 'custom')]
+    print(json.dumps({'type': 'control_response', 'response': {'request_id': msg['request_id'],
+          'response': {'models': models}}}), flush=True)
+    time.sleep(60)
+elif name in ('dsh', 'gemini'):
+    assert args == (['--profile', 'acp'] if name == 'dsh' else ['--acp'])
+    for method in ('initialize', 'session/new'):
+        msg = json.loads(input())
+        assert msg['method'] == method and msg['jsonrpc'] == '2.0'
+        reply = {'id': msg['id'], 'jsonrpc': '2.0'}
+        if method == 'initialize':
+            assert msg['params'] == {'protocolVersion': 1, 'clientCapabilities': {}}
+            reply['result'] = {'protocolVersion': 1}
+        elif name == 'gemini':
+            reply['error'] = {'code': -32000, 'message': 'Authentication required'}
+        else:
+            assert os.path.samefile(msg['params']['cwd'], '.') and not msg['params']['mcpServers']
+            options = [{'group': 'g', 'options': [{'value': json.dumps(['provider', 'nested'])}]}]
+            reply['result'] = {'configOptions': [{'category': 'model', 'options': options}],
+                               'models': {'availableModels': [{'modelId': 'legacy'}]}}
+        print(json.dumps(reply), flush=True)
+elif name == 'codex':
+    assert args == ['debug', 'models']
+    print(json.dumps({'models': [{'slug': x, 'visibility': x} for x in ('list', 'hidden')]}))
+elif name == 'pi':
+    assert args == ['--list-models']
+    print('provider model context')
+    for i in range(40): print('vendor', i, '1k')
+elif name == 'agy':
+    print('Fetching...\\nModel ID\\nmodel-1\\tInfo')
+elif name == 'aider':
+    assert args == ['--list-models', '/']
+    print('- vendor/chat')
+elif name == 'amp':
+    print(json.dumps({'models': [{'id': 'vendor/id'}]}))
+elif name == 'grok':
+    print('Available models:\\n  * current (default)\\n  - other')
+''')
+        self.assertEqual(cli.scan_cli_models(self.root), {
+            'claude': ['custom'], 'codex': ['list'], 'agy': ['model-1'],
+            'pi': [f'vendor/{i}' for i in range(40)], 'dsh': ['nested', 'legacy'],
+            'gemini': 'Authentication required', 'aider': ['vendor/chat'],
+            'amp': ['vendor/id'], 'grok': ['current', 'other']})
+
+    def test_remaining_acp_commands_and_text_failures(self):
+        self.fake_tools('opencode kimi goose vibe vibe-acp copilot qwen cline agy', '''
+if name == 'agy':
+    print('No models available')
+    sys.exit()
+if name in ('copilot', 'qwen', 'cline'):
+    assert args == ['--acp']
+    input()
+    print('Not signed in')
+    sys.exit()
+assert args == ([] if name == 'vibe-acp' else ['acp'])
+for method in ('initialize', 'session/new'):
+    msg = json.loads(input())
+    assert msg['method'] == method
+    result = {} if method == 'initialize' else {'models': {'availableModels': [{'modelId': name}]}}
+    print(json.dumps({'id': msg['id'], 'jsonrpc': '2.0', 'result': result}), flush=True)
+''')
+        self.assertEqual(cli.scan_cli_models(self.root), {
+            'opencode': ['opencode'], 'kimi': ['kimi'], 'goose': ['goose'], 'vibe': ['vibe-acp'],
+            'copilot': 'Authentication required', 'qwen': 'Authentication required',
+            'cline': 'Authentication required', 'agy': 'empty model list'})
+
+    def test_models_fallback_and_failures(self):
+        self.fake_tools('pi agy codex vibe', '''
+if name == 'pi':
+    print('Authentication required', file=sys.stderr, flush=True)
+    time.sleep(60)
+if name == 'codex': sys.exit(1)
+''')
+        self.mock(Path, 'home', return_value=self.root)
+        home = self.root / '.codex'
+        home.mkdir()
+        (home / 'config.toml').write_text('model = "configured"\n')
+        entries = [{'slug': str(i)} for i in range(35)]
+        (home / 'models_cache.json').write_text(json.dumps({'models': entries}))
+        with patch.object(cli.model_scan, 'TIMEOUT', 1):
+            output = self.invoke('models')
+        self.assertIn('codex: configured, ' + ', '.join(str(i) for i in range(35)), output)
+        self.assertEqual(cli.model_scan.TIMEOUT, 15)
+        self.assertIn('pi: unavailable (timed out)', output)
+        self.assertIn('agy: unavailable (empty model list)', output)
+        self.assertIn('vibe: unavailable (no listing method', output)
+
+    def test_all_tools_in_every_role_and_wizard_failures(self):
+        self.onboarding()
+        tools = [*cli.profiles.AUTH_HINTS, *cli.profiles.EXTRA_CLI_CANDIDATES]
+        results = {name: ['picked'] for name in tools}
+        results.update({'failed': 'Authentication required', 'codex-auto-review': ['picked']})
+        results['codex'].append('codex-auto-review')
+        self.mock(cli, 'scan_cli_models', return_value=results)
+        for step in cli._TIERS:
+            text = self.invoke('wizard', step, '--all-tools')
+            self.assertNotIn('unavailable', text)
+            self.assertIn('- failed:', text)
+            self.assertNotIn('"retry"', text)
+            self.assertNotIn('"다시 확인"', text)
+            self.assertNotIn('- failed:', self.invoke('wizard', step))
+            for name in tools:
+                self.assertIn(f'`{name}`', text)
+                self.assertIn(f'`{name}: picked`', self.invoke('wizard', step, '--tool', name))
+        text = self.invoke('wizard', '4-4')
+        self.assertNotIn('picked', text)
+        self.assertNotIn('(추천)', text)
+        for invalid in (['--model', 'codex-auto-review:picked'],
+                        ['--model', 'codex:codex-auto-review'],
+                        ['--model', 'claude:old']):
+            self.invoke('wizard', '4-4', *invalid, code=2)
+            self.assertIn('Unknown --model TOOL:MODEL', self.error)
+        self.mock(cli, 'scan_cli_models', return_value={'failed': 'Authentication required'})
+        text = self.invoke('wizard', '4-2', '--lang', 'en')
+        self.assertTrue(text.startswith('No available models were found.\n\n1. ' + cli.manual_prompt('en')))
+        self.assertIn("- failed: Couldn't verify sign-in.", text)
+        self.assertNotIn('"retry"', text)
+        self.assertIn('failed: unavailable (Authentication required)', self.invoke('models'))
+
+    def test_wizard_model_list_is_generated_with_latest_per_kind(self):
+        self.mock(cli, 'scan_cli_models', return_value={
+            'agy': ['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-medium',
+                    'gemini-4-neon-low', 'gemini-4-carbon-high', 'gemini-4-carbon-low',
+                    'claude-opus-5-5-low', 'claude-opus-5-5-high',
+                    'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon'],
+            'codex': ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
+                      'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna']})
+        output = self.invoke('wizard', '4-3', '--lang', 'ko',
+                             '--model', 'agy:gemini-4-neon-xhigh')
+        self.assertEqual(
+            output,
+            '**[설정 마법사 4/6 — 헤비 워커 설정 (3/6)]**\n\n'
+            '다음으로 **헤비 워커**를 고릅니다. 복잡한 기능 구현과 높은 수준의 판단이 필요한 고난도 작업을 맡는 역할입니다. '
+            '**추론 능력이 뛰어난 상위 모델**을 추천합니다.\n\n'
+            '*(안내: 고른 모델들은 고정 순위가 아닌 **후보 목록**으로 등록되며, 추론 레벨과 모델은 '
+            '작업 난이도와 남은 한도를 보고 관제탑이 알아서 배정합니다. 매번 프롬프트로 직접 지정해 '
+            '주면 그게 최우선순위입니다. 예: "이번에는 사용량 조절해서 Claude Sonnet 위주로 해 줘")*\n\n'
+            '1. `agy: gemini-4-neon` (추천)\n'
+            '2. `agy: gemini-4-carbon`\n'
+            '3. `agy: claude-opus-5-5`\n'
+            '4. `codex: gpt-6.3-astra`\n'
+            '5. **전체 보기**\n'
+            '6. **직접 입력** — 리스트에 없는 다른 모델을 적어 주세요. *(예시: "muse의 muse spark로 해줘.")*\n\n'
+            '번호로 답해 주세요. *(여러 개 선택 가능, 예: `1, 2, 4`)*\n')
+        full = self.invoke('wizard', '4-3', '--tool', 'agy')
+        for model in ('gemini-4-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon'):
+            self.assertIn(f'`agy: {model}`', full)
+        for old in ('gpt-6.2-astra', 'gpt-6-astra', 'gpt-5.6-luna', 'gemini-4-neon-high'):
+            self.assertNotIn(old, output)
+        self.assertNotIn('(추천)', self.invoke('wizard', '4-2', '--lang', 'ko').split('1. ')[0])
+        self.assertIn('1. `codex: gpt-6.3-astra` (추천)\n', self.invoke('wizard', '4-2', '--lang', 'ko'))
+        self.invoke('wizard', '4-2', '--model', 'codex:gpt-6.2-astra', code=2)
+        self.assertIn('Unknown --model TOOL:MODEL', self.error)
+
+    def test_full_view_retains_distinct_variants_and_sizes(self):
+        models = ['qwen3-coder-480b', 'qwen3-max', 'qwen3-32b', 'qwen3-8b',
+                  'grok-4', 'grok-4-fast', 'grok-code-fast-1']
+        self.mock(cli, 'scan_cli_models', return_value={'pi': ['vendor/' + m for m in models]})
+        self.assertIn('`pi/vendor`', self.invoke('wizard', '4-2', '--all-tools'))
+        full = self.invoke('wizard', '4-2', '--tool', 'pi/vendor')
+        for model in models:
+            self.assertIn(f'`pi: vendor/{model}`', full)
+        self.assertEqual(cli.model_scan._model_version('qwen3-coder-480b'), (3,))
+        short = self.invoke('wizard', '4-2')
+        self.assertEqual(short.count('`pi: vendor/qwen'), 1)
+        self.assertIn('`pi: vendor/grok-4`', short)
+
+    def test_alias_version_date_and_reasoning_normalization(self):
+        models = ['opus', 'claude-opus-5-5-20261231', 'claude-opus-5-5-high',
+                  'claude-opus-5-4-2027-01-02', 'claude-opus-5-5-fast',
+                  'gpt-6.3-astra', 'gpt-6.10-astra', 'gpt-6.10-astra-20260101']
+        self.assertEqual(cli.model_scan.latest_models(models),
+                         ['claude-opus-5-5', 'claude-opus-5-5-fast', 'gpt-6.10-astra'])
+
+    def test_muse_tiers_and_astra_minimum(self):
+        self.onboarding()
+        self.mock(cli, 'scan_cli_models', return_value={
+            'pi': ['meta/muse-wonder', 'meta/muse-wonder-full', 'meta/muse-spark',
+                   'old/gpt-6.2-astra', 'new/gpt-6.3-astra']})
+        for step in ('4-2', '4-3', '4-4', '4-5'):
+            with self.subTest(step=step):
+                heavy = step in ('4-3', '4-5')
+                text = self.invoke('wizard', step)
+                self.assertIn('meta/muse-wonder`', text)
+                self.assertEqual('meta/muse-wonder-full`' in text, heavy)
+                self.assertEqual('meta/muse-spark`' in text, not heavy)
+                self.assertEqual('old/gpt-6.2-astra`' in text, heavy)
+                self.assertIn('new/gpt-6.3-astra`', text)
+
+    def test_deepseek_maker_and_flash_review_filter(self):
+        self.onboarding()
+        for model in ('deepseek-v4.1-flash', 'deepseek-v4-pro', 'vendor/deepseek-v4-pro'):
+            self.assertEqual(cli.model_scan.maker(model), 'deepseek')
+        self.mock(cli, 'scan_cli_models', return_value={
+            'dsh': ['deepseek-v4.1-flash', 'deepseek-v4-pro']})
+        self.assertIn('deepseek-v4.1-flash', self.invoke('wizard', '4-2'))
+        for step in ('4-4', '4-5'):
+            self.assertNotIn('deepseek-v4.1-flash', self.invoke('wizard', step))
+            full = self.invoke('wizard', step, '--tool', 'dsh')
+            self.assertIn('deepseek-v4-pro', full)
+            self.assertNotIn('deepseek-v4.1-flash', full)
+
+    def test_recommendations_limit_by_maker_not_tool_and_never_fable(self):
+        self.mock(cli, 'scan_cli_models', return_value={
+            'claude': ['fable', 'opus'], 'agy': ['gemini-4-neon', 'gemini-4-carbon'],
+            'pi': ['openai/gpt-6.3-astra', 'other/muse-wonder']})
+        text = self.invoke('wizard', '4-5', '--lang', 'ko', '--worker', 'pi:vendor/claude-sonnet-5')
+        self.assertEqual(text.count('(추천)'), 2)
+        self.assertIn('`claude: opus`\n', text)
+        self.assertIn('`agy: gemini-4-neon` (추천)', text)
+        self.assertIn('`agy: gemini-4-carbon`\n', text)
+        self.assertIn('`pi: openai/gpt-6.3-astra` (추천)', text)
+        text = self.invoke('wizard', '4-3', '--lang', 'en', '--model', 'claude:fable')
+        self.assertIn('`claude: fable`\n', text)
+        self.assertNotIn('(recommended)', text)
+
+    def test_pi_duplicates_remain_selectable_and_newer_versions_stay_visible(self):
+        self.mock(cli, 'scan_cli_models', return_value={
+            'pi': ['vendor/claude-opus-5-5', 'vendor/gpt-6.4-astra'],
+            'claude': ['opus'], 'codex': ['gpt-6.3-astra']})
+        text = self.invoke('wizard', '4-3')
+        self.assertNotIn('vendor/claude-opus', text)
+        self.assertIn('`claude: opus`', text)
+        self.assertIn('vendor/gpt-6.4-astra', text)
+        self.assertIn('vendor/claude-opus-5-5', self.invoke('wizard', '4-3', '--tool', 'pi/vendor'))
+
+    def test_catalog_shared_by_six_steps_and_subviews(self):
+        self.onboarding()
+        scan = self.mock(cli, 'scan_cli_models', return_value={'claude': ['opus'], 'extra': 'timeout'})
+        path = self.root / 'nested' / 'models.json'
+        for n in range(1, 7):
+            self.invoke('wizard', f'4-{n}', '--catalog', path)
+        tools = self.invoke('wizard', '4-3', '--catalog', path, '--all-tools')
+        self.assertIn('1. `claude`', tools)
+        self.assertIn('- extra:', tools)
+        view = self.invoke('wizard', '4-3', '--catalog', path, '--tool', 'claude')
+        self.assertNotIn('unavailable', view)
+        scan.assert_called_once_with()
+
+    def test_catalog_interruption_leaves_no_partial_file(self):
+        path = self.root / 'nested' / 'models.json'
+        self.mock(cli, 'scan_cli_models', return_value={'claude': ['opus']})
+        with patch.object(os, 'replace', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                cli._wizard_catalog(path)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(path.parent.iterdir()), [])
+        self.assertEqual(cli._wizard_catalog(path), {'claude': ['opus']})
+
+    def test_scan_retries_transient_failure_once_only(self):
+        self.mock(cli, 'detect_cli', side_effect={'claude': 'claude'}.get)
+        for replies, expected in ((['scan failed', ['opus']], 2), (['scan failed', 'scan failed'], 2),
+                                  (['timed out'], 1), (['timeout'], 1),
+                                  (['Authentication required'], 1), (['no listing method'], 1)):
+            with patch.object(cli.model_scan, 'scan', side_effect=replies) as scan:
+                self.assertEqual(cli.scan_cli_models(), {'claude': replies[-1]})
+                self.assertEqual(scan.call_count, expected)
+
+    def test_scan_only_detects_requested_tools(self):
+        detect = self.mock(cli, 'detect_cli', side_effect=lambda name: name)
+        self.mock(cli.model_scan, 'scan', return_value=['opus'])
+        self.assertEqual(cli.scan_cli_models(only=iter(['claude'])), {'claude': ['opus']})
+        detect.assert_called_once_with('claude')
+
+    def test_old_role_pools_split_before_independent_edits(self):
+        config = self.onboarding()
+        old = {'standard': [{'provider': 'claude', 'model': 'sonnet'}],
+               'review': [{'provider': 'codex', 'model': 'gpt-6.3-astra'}]}
+        cli.atomic_write_json(config, {'roles': old, 'profiles': {}, 'permissions': 'ask'})
+        roles = cli.profiles.load_roles()
+        self.assertEqual(roles['heavy_worker'], old['standard'])
+        self.assertEqual(roles['heavy_review'], old['review'])
+        self.invoke('set', '--role', 'standard=codex:gpt-6.1-terra', '--role', 'heavy_review=claude:opus')
+        saved = cli.profiles.load_roles()
+        self.assertEqual(saved['heavy_worker'], old['standard'])
+        self.assertEqual(saved['review'], old['review'])
+        self.assertEqual(saved['standard'][0]['model'], 'gpt-6.1-terra')
+        self.assertEqual(saved['heavy_review'][0]['model'], 'opus')
+
+    def test_change_worker_and_reviewer_offer_both_tiers(self):
+        for step, ko, en in (('change-worker', '워커', 'worker'), ('change-reviewer', '리뷰어', 'reviewer')):
+            self.assertIn(f'1. 라이트 {ko}\n2. 헤비 {ko}\n3. 둘 다', self.invoke('wizard', step, '--lang', 'ko'))
+            self.assertIn(f'1. Light {en}\n2. Heavy {en}\n3. Both', self.invoke('wizard', step, '--lang', 'en'))
 
     def test_init_preview_exclusive_and_workflow(self):
         config = self.onboarding()
@@ -195,6 +1104,77 @@ class CliTests(unittest.TestCase):
             self.assertEqual(comment, '<!-- ' + purpose + ' -->')
         spawn.assert_not_called()
 
+    def test_late_cli_hints_and_choices(self):
+        config = self.onboarding()
+        self.mock(subprocess, 'Popen', side_effect=AssertionError)
+        self.mock(cli, 'detect_cli', side_effect=lambda name: name in ('codex', 'pi', 'agy'))
+        self.mock(cli.hooks, 'status', return_value='missing')
+        config.parent.mkdir()
+        doc = {'profiles': {'review': {'provider': 'codex'},
+                            'old': {'provider': 'pi', 'executable': 'missing'}},
+               'default': 'review', 'permissions': 'bypass',
+               'settings': {'parallel': 'prefer', 'other': True}}
+        config.write_text(json.dumps(doc))
+        before = config.read_bytes()
+        output = self.invoke('profiles')
+        self.assertEqual(output.count('HINT:'), 2)
+        self.assertIn('HINT: Pi wake missing', output)
+        guard_hint = ('HINT: Guard hooks: orche hooks install --harness codex; '
+                      'orche hooks install --harness agy; orche hooks install --harness pi or orche hooks skip')
+        self.assertEqual(output.splitlines()[-1], guard_hint)
+        self.assertNotIn('--add-cli codex', output)
+        self.assertNotIn('--add-cli pi', output)
+        self.assertNotIn('--add-cli agy', output)
+        for flag in ('--add-cli', '--skip-cli'):
+            self.assertIn('Would', self.invoke('init', flag, 'pi', '-n'))
+            self.invoke('init', flag, 'unknown', code=2)
+            self.assertIn('unknown', self.error)
+        self.invoke('init', '--add-cli', 'gemini', code=2)
+        self.assertIn('not detected', self.error)
+        self.assertEqual(config.read_bytes(), before)
+        self.invoke('init', '--add-cli', 'pi')
+        doc['profiles']['pi'] = {'provider': 'pi'}
+        self.assertEqual(json.loads(config.read_text()), doc)
+        self.assertNotIn('--add-cli pi', self.invoke('profiles'))
+        self.invoke('init', '--skip-cli', 'agy')
+        doc['settings']['skip_clis'] = ['agy']
+        self.assertEqual(json.loads(config.read_text()), doc)
+        output = self.invoke('profiles')
+        self.assertEqual(output.count('HINT:'), 2)
+        self.assertEqual(output.splitlines()[-1], guard_hint)
+        self.assertTrue(output.startswith(cli.profiles.format_profiles_table(doc['profiles'])
+                                          + '\nPermissions: bypass\nFix cycles: 2\nDebate rounds: 2'
+                                          + '\nParallel: prefer\nBriefing: show\nHINT: Pi wake missing'))
+
+    def test_add_cli_flat_collision_and_missing_config(self):
+        config = self.onboarding()
+        self.mock(cli, 'detect_cli', side_effect=lambda name: name == 'pi')
+        self.invoke('init', '--add-cli', 'pi', '-n')
+        self.assertFalse(config.exists())
+        self.invoke('init', '--add-cli', 'pi')
+        self.assertEqual(json.loads(config.read_text()), {'profiles': {'pi': {'provider': 'pi'}}})
+        doc = {'pi': {'provider': 'codex'}, 'default': 'pi'}
+        config.write_text(json.dumps(doc))
+        self.invoke('init', '--add-cli', 'pi', code=2)
+        self.assertIn('already in use', self.error)
+        self.assertEqual(json.loads(config.read_text()), doc)
+
+    def test_profiles_one_line_notice_when_setup_incomplete(self):
+        self.onboarding()
+        self.mock(cli, 'detect_cli', side_effect=lambda name: name == 'pi')
+        output = self.invoke('profiles')
+        self.assertIn('Parallel: auto', output)
+        self.assertIn('Setup missing. Run `orche setup`.', output)
+        self.assertNotIn('Permissions unset', output)
+        config = cli.profiles.default_home() / cli.profiles.GLOBAL_FILENAME
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({'profiles': {'pi': {'provider': 'pi'}}}))
+        output = self.invoke('profiles')
+        self.assertIn('Parallel: auto', output)
+        self.assertIn('Permissions unset. Run `orche setup` to choose them.', output)
+        self.assertNotIn('Setup missing', output)
+        self.assertNotIn('HINT:', output)
+
     def test_init_settings_preserve_config(self):
         config = self.onboarding()
         self.invoke('init', '--fix-cycles', '5', '--dry-run')
@@ -209,6 +1189,24 @@ class CliTests(unittest.TestCase):
         self.invoke('init', '--debate-rounds', '1')
         doc['settings']['debate_rounds'] = 1
         self.assertEqual(json.loads(config.read_text()), doc)
+
+    def test_init_parallel_and_profiles(self):
+        config = self.onboarding()
+        self.invoke('init', '--parallel', 'invalid', code=2)
+        self.assertIn('--parallel', self.error)
+        preview = self.invoke('init', '--parallel', 'prefer', '--dry-run')
+        self.assertIn('Would set {"parallel": "prefer"}', preview)
+        self.assertFalse(config.exists())
+        self.invoke('init', '--fix-cycles', '3', '--permissions', 'bypass')
+        self.assertEqual(self.invoke('profiles').splitlines()[-2], 'Parallel: auto')
+        for choice in ('auto', 'prefer', 'ask', 'off'):
+            with self.subTest(choice=choice):
+                self.invoke('init', '--parallel', choice)
+                self.assertEqual(json.loads(config.read_text())['settings'],
+                                 {'fix_cycles': 3, 'parallel': choice})
+                self.assertEqual(self.invoke('profiles').splitlines()[-2], 'Parallel: ' + choice)
+        self.invoke('init', '--debate-rounds', '1')
+        self.assertEqual(json.loads(config.read_text())['settings']['parallel'], 'off')
 
     def test_init_ignores_current_and_relative_path(self):
         config = self.onboarding()
@@ -245,6 +1243,8 @@ class CliTests(unittest.TestCase):
         def choose(prompt):
             self.assertIn('agy defaults to auto (commands run without approval)', out.getvalue())
             self.assertIn('codex uses the workspace sandbox', out.getvalue())
+            self.assertIn('3 bypass - recommended; avoids sandbox blocks', out.getvalue())
+            self.assertIn('destructive commands run without confirmation', out.getvalue())
             return '1'
         with redirect_stdout(out), patch('builtins.input', side_effect=choose):
             self.assertEqual(cli.ask_permissions(), 'ask')
@@ -298,10 +1298,29 @@ class CliTests(unittest.TestCase):
         self.invoke('doctor', code=2)
         self.assertIn('invalid profile', self.error)
 
+    def test_profiles_flat_and_partial_roles_with_nested_model_id(self):
+        config = self.onboarding()
+        model = 'anthropic/claude-haiku-5-5'
+        candidate = {'provider': 'pi', 'model': model}
+        doc = {'profiles': {'reader': candidate}, 'permissions': 'ask'}
+        expected = ('NAME    PROVIDER  MODEL                       DEFAULT  DESCRIPTION\n'
+                    'reader  pi        anthropic/claude-haiku-5-5\n'
+                    'Permissions: ask\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n')
+        cli.atomic_write_json(config, doc)
+        self.assertEqual(self.invoke('profiles'), expected)
+        doc['roles'] = {'light': [candidate]}
+        cli.atomic_write_json(config, doc)
+        self.assertEqual(self.invoke('profiles'), expected + 'Candidates light: pi/' + model + '\n')
+        resolved = cli.profiles.resolve_profile('pi/' + model)
+        self.assertEqual((resolved['provider'], resolved['model']), ('pi', model))
+
     def test_profiles_and_usage(self):
+        self.onboarding()
         load = self.mock(cli.profiles, 'load_profiles', return_value=[])
         table = self.mock(cli.profiles, 'format_profiles_table', return_value='table')
-        self.assertEqual(self.invoke('profiles'), 'table\n')
+        self.assertEqual(self.invoke('profiles'),
+                         'table\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n'
+                         'Setup missing. Run `orche setup`.\n')
         load.assert_called_once_with(project_dir=Path.cwd())
         table.assert_called_once_with([])
         summary = self.mock(cli.usage, 'summarize_usage', return_value={'count': 1})
@@ -323,7 +1342,9 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(data['provider_name'], provider)
                     self.assertEqual(data['cmd'][0], provider)
                     self.assertIn('test-model', data['cmd'])
-                    self.assertEqual((data['cmd'] + [data['prompt']]).count('first\nsecond\n'), 1)
+                    expected = 'first\nsecond\n\n' + cli.engine.NO_NESTED_AGENTS + '\n'
+                    self.assertEqual(data['prompt'], expected)
+                    self.assertNotIn(expected, data['cmd'])
 
     def test_lock_rejects_relative_executable(self):
         with patch('liteorche.orchestration.subprocess.run') as run:
@@ -484,6 +1505,15 @@ class CliTests(unittest.TestCase):
         log, = self.root.glob('orche-output-*.log')
         self.assertEqual(log.read_bytes(), text.encode())
 
+    def test_watch_short_model(self):
+        from liteorche import watch
+        for raw, expected in [('anthropic/claude-sonnet-5-6', '5.6 sonnet'),
+                              ('claude-opus-5-6-20251001', '5.6 opus'), ('claude-haiku-5-5', '5.5 haiku'),
+                              ('openai-codex/gpt-6.3-astra', '6.3 astra'), ('gpt-5', '5'),
+                              ('gemini-4-neon-high', '4 neon'), ('gemini-helium-medium', 'helium'),
+                              ('sonnet', 'sonnet'), ('', '-'), (None, '-')]:
+            self.assertEqual(watch._short_model(raw), expected, raw)
+
     def test_watch_task_metadata_and_legacy_launch(self):
         import datetime
         from liteorche import watch
@@ -491,7 +1521,7 @@ class CliTests(unittest.TestCase):
         now = datetime.datetime.now(datetime.timezone.utc)
         worker = self.root / 'runs/run/workers/internal-worker'
         worker.mkdir(parents=True)
-        state = dict(status='COMPLETED', attempt_id='a1', updated_at=now.isoformat())
+        state = dict(status='COMPLETED', attempt_id='a1', updated_at=now.isoformat(), model='sonnet')
         (worker / 'state.json').write_text(json.dumps(state))
         launch = worker / 'launch-a1.json'
         spec = dict(title='Old title', cwd=str(self.root))
@@ -502,9 +1532,12 @@ class CliTests(unittest.TestCase):
             old, = watch.collect(self.root, now, now)
             self.assertEqual((old['title'], old['phase'], old['target']), ('Old title', '-', '-'))
             spec.update(step_title='Task\x1b title', phase='fix', allow=['one.py', 'two.py'])
-            launch.write_text(json.dumps(dict(spec=spec)))
-            line = watch.render(watch.collect(self.root, now, now), 120)[2]
-            for text in ('Task title', 'fix', 'topic', 'one.py +1'):
+            self.assertEqual(old['model'], 'sonnet')
+            launch.write_text(json.dumps(dict(spec=spec, model='gpt-6.1-terra')))
+            lines = watch.render(watch.collect(self.root, now, now), 120)
+            self.assertIn('MODEL', lines[1])
+            line = lines[2]
+            for text in ('Task title', 'fix', '6.1 terra', 'topic', 'one.py +1'):
                 self.assertIn(text, line)
             self.assertNotIn('internal-worker', line)
             rows = watch.collect(self.root, now, now, show_all=True)

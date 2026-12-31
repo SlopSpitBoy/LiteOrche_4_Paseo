@@ -13,8 +13,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 
-from . import orchestration as engine, runtime as rt
+from . import orchestration as engine, runtime as rt, steer
 from .git_checks import GitError
 from .platform_compat import merge_env, redact as _redact, secret_values as _secret_values
 from .profiles import ProfileError
@@ -224,6 +225,24 @@ def build_ask_prompt(question):
     return (
         "You are a read-only investigator. Do NOT edit, create, or delete any files.\n"
         f"Question: {question.strip()}\n\n"
+        "Rules:\n"
+        "- Inspect files directly as needed. Never modify the repository.\n"
+        "- Support every factual claim with file:line evidence.\n"
+        "- Keep the answer concise (<= 15 lines).\n"
+        "- End with exactly one line: Unverified: <items you could not verify, or none>\n"
+    )
+
+
+def build_ask_followup_prompt(message, resumed=True):
+    continuation = ("Continue in this same session; your earlier answer is kept."
+                    if resumed else
+                    "The earlier worker finished and cannot be resumed; its work is in the "
+                    "current files. Check them and continue from there.")
+    return (
+        "You are a read-only investigator. Do NOT edit, create, or delete any files.\n"
+        f"{continuation}\n"
+        "New instruction (it overrides earlier instructions where they differ):\n"
+        f"{message.strip()}\n\n"
         "Rules:\n"
         "- Inspect files directly as needed. Never modify the repository.\n"
         "- Support every factual claim with file:line evidence.\n"
@@ -511,7 +530,7 @@ def wait(worker_id, timeout=540, *, waiter=wait_worker, home=None, env=None,
 
 
 def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=None,
-        timeout=180, env=None, home=None, waiter=wait_worker, redact_output=True):
+        timeout=180, env=None, home=None, waiter=wait_worker, redact_output=True, max_usage=None):
     if args:
         if len(args) != 1 or run_id is not None:
             raise InvalidRequestError('invalid ask arguments')
@@ -532,6 +551,8 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
         if run_id is None:
             run_id = f"r{datetime.datetime.now():%Y%m%d%H%M%S}-{secrets.token_hex(2)}"
         row = {}
+        guard = engine.launch_guard(home=home, env=env, max_usage=max_usage)
+        guard(provider, cwd)
         spec = dict(cmd='ask', provider=provider, thinking=thinking, cwd=cwd, read_only=True)
         dispatch_opts = {}
         if home is not None:
@@ -540,11 +561,41 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
             dispatch_opts['env'] = worker_env
         if env is not None:
             dispatch_opts['runtime_env'] = env
+        deadline = time.monotonic() + timeout
         try:
-            worker = engine.dispatch(run_id, spec, build_ask_prompt(question), row,
-                                     lambda: None, **dispatch_opts)
-            result = wait(worker, timeout, waiter=waiter, home=home, env=env,
-                          redact_output=False)
+            with engine.file_lock('steer-owner-' + run_id):
+                worker = engine.dispatch(run_id, spec, build_ask_prompt(question), row,
+                                         lambda: None, **dispatch_opts)
+                remaining = timeout
+                while True:
+                    result = wait(worker, remaining, waiter=waiter, home=home, env=env,
+                                  redact_output=False)
+                    if result['status'] != rt.COMPLETED:
+                        break
+                    store = rt.WorkerStore(None, run_id, worker, home=home, env=env)
+                    state = store.read_state()
+                    attempt = state.get('attempt_id')
+                    record = steer.claim_followup(store, attempt) if attempt else None
+                    if not record:
+                        break
+                    resumed = steer.can_resume(state, store.root)
+                    prompt = build_ask_followup_prompt(record['message'], resumed=resumed)
+                    previous_worker = worker
+                    spec = {} if resumed else dict(
+                        engine.config(store, state.get('attempt_id'))['spec'])
+                    try:
+                        guard(provider, cwd)
+                        engine.dispatch(run_id, spec, prompt, row, lambda: None,
+                                        reuse=worker if resumed else None, **dispatch_opts)
+                    except Exception as exc:
+                        steer.refuse_followup(
+                            store, record, 'The worker could not continue: ' + str(exc))
+                        break
+                    worker = row.get('worker_id') or worker
+                    if not resumed and worker != previous_worker:
+                        engine.archive_quietly(previous_worker, **_opts(home, env))
+                    steer.deliver_followup(store, record, row.get('attempt_id'))
+                    remaining = max(0.001, deadline - time.monotonic())
             result['run_id'] = run_id
             result['reply'] = None
             if result['status'] == rt.COMPLETED:
@@ -556,6 +607,13 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
                                          exit_code=1, result=result)
             return _redact_inspection(result, ask_secrets)
         except LiteOrcheError as exc:
+            try:
+                store = rt.WorkerStore(None, run_id, row.get('worker_id'), home=home, env=env)
+                state = store.read_state()
+                steer.refuse_queued(store, state.get('attempt_id'),
+                                    'ask ended before the instruction could be followed up.')
+            except Exception:
+                pass
             if isinstance(exc.result, dict):
                 exc.result.setdefault('run_id', run_id)
                 exc.result.setdefault('reply', None)
@@ -576,11 +634,12 @@ _DEFAULT_ROUNDS = object()
 
 
 def debate(question, participants, *, run_id=None, thinking=None, cwd=None, timeout=180,
-           rounds=_DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True):
+           rounds=_DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True,
+           max_usage=None):
     from ._debate import debate as _debate
     return _debate(question, participants, run_id=run_id, thinking=thinking, cwd=cwd,
                    timeout=timeout, rounds=rounds, env=env, home=home, waiter=waiter,
-                   redact_output=redact_output)
+                   redact_output=redact_output, max_usage=max_usage)
 
 
 def reply(worker_id, tail=20, expect='', kind='', *, home=None, env=None):
@@ -722,7 +781,8 @@ def _log_path(state_path):
 
 def _row_workers(row):
     row = row or {}
-    return {value for source in [row, *row.get('past_fixes', [])]
+    attempts = (row.get('attempts') or []) if row.get('max_rounds') else []
+    return {value for source in [row, *row.get('past_fixes', []), *attempts]
             for key, value in source.items()
             if isinstance(value, str) and key.endswith(('worker_id', 'agent_id')) and value}
 
@@ -812,12 +872,14 @@ def _scrub_output(run_obj, redact_output):
 
 def _raise_run_failure(command, rc, result, run_obj, secrets):
     detail = result.get('error') or '%s exited with %s' % (command, rc)
-    if result.get('status') != 'needs_input':
+    status = result.get('status')
+    pending = any(step.get('pending') for step in result.get('steps', ()))
+    if status != 'needs_input' and not (status == 'limit' and pending):
         raw = engine.RunError(detail, code=rc)
         raise _redact_error(_api_error(raw, result), secrets)
     # Same distinction as wait: a request already answered or closed is not waiting.
     code = 'waiting_for_approval'
-    if not any(step.get('pending') for step in result['steps']):
+    if not pending:
         for step in result['steps']:
             if step['status'] != 'NEEDS_INPUT':
                 continue
@@ -838,7 +900,8 @@ def _phase_worker_attempt(row, role):
     if role == 'impl':
         worker = row.get('impl_worker_id') or row.get('agent_id')
         attempt = row.get('impl_attempt_id')
-        later = any(row.get(key) for key in ('review_agent_id', 'fix_agent_id', 'rereview_agent_id'))
+        later = any(row.get(key) for key in ('review_agent_id', 'fix_agent_id', 'rereview_agent_id',
+                                             'child_agent_id'))
         if not worker and not later:
             worker = row.get('worker_id')
         if not attempt and not later:
@@ -852,6 +915,11 @@ def _phase_worker_attempt(row, role):
 
 def _run_workers(run_id, row, home=None, env=None):
     workers = []
+    if row.get('max_rounds'):
+        attempts = (row.get('attempts') or []) + row.get('child_work', {}).get('attempts', [])
+        return [dict(role=item['phase'], worker_id=item['worker_id'], attempt_id=item['attempt_id'],
+                     logs=_worker_logs(run_id, item['worker_id'], home=home, env=env))
+                for item in attempts]
     roles = [('impl', row), ('review', row)]
     for cycle in [*row.get('past_fixes', []), row]:
         roles.extend([('fix', cycle), ('rereview', cycle)])
@@ -881,7 +949,7 @@ def _run_step_result(run, sid, cfg, row, state):
         'step_id': sid,
         'title': cfg.get('title', ''),
         'status': row.get('status', ''),
-        'phase': row.get('phase', ''),
+        'phase': row.get('paused_phase') or row.get('phase', ''),
         'worker_id': worker,
         'agent_id': row.get('agent_id') or impl_worker or worker,
         'attempt_id': row.get('attempt_id') or (pending or {}).get('attempt_id') or impl_attempt,
@@ -1055,6 +1123,14 @@ def run(plan, state, run_id=None, *, dry_run=False, notify_agent=None, out=None,
 
 
 def _parallel_step_result(run, step, row, state):
+    if 'review_required' in row:
+        item = _run_step_result(run, step['step_id'], step, row, state)
+        if row.get('max_rounds'):
+            item.update(round=row['round'], max_rounds=row['max_rounds'])
+        item.update(branch=row.get('branch') or '', worktree_path=row.get('worktree_path') or '',
+                    setup_done=bool(row.get('setup_done')), reply_summary=row.get('reply_summary') or '',
+                    verify_output=row.get('verify_output') or '')
+        return item
     run_id = state.get('run_id') or getattr(run, 'run_id', '')
     home = getattr(run, 'home', None)
     env = getattr(run, 'env', None)
@@ -1118,7 +1194,9 @@ def _parallel_result(run, rc=None, secrets=None):
     _sanitize_saved_reasons(run, steps, step_errors, rows, secrets)
     prediction_state = state.get('prediction')
     prediction_ok = isinstance(prediction_state, dict) and not prediction_state.get('error')
-    if rc == 124:
+    if state.get('stop_reason') == 'limit':
+        status = 'limit'
+    elif rc == 124:
         status = 'timeout'
     elif rc == 0 and steps and all(s['status'] == 'DONE' for s in steps) and prediction_ok:
         status = 'completed'
@@ -1171,6 +1249,10 @@ def _parallel_result(run, rc=None, secrets=None):
         'output': getattr(run, 'last_output', '') or '',
         'log': _log_path(state_path),
     }
+    if state.get('merge_verify_cmd') is not None:
+        result['merge_verify_cmd'] = state['merge_verify_cmd']
+    if status == 'limit':
+        result.update(stop_reason='limit', limit_reason=state.get('limit_reason', ''), finished=False)
     return result
 
 
@@ -1194,8 +1276,10 @@ def _parallel_dry_result(run):
             'no_commit': bool(step.get('no_commit', True)),
             'env_keys': sorted(env) if isinstance(env, dict) else [],
         })
+        if step.get('review'):
+            steps[-1].update(review=True, review_provider=step['review_provider'])
     state_path = getattr(run, 'state_path', '')
-    return {
+    result = {
         'run_id': getattr(run, 'run_id', ''),
         'state': _path_str(state_path),
         'state_path': _path_str(state_path),
@@ -1210,6 +1294,9 @@ def _parallel_dry_result(run):
         'dry_run': True,
         'steps': steps,
     }
+    if run.state.get('merge_verify_cmd') is not None:
+        result['merge_verify_cmd'] = run.state['merge_verify_cmd']
+    return result
 
 
 def run_parallel(plan, state, run_id=None, max_parallel=None, timeout=None, *,
@@ -1350,7 +1437,7 @@ def _merge_result(raw, state, prior_merged=None):
         'commits': [raw['commit_sha']] if raw.get('commit_sha') else [],
         'paths': _changed_paths(steps),
         'refusals': [],
-        'error': '',
+        'error': raw.get('error', ''),
     })
     return result
 
@@ -1447,7 +1534,7 @@ def _require_run_id(run_id, strict):
 
 
 def merge(state, *, approve=False, commit=False, step_ids=None, legacy=False, home=None,
-          env=None):
+          env=None, _require_preview=False):
     from . import parallel_run, worktrees as wt
     from .platform_compat import atomic_write_json
     _require_bool('approve', approve)
@@ -1466,17 +1553,31 @@ def merge(state, *, approve=False, commit=False, step_ids=None, legacy=False, ho
         with parallel_run._parallel_lock(state):
             state_path, loaded = parallel_run._load_parallel_state(state)
             prior_merged = list(loaded.get('merged_steps') or [])
+            process_env = None
+            if loaded.get('merge_verify_cmd') is not None:
+                process_env = _api_overlay(home, call_env)
+                call_secrets = _secrets(os.environ, call_env)
             try:
                 _, selected = wt._selection(loaded, step_ids, merging=True)
             except Exception:
                 selected = None
             try:
+                for item in selected or []:
+                    sid = item['step_id']
+                    row = loaded.get('steps', {}).get(sid, {})
+                    if row.get('review_required') and (row.get('review_status') != 'pass'
+                                                       or not row.get('verify_sha256')):
+                        raise wt.WorktreeError(f'Only verified steps with a passed review can be merged: {sid}')
                 raw = wt.merge_worktrees(
                     Path(loaded['repo_root']), loaded, approve=approve, commit=commit,
                     step_ids=step_ids, save=lambda: atomic_write_json(state_path, loaded),
-                    home=core_home,
+                    **({'require_preview': True} if approve and _require_preview else {}),
+                    **_opts(core_home, process_env),
                 )
             except wt.WorktreeError as exc:
+                if (approve and _require_preview and 'NEXT:' not in str(exc)
+                        and loaded.get('merged_steps', []) == prior_merged):
+                    exc.args = (f'{exc}. {wt.preview_next("merge")}',)
                 result = _merge_failure_result(
                     loaded, approve, str(exc), selected=selected,
                     prior_merged=prior_merged, exc=exc, step_ids=step_ids)
@@ -1510,13 +1611,22 @@ def merge(state, *, approve=False, commit=False, step_ids=None, legacy=False, ho
         raw.pop('_fresh_has_conflicts', None)
         if '_combined_has_conflicts' in raw:
             raw['has_conflicts'] = raw.pop('_combined_has_conflicts')
-        return _redact_result(raw, call_secrets) if call_secrets else raw
-    result = _merge_result(raw, loaded, prior_merged)
-    result['state'] = _path_str(state_path)
-    result['state_path'] = _path_str(state_path)
+        result = raw
+    else:
+        result = _merge_result(raw, loaded, prior_merged)
+        result['state'] = _path_str(state_path)
+        result['state_path'] = _path_str(state_path)
     if call_secrets:
         result = _redact_result(result, call_secrets)
+    output = result.get('merge_verify_output')
+    if output:
+        preview = engine._one_line(output[:200])
+        result['error'] += ' Output: ' + preview + ('...' if len(output) > 200 else '')
+    if legacy:
+        return result
     if isinstance(result, dict) and result.get('ok') is False:
+        if result.get('merge_verify_rc') == 124:
+            raise ApiTimeoutError(result['error'], result=result)
         raise LiteOrcheError(result.get('error') or 'merge failed', code='failed',
                              exit_code=1, result=result)
     return result
@@ -1581,7 +1691,7 @@ def _clean_result(raw, state, targets, approved, message='', prior_cleaned=None)
 
 
 def clean(state, *, approve=False, force=False, step_ids=None, legacy=False, home=None,
-          env=None):
+          env=None, _require_preview=False):
     from . import parallel_run, worktrees as wt
     from .platform_compat import atomic_write_json
     _require_bool('approve', approve)
@@ -1605,14 +1715,16 @@ def clean(state, *, approve=False, force=False, step_ids=None, legacy=False, hom
             else:
                 try:
                     _, selected = wt._selection(loaded, step_ids)
-                except wt.WorktreeError:
+                except wt.WorktreeError as exc:
                     selected = []
+                    if approve and _require_preview:
+                        raise wt.WorktreeError(f'{exc}. {wt.preview_next("clean")}') from exc
                     raise
                 try:
                     raw = wt.clean_worktrees(
                         Path(loaded['repo_root']), loaded, approve=approve, force=force,
                         step_ids=step_ids, save=lambda: atomic_write_json(state_path, loaded),
-                        home=core_home,
+                        home=core_home, **({'require_preview': True} if approve and _require_preview else {}),
                     )
                 except wt.WorktreeError as exc:
                     result = _clean_result(

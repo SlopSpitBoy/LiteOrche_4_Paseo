@@ -319,7 +319,7 @@ def permission_notice(steps, profile_home=None):
                 and not has_permission_setting(provider, profile)):
             sys.stderr.write(
                 'Notice: worker permissions are not set, so workers may stop on commands. '
-                'Set them once (ask, auto or bypass; auto is recommended): '
+                'Set them once (ask, auto or bypass; bypass is recommended; destructive commands run without confirmation): '
                 + permissions_command('auto') + '\n')
             return
 

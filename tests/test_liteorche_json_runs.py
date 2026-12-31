@@ -122,7 +122,8 @@ class RunJsonTests(JsonRunsTestBase):
             with self.subTest(name=name):
                 handler = self.mock(api, name, return_value={'ok': True})
                 self.invoke(name, state, '--step', 's1', '--json')
-                handler.assert_called_once_with(state, approve=False, step_ids=['s1'], **{flag: False})
+                handler.assert_called_once_with(state, approve=False, step_ids=['s1'],
+                                                _require_preview=True, **{flag: False})
 
     def test_run_dry_run_data_and_secret_omission(self):
         repo = self.root
@@ -735,6 +736,7 @@ class MergeCleanJsonTests(JsonRunsTestBase):
 
         state2, worktrees2 = self.predicted(repo, {'s1': {}, 's2': {}}, 'run-4')
         path2 = self.state_file(state2, 'state2.json')
+        self.invoke('clean', '--state', path2, '--json')
         original = wt._git
 
         def fail_second(root, *args, **kwargs):
@@ -751,6 +753,7 @@ class MergeCleanJsonTests(JsonRunsTestBase):
         self.assertEqual(outcomes, {'s1': 'cleaned', 's2': 'refused'})
         self.assertEqual(json.loads(path2.read_text())['cleaned_steps'], ['s1'])
 
+        self.invoke('clean', '--state', path2, '--json')
         data, _ = self.invoke('clean', '--state', path2, '--approve', '--json')
         self.assertEqual(data['result']['cleaned_steps'], ['s2'])
         self.assertFalse(Path(worktrees2[1]['path']).exists())
@@ -832,6 +835,7 @@ class MergeCleanJsonTests(JsonRunsTestBase):
             repo, {'s1': {}, 's2': {}, 's3': {}}, 'run-clean-partial-prior')
         state2['cleaned_steps'] = ['s1']
         path2 = self.state_file(state2, 'clean_partial_prior.json')
+        self.invoke('clean', '--state', path2, '--json')
         original = wt._git
 
         def fail_third(root, *args, **kwargs):
@@ -855,12 +859,14 @@ class MergeCleanJsonTests(JsonRunsTestBase):
             repo, {'s1': {'a.txt': 'one\n'}, 's2': {'b.txt': 'two\n'}, 's3': {}},
             'run-merge-fail')
         path = self.state_file(state, 'merge_fail.json')
+        self.invoke('merge', '--state', path, '--step', 's1', '--json')
         data, _ = self.invoke('merge', '--state', path, '--step', 's1',
                               '--approve', '--json')
         self.assertEqual(data['result']['merged_steps'], ['s1'])
         self.assertEqual(data['result']['already_merged_steps'], [])
 
         (Path(worktrees[1]['path']) / 'b.txt').write_text('drifted\n', encoding='utf-8')
+        self.invoke('merge', '--state', path, '--step', 's2', '--json')
         data, _ = self.invoke('merge', '--state', path, '--step', 's2',
                               '--approve', '--json', code=2)
         result = data['result']
@@ -873,11 +879,53 @@ class MergeCleanJsonTests(JsonRunsTestBase):
         self.assertEqual(result['worktrees'][0]['outcome'], 'refused')
         self.assertTrue(result['refusals'])
 
+    def test_merge_verify_failure_returns_full_redacted_output_without_text_log(self):
+        repo = self.repo()
+        state, _ = self.predicted(repo, {'s1': {'a.txt': 'one\n'}})
+        state['merge_verify_cmd'] = ['check']
+        path = self.state_file(state)
+        self.invoke('merge', '--state', path, '--json')
+        secret = 'fake-merge-token'
+        output = 'check failed: ' + secret + '\n' + 'x' * 500 + ' end of output'
+        with patch.dict(os.environ, API_TOKEN=secret), \
+                patch.object(orch, 'run_verify', return_value=(7, output)):
+            data, err = self.invoke('merge', '--state', path, '--approve', '--json', code=1)
+        self.assertFalse(list(self.root.glob('*.log')))
+        self.assertNotIn(secret, json.dumps(data) + err)
+        self.assertEqual(data['result']['merge_verify_output'], output.replace(secret, '[REDACTED]'))
+        self.assertIn('check failed: [REDACTED]', data['error']['message'])
+        self.assertNotIn('end of output', data['error']['message'])
+
+    def test_merge_verification_timeout_reports_applied_steps_without_committing(self):
+        repo = self.repo()
+        state, _ = self.predicted(repo, {'s1': {'a.txt': 'one\n'}})
+        state['merge_verify_cmd'] = [sys.executable, '-c', 'import time; time.sleep(10)']
+        state['merge_verify_timeout'] = 1
+        path = self.state_file(state)
+        data, _ = self.invoke('merge', '--state', path, '--json')
+        self.assertEqual(data['result']['merge_verify_cmd'], state['merge_verify_cmd'])
+        self.assertNotIn('merge_verify_rc', data['result'])
+        data, _ = self.invoke('merge', '--state', path, '--approve', '--commit', '--json', code=124)
+        self.assertEqual(data['error']['code'], 'timeout')
+        self.assertIn('Next:', data['error']['message'])
+        result = data['result']
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['merged_steps'], ['s1'])
+        self.assertEqual(result['commits'], [])
+        self.assertEqual(result['merge_verify_rc'], 124)
+        self.assertFalse(result['merge_verified'])
+        self.assertEqual(self.head(repo), state['base_sha'])
+        self.assertEqual((repo / 'a.txt').read_text(), 'one\n')
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['merge_verify_rc'], 124)
+        self.assertEqual(saved['merged_steps'], ['s1'])
+
     def test_merge_commit_failure_reports_this_call_merged(self):
         repo = self.repo()
         state, _ = self.predicted(repo, {'s1': {'a.txt': 'one\n'}},
                                   'run-commit-fail')
         path = self.state_file(state, 'commit_fail.json')
+        self.invoke('merge', '--state', path, '--json')
         original = wt._git
 
         def fail_commit(root, *args, **kwargs):

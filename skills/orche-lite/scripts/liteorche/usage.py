@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .platform_compat import resolve_safe_executable
+from .platform_compat import clean_env, resolve_safe_executable
 from .profiles import default_home, load_usage_probes
 
 LEDGER_DIRNAME = "usage"
@@ -792,6 +792,158 @@ def read_claude_local_quota(claude_home=None):
         return error('invalid response')
 
 
+# The agy and grok schemas follow Paseo's Apache 2.0 usage sources.
+def read_agy_local_quota(agy_home=None, timeout=15, env=None):
+    def error(reason):
+        return [_probe_error('agy-local', reason, provider='agy')]
+
+    if agy_home is not None and not Path(agy_home).is_dir():
+        return []
+    try:
+        exe = resolve_safe_executable('agy', env=env)
+        if not exe:
+            return []
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
+        child_env = clean_env(env)
+        if agy_home is not None:
+            child_env = {**child_env, 'ANTIGRAVITY_HOME': str(Path(agy_home))}
+        result = subprocess.run([exe, 'usage', '--json'], capture_output=True, text=True,
+                                encoding='utf-8', errors='replace',
+                                timeout=min(timeout, 15), check=False, env=child_env,
+                                creationflags=flags)
+    except FileNotFoundError:
+        return []
+    except subprocess.TimeoutExpired:
+        return error('timeout')
+    except (OSError, ValueError):
+        return error('request failed')
+    try:
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            return error('invalid response')
+        if any(re.search(r'GEMINI_API_KEY|api key', str(payload.get(key)), re.I)
+               for key in ('error', 'response')):
+            return []
+        if result.returncode or payload.get('status') != 'SUCCESS':
+            return error('request failed')
+        groups = payload.get('command', {}).get('data', {}).get('groups', [])
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return error('invalid response')
+    if not isinstance(groups, list):
+        return error('invalid response')
+    entries = []
+    for group in groups:
+        buckets = group.get('buckets', []) if isinstance(group, dict) else []
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict) or bucket.get('disabled') is True:
+                continue
+            frac = bucket.get('remaining_fraction')
+            if type(frac) not in (int, float) or not 0 <= frac <= 1:
+                continue
+            reset = None
+            raw = bucket.get('reset_time')
+            if raw not in (None, ''):
+                ts = _parse_ts(raw)
+                if ts is None or isinstance(raw, bool):
+                    continue
+                if ts.timestamp() > 0:
+                    reset = _format_ts(ts)
+            label = next((value for value in (bucket.get('id'), bucket.get('window'), bucket.get('name'))
+                          if isinstance(value, str) and value.strip()), None)
+            remaining = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+            entries.append(dict(name='agy-local', status='ok', provider='agy', label=label,
+                                remaining_percent=remaining, reset_at=reset))
+    return entries
+
+
+def _grok_token(grok_home, env):
+    if grok_home is None:
+        for source in (env or {}, os.environ):
+            token = source.get('GROK_API_KEY') or source.get('GROK_TOKEN')
+            if token:
+                return token
+        grok_home = Path.home() / '.grok'
+    auth = json.loads((Path(grok_home) / 'auth.json').read_bytes())
+    token = auth.get('access_token')
+    if isinstance(token, str) and token:
+        return token
+    for name in sorted(auth, key=lambda key: not key.startswith('https://auth.x.ai::')):
+        item = auth[name]
+        if isinstance(item, dict) and isinstance(item.get('key'), str) and item['key']:
+            return item['key']
+    return None
+
+
+def read_grok_local_quota(grok_home=None, timeout=15, env=None):
+    def error(reason):
+        return [_probe_error('grok-local', reason, provider='grok')]
+
+    def numeric(value):
+        return type(value) in (int, float) and -float('inf') < value < float('inf')
+
+    try:
+        token = _grok_token(grok_home, env)
+        if not isinstance(token, str) or not re.fullmatch(r'[!-~]+', token):
+            return error('invalid credentials')
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return error('invalid credentials')
+
+    try:
+        conn = http.client.HTTPSConnection('cli-chat-proxy.grok.com', timeout=min(timeout, 15))
+        conn.set_debuglevel(0)
+        try:
+            conn.request('GET', '/v1/billing?format=credits', headers={
+                'Authorization': 'Bearer ' + token, 'X-XAI-Token-Auth': 'xai-grok-cli',
+                'Accept': 'application/json'})
+            response = conn.getresponse()
+            if response.status != 200:
+                return error('HTTP %d' % response.status)
+            body = response.read(65537)
+        finally:
+            conn.close()
+    except (TimeoutError, socket.timeout):
+        return error('timeout')
+    except Exception:
+        return error('request failed')
+
+    try:
+        if len(body) > 65536:
+            return error('response too large')
+        payload = json.loads(body)
+        config = payload.get('config')
+        used_pct = config.get('creditUsagePercent')
+        if not numeric(used_pct) or not 0 <= used_pct <= 100:
+            limit = config.get('monthlyLimit', {}).get('val')
+            spent = config.get('used')
+            used = spent.get('val') if isinstance(spent, dict) else None
+            if not numeric(used):
+                used = payload.get('usage', {}).get('creditUsage')
+            if not numeric(limit) or limit <= 0 or not numeric(used):
+                return error('invalid response')
+            used_pct = used / limit * 100
+            if not numeric(used_pct):
+                return error('invalid response')
+        remaining = round(max(0.0, min(100.0, 100.0 - float(used_pct))), 1)
+        period = config.get('currentPeriod') or {}
+        label = {'USAGE_PERIOD_TYPE_WEEKLY': 'weekly',
+                 'USAGE_PERIOD_TYPE_MONTHLY': 'monthly'}.get(period.get('type'), 'current')
+        reset = period.get('end')
+        if reset in (None, ''):
+            reset = None
+        elif not isinstance(reset, str) or _parse_ts(reset) is None:
+            return error('invalid response')
+        else:
+            reset = _format_ts(reset)
+        return [dict(name='grok-local', status='ok', provider='grok', label=label,
+                     remaining_percent=remaining, reset_at=reset)]
+    except Exception:
+        return error('invalid response')
+
+
 def _matches_quota_provider(entry, provider, strict):
     if entry.get('provider'):
         return entry['provider'] == provider
@@ -819,7 +971,7 @@ def check_quota(entries, provider, maximum=None):
     for entry in entries:
         if not _matches_quota_provider(entry, provider, maximum is not None):
             continue
-        builtin = provider in ('claude', 'codex') and entry.get('name') == provider + '-local'
+        builtin = provider in ('claude', 'codex', 'agy', 'grok') and entry.get('name') == provider + '-local'
         if entry.get('status') != 'ok':
             detail = str(entry.get('error', ''))
             if not re.fullmatch(r'HTTP [0-9]{3}|timeout|invalid credentials|invalid response|'
@@ -843,7 +995,7 @@ def check_quota(entries, provider, maximum=None):
         label = str(entry.get('label') or '').lower()
         limit = maximum
         if limit is None:
-            if label in ('weekly', '7d', 'seven_day', 'secondary'):
+            if label in ('weekly', '7d', 'seven_day', 'secondary') or label.endswith(('-weekly', ' weekly')):
                 limit = 95 if reset and reset - now <= timedelta(hours=24) else 90
             else:
                 limit = 90
@@ -871,7 +1023,9 @@ def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, st
         results = run_usage_probes(probes_config, timeout=timeout, env=env)
     if include_builtin:
         for provider, reader in (('codex', read_codex_local_quota),
-                                 ('claude', read_claude_local_quota)):
+                                 ('claude', read_claude_local_quota),
+                                 ('agy', read_agy_local_quota),
+                                 ('grok', read_grok_local_quota)):
             matching = [r for r in results if _matches_quota_provider(r, provider, strict)]
             if strict:
                 now = _utcnow()
@@ -885,10 +1039,11 @@ def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, st
                                        _quota_data_issue(r, _parse_ts(r.get('reset_at')), now)
                                        for r in matching))):
                 try:
+                    options = {'env': env, 'timeout': timeout} if provider in ('agy', 'grok') else {}
                     if home is not None:
-                        results.extend(reader(Path(home) / ('.' + provider)))
+                        results.extend(reader(Path(home) / ('.' + provider), **options))
                     else:
-                        results.extend(reader())
+                        results.extend(reader(**options))
                 except Exception:
                     results.append(_probe_error(provider + '-local', 'invalid response', provider=provider))
     return results

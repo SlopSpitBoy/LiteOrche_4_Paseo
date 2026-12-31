@@ -148,6 +148,14 @@ class JsonCliTests(unittest.TestCase):
         self.assertEqual(result, {'delivery': 'queued'})
         steer.assert_called_once_with(state, 'new instruction', None)
 
+    def test_steer_replace_flag(self):
+        state = self.root / 'state.json'
+        steer = self.mock(cli.steer, 'request_steer', return_value={'delivery': 'queued'})
+        result = self.invoke('steer', str(state), '-m', 'new instruction', '--replace',
+                             '--json')['result']
+        self.assertEqual(result, {'delivery': 'queued'})
+        steer.assert_called_once_with(state, 'new instruction', None, replace=True)
+
     def test_inspect_and_wait_states(self):
         self.worker(cli.rt.COMPLETED)
         for command in ('inspect', 'wait'):

@@ -55,11 +55,32 @@ class ProfileTests(unittest.TestCase):
         _write_json(self.project / '.liteorche.json', {'settings': {'fix_cycles': 1}})
         with self.assertRaises(profiles_mod.ProfileSecurityError):
             profiles_mod.load_profiles(home=self.home, project_dir=self.project)
-        for key, limit in [('fix_cycles', 5), ('debate_rounds', 3)]:
-            for value in (0, limit + 1, True, 2.0, '2', None):
+        for key, mode in [('fix_cycles', 'until-pass'), ('debate_rounds', 'until-agreed')]:
+            for value in (12, mode):
+                _write_json(self.home / 'profiles.json', {'settings': {key: value}})
+                self.assertEqual(profiles_mod.load_setting(key, self.home), value)
+            for value in (0, 'unknown', True, False, 2.0, '2', None):
                 _write_json(self.home / 'profiles.json', {'settings': {key: value}})
                 with self.assertRaisesRegex(profiles_mod.ProfileError, key):
                     profiles_mod.load_setting(key, self.home)
+
+    def test_parallel_setting_rejects_invalid_values(self):
+        for value in ('always', 'AUTO', '', True, 1, None, [], {}):
+            with self.subTest(value=value):
+                _write_json(self.home / 'profiles.json', {'settings': {'parallel': value}})
+                with self.assertRaisesRegex(profiles_mod.ProfileError, 'parallel.*auto, prefer, ask, off'):
+                    profiles_mod.load_setting('parallel', self.home)
+
+    def test_briefing_setting_rejects_invalid_values(self):
+        self.assertEqual(profiles_mod.load_setting('briefing', self.home), 'show')
+        for value in ('show', 'confirm', 'off'):
+            _write_json(self.home / 'profiles.json', {'settings': {'briefing': value}})
+            self.assertEqual(profiles_mod.load_setting('briefing', self.home), value)
+        for value in ('on', 'SHOW', '', True, 1, None, [], {}):
+            with self.subTest(value=value):
+                _write_json(self.home / 'profiles.json', {'settings': {'briefing': value}})
+                with self.assertRaisesRegex(profiles_mod.ProfileError, 'briefing.*show, confirm, off'):
+                    profiles_mod.load_setting('briefing', self.home)
 
     def test_local_profile_cannot_shadow_inline_spec(self):
         for name in ('claude/sonnet', 'codex:o3', 'pi/vendor/model'):
@@ -582,6 +603,174 @@ class UsageProbeTests(unittest.TestCase):
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
 
+    def test_agy_isolation_and_missing_cli(self):
+        with patch.object(usage_mod, 'resolve_safe_executable', side_effect=FileNotFoundError) as resolve, \
+                patch.object(usage_mod.subprocess, 'run') as run:
+            self.assertEqual(usage_mod.read_agy_local_quota(self.home / '.agy'), [])
+            resolve.assert_not_called()
+            self.assertEqual(usage_mod.read_agy_local_quota(), [])
+            resolve.assert_called_once_with('agy', env=None)
+            run.assert_not_called()
+
+    @patch.object(usage_mod, 'resolve_safe_executable', return_value='safe-agy')
+    @patch.object(usage_mod.subprocess, 'run')
+    def test_agy_buckets_and_invocation(self, run, resolve):
+        invalid = [dict(remaining_fraction=v) for v in
+                   (None, True, '1', -0.1, 1.1, float('nan'), float('inf'))]
+        invalid.extend([{}, dict(disabled=True, remaining_fraction=1),
+                        dict(reset_time='bad', remaining_fraction=0)])
+        groups = [{'buckets': invalid + [dict(id='model-weekly', window='other', remaining_fraction=.1234,
+                                              reset_time='2030-01-01T01:00:00+01:00')]},
+                  {'buckets': [dict(id='', window='short', remaining_fraction=1,
+                                    reset_time='1970-01-01T00:00:00Z'),
+                               dict(id=4, name='other', remaining_fraction=0)]}]
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps(dict(status='SUCCESS', command=dict(data=dict(groups=groups))))
+        env = {'CUSTOM': 'value'}
+        agy_home = self.home / '.agy'
+        agy_home.mkdir()
+        cleaned = {'SAFE': '1', 'ANTIGRAVITY_HOME': 'inherited'}
+        with patch.object(usage_mod, 'clean_env', return_value=cleaned) as clean, \
+                patch.object(sys, 'platform', 'win32'), \
+                patch.object(usage_mod.subprocess, 'CREATE_NO_WINDOW', 123, create=True):
+            entries = usage_mod.read_agy_local_quota(agy_home, timeout=30, env=env)
+        resolve.assert_called_once_with('agy', env=env)
+        clean.assert_called_once_with(env)
+        run.assert_called_once_with(['safe-agy', 'usage', '--json'], capture_output=True, text=True,
+                                    encoding='utf-8', errors='replace', check=False, timeout=15,
+                                    env={'SAFE': '1', 'ANTIGRAVITY_HOME': str(agy_home)}, creationflags=123)
+        base = dict(name='agy-local', provider='agy', status='ok', reset_at=None)
+        self.assertEqual(entries, [dict(base, label='model-weekly', remaining_percent=12.3,
+                                        reset_at='2030-01-01T00:00:00Z'),
+                                   dict(base, label='short', remaining_percent=100),
+                                   dict(base, label='other', remaining_percent=0)])
+        for groups in ([], [{'buckets': invalid}]):
+            run.return_value.stdout = json.dumps(dict(status='SUCCESS', command=dict(data=dict(groups=groups))))
+            self.assertEqual(usage_mod.read_agy_local_quota(), [])
+
+    @patch.object(usage_mod, 'resolve_safe_executable', return_value='safe-agy')
+    @patch.object(usage_mod.subprocess, 'run')
+    def test_agy_api_keys_and_private_errors(self, run, resolve):
+        run.return_value.stderr = 'secret'
+        for code, output in ((1, '{"error":"Gemini_API_Key"}'), (0, '{"response":"API KEY login"}')):
+            run.return_value.returncode = code
+            run.return_value.stdout = output
+            self.assertEqual(usage_mod.read_agy_local_quota(), [])
+        for code, output in ((0, 'secret'), (0, '[]'), (1, '{"status":"SUCCESS"}'),
+                             (0, '{"status":"ERROR","error":"secret"}')):
+            run.return_value.returncode = code
+            run.return_value.stdout = output
+            entry, = usage_mod.read_agy_local_quota()
+            self.assertEqual((entry['status'], entry['provider']), ('error', 'agy'))
+            self.assertNotIn('secret', str(entry))
+        run.side_effect = usage_mod.subprocess.TimeoutExpired('secret', 2)
+        self.assertEqual(usage_mod.read_agy_local_quota(timeout=2),
+                         [usage_mod._probe_error('agy-local', 'timeout', provider='agy')])
+        self.assertEqual(run.call_args.kwargs['timeout'], 2)
+
+    @patch.object(usage_mod.http.client, 'HTTPSConnection')
+    def test_grok_token_sources_and_isolation(self, connect):
+        conn = connect.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"config":{"creditUsagePercent":10}}'
+        auth = self.home / '.grok' / 'auth.json'
+        nested = {'other': {'key': 'fallback'}, 'https://auth.x.ai::account': {'key': 'preferred'}}
+        _write_json(auth, nested)
+        with patch.object(Path, 'home', return_value=self.home), patch.dict(os.environ, {}, clear=True):
+            for data, expected in (({'other': nested['other']}, 'fallback'), (nested, 'preferred'),
+                                   (dict(nested, access_token='top'), 'top')):
+                _write_json(auth, data)
+                usage_mod.read_grok_local_quota()
+                self.assertEqual(conn.request.call_args.kwargs['headers']['Authorization'], 'Bearer ' + expected)
+            os.environ['GROK_API_KEY'] = 'process'
+            env = {'GROK_TOKEN': 'explicit'}
+            for home, overrides, expected in ((None, {}, 'process'), (None, env, 'explicit'),
+                                              (auth.parent, env, 'top')):
+                usage_mod.read_grok_local_quota(home, env=overrides)
+                self.assertEqual(conn.request.call_args.kwargs['headers']['Authorization'], 'Bearer ' + expected)
+            connect.reset_mock()
+            self.assertEqual(usage_mod.read_grok_local_quota(self.home, env=env), [])
+            for bad in ('secret\nheader', 'secret token', 'é', '', True):
+                _write_json(auth, dict(access_token=bad))
+                self.assertEqual(usage_mod.read_grok_local_quota(auth.parent, env=env),
+                                 [usage_mod._probe_error('grok-local', 'invalid credentials', provider='grok')])
+            connect.assert_not_called()
+
+    @patch.object(usage_mod.http.client, 'HTTPSConnection')
+    def test_grok_billing_request_and_periods(self, connect):
+        conn = connect.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        period = dict(type='USAGE_PERIOD_TYPE_WEEKLY', end='2030-01-01T01:00:00+01:00')
+        config = dict(creditUsagePercent=12.34, monthlyLimit={'val': 8}, used={'val': 2}, currentPeriod=period)
+        env = {'GROK_API_KEY': 'secret'}
+        response.read.return_value = json.dumps(dict(config=config)).encode()
+        self.assertEqual(usage_mod.read_grok_local_quota(timeout=30, env=env), [dict(
+            name='grok-local', status='ok', provider='grok', remaining_percent=87.7,
+            label='weekly', reset_at='2030-01-01T00:00:00Z')])
+        connect.assert_called_once_with('cli-chat-proxy.grok.com', timeout=15)
+        conn.request.assert_called_once_with('GET', '/v1/billing?format=credits', headers={
+            'Authorization': 'Bearer secret', 'X-XAI-Token-Auth': 'xai-grok-cli', 'Accept': 'application/json'})
+        response.read.assert_called_once_with(65537)
+        conn.close.assert_called_once_with()
+        config['creditUsagePercent'] = True
+        config['currentPeriod'] = dict(type='USAGE_PERIOD_TYPE_MONTHLY', end='')
+        response.read.return_value = json.dumps(dict(config=config)).encode()
+        entry, = usage_mod.read_grok_local_quota(env=env)
+        self.assertEqual((entry['label'], entry['remaining_percent'], entry['reset_at']), ('monthly', 75, None))
+        for used, left in ((0, 100), (3, 62.5), (10, 0)):
+            payload = dict(config=dict(monthlyLimit={'val': 8}), usage=dict(creditUsage=used))
+            response.read.return_value = json.dumps(payload).encode()
+            entry, = usage_mod.read_grok_local_quota(env=env)
+            self.assertEqual((entry['label'], entry['remaining_percent']), ('current', left))
+
+    @patch.object(usage_mod.http.client, 'HTTPSConnection')
+    def test_grok_failures_never_expose_token_or_follow_redirects(self, connect):
+        conn = connect.return_value
+        response = conn.getresponse.return_value
+
+        def check(reason):
+            conn.reset_mock()
+            self.assertEqual(usage_mod.read_grok_local_quota(timeout=2, env={'GROK_TOKEN': 'secret'}),
+                             [usage_mod._probe_error('grok-local', reason, provider='grok')])
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+
+        for status in (302, 401, 503):
+            response.status = status
+            check('HTTP %d' % status)
+            response.read.assert_not_called()
+        response.status = 200
+        response.read.return_value = b'x' * 65537
+        check('response too large')
+        response.read.return_value = b'secret'
+        check('invalid response')
+        bad = [dict(creditUsagePercent=v) for v in (True, -1, 101, '1', float('inf'), float('nan'))]
+        bad.extend([None, {}, dict(monthlyLimit={'val': 0}, used={'val': 2}),
+                    dict(monthlyLimit={'val': 1}, used={'val': False}),
+                    dict(creditUsagePercent=0, currentPeriod={'end': 'bad'})])
+        for config in bad:
+            response.read.return_value = json.dumps(dict(config=config)).encode()
+            check('invalid response')
+        conn.request.side_effect = TimeoutError('secret')
+        check('timeout')
+        conn.request.side_effect = OSError('secret')
+        check('request failed')
+        connect.assert_called_with('cli-chat-proxy.grok.com', timeout=2)
+
+    def test_weekly_suffix_thresholds(self):
+        now = datetime.now(timezone.utc)
+        with patch.object(usage_mod, '_utcnow', return_value=now):
+            for label in ('model-weekly', 'Model Weekly', 'biweekly', 'weekly-short'):
+                entry = dict(provider='agy', status='ok', label=label, remaining_percent=9,
+                             reset_at=(now + timedelta(hours=24)).isoformat())
+                stop, _ = usage_mod.check_quota([entry], 'agy')
+                self.assertEqual(bool(stop), label in ('biweekly', 'weekly-short'))
+                self.assertTrue(usage_mod.check_quota([dict(entry, remaining_percent=5)], 'agy')[0])
+                entry['reset_at'] = (now + timedelta(hours=25)).isoformat()
+                self.assertIn('limit 90%', usage_mod.check_quota([entry], 'agy')[0])
+
     def test_claude_fallback_and_safe_errors(self):
         directory = self.home / '.claude'
         directory.mkdir()
@@ -618,14 +807,33 @@ class UsageProbeTests(unittest.TestCase):
             self.assertEqual(result[0]['error'], 'timeout')
             self.assertNotIn(secret, str(result))
 
+    def test_agy_and_grok_receive_probe_env_and_timeout(self):
+        env = {'PATH': 'custom', 'GROK_TOKEN': 'test-token'}
+        for home in (None, self.home):
+            with self.subTest(home=home), \
+                    patch.object(usage_mod, 'load_usage_probes', return_value=[]), \
+                    patch.object(usage_mod, 'run_usage_probes', return_value=[]), \
+                    patch.object(usage_mod, 'read_codex_local_quota', return_value=[]), \
+                    patch.object(usage_mod, 'read_claude_local_quota', return_value=[]), \
+                    patch.object(usage_mod, 'read_agy_local_quota', return_value=[]) as agy, \
+                    patch.object(usage_mod, 'read_grok_local_quota', return_value=[]) as grok:
+                usage_mod.load_and_run_usage_probes(home=home, env=env, timeout=7)
+                for reader, directory in ((agy, '.agy'), (grok, '.grok')):
+                    args = () if home is None else (home / directory,)
+                    reader.assert_called_once_with(*args, env=env, timeout=7)
+
     def test_relocated_state_keeps_provider_defaults_and_working_fallback(self):
         failed = dict(provider='claude', status='error', error='timeout')
         good = dict(name='claude-local', provider='claude', status='ok', label='5h', remaining_percent=50)
         with patch.dict(os.environ, LITEORCHE_HOME=str(self.home)), \
                 patch.object(usage_mod, 'run_usage_probes', return_value=[failed]), \
                 patch.object(usage_mod, 'read_codex_local_quota', return_value=[]) as codex, \
+                patch.object(usage_mod, 'read_agy_local_quota', return_value=[]) as agy, \
+                patch.object(usage_mod, 'read_grok_local_quota', return_value=[]) as grok, \
                 patch.object(usage_mod, 'read_claude_local_quota', return_value=[good]) as claude:
             entries = usage_mod.load_and_run_usage_probes()
+            agy.assert_called_once_with(env=None, timeout=15)
+            grok.assert_called_once_with(env=None, timeout=15)
             codex.assert_called_once_with()
             claude.assert_called_once_with()
         self.assertFalse(usage_mod.check_quota(entries, 'claude', 90)[0])

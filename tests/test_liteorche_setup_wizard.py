@@ -1,0 +1,409 @@
+"""Exercise chat turns against isolated on-disk wizard progress and settings."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+try:
+    from liteorche import cli, pi_wake, profiles, setup_wizard as wizard
+    from liteorche.wizard_text import render_screen
+finally:
+    sys.path.pop(0)
+
+
+class ChatSetupTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.config = self.home / profiles.GLOBAL_FILENAME
+        self.pending = self.home / wizard.PENDING
+        self.catalog = {'claude': ['opus', 'sonnet', 'haiku'], 'codex': ['gpt-6.3-astra']}
+        self.tools = set(self.catalog)
+        self.mock(patch.dict(os.environ, LITEORCHE_HOME=str(self.home), PI_CODING_AGENT='',
+                             PI_CODING_AGENT_DIR=str(self.root / 'pi'), LITEORCHE_WORKER=''))
+        self.mock(patch.object(cli, 'detect_cli', side_effect=lambda name: name if name in self.tools else None))
+        self.scan = self.mock(patch.object(cli, 'scan_cli_models', side_effect=lambda: self.catalog))
+        self.ensure = self.mock(patch.object(cli, 'ensure_orche_command', return_value=True))
+        self.mock(patch.object(cli, '_orche_command_available', return_value=True))
+
+    def mock(self, target):
+        self.addCleanup(target.stop)
+        return target.start()
+
+    def call(self, *args, code=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            result = cli.main(list(args))
+        self.error = err.getvalue()
+        self.assertEqual(result, code, (args, self.error))
+        return out.getvalue()
+
+    def start(self, mode='auto', lang='ko'):
+        return self.call('setup', mode, '--lang', lang)
+
+    def answer(self, value, code=0):
+        return self.call('setup', '--answer', value, code=code)
+
+    def existing(self, **extra):
+        doc = dict(profiles={}, permissions='ask')
+        doc.update(extra)
+        self.config.write_text(json.dumps(doc), encoding='utf-8')
+
+    def doc(self):
+        return json.loads(self.config.read_text(encoding='utf-8'))
+
+    def state(self):
+        return json.loads(self.pending.read_text(encoding='utf-8'))
+
+    def screen(self, step, lang='ko', single=False):
+        return render_screen(step, lang, single) + '\n'
+
+    def test_readable_exists_does_not_trust_exists(self):
+        self.assertFalse(cli.readable_exists(self.config))
+        self.existing()
+        with patch.object(Path, 'exists', return_value=False):
+            self.assertTrue(cli.readable_exists(self.config))
+            with patch.object(Path, 'open', side_effect=PermissionError) as opened:
+                with self.assertRaises(PermissionError):
+                    cli.readable_exists(self.config)
+                opened.assert_called_once_with('rb')
+
+    def test_denied_reads_keep_progress_and_profiles(self):
+        self.existing()
+        self.start()
+        before = self.pending.read_bytes(), self.config.read_bytes()
+        original = Path.open
+
+        def guarded(path, mode='r', *args, **kwargs):
+            if path == denied and mode.startswith('r'):
+                raise PermissionError
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, 'open', guarded), patch.object(cli, '_wizard_language', return_value='en'):
+            for denied, label in ((self.pending, 'progress'), (self.config, 'profiles')):
+                if denied == self.config:
+                    self.assertEqual(self.pending.read_bytes(), before[0])
+                    self.pending.unlink()
+                out = self.call('profiles', code=2)
+                self.assertIn(label + " file can't be read", self.error)
+                self.assertEqual('Parallel:' in out, denied == self.pending)
+                for args in [('setup',), ('setup', 'restart'), ('set', '--parallel', 'off'),
+                             ('init', '--permissions', 'ask')]:
+                    self.call(*args, code=2)
+                    self.assertIn(str(denied), self.error)
+                    self.assertNotIn('Traceback', self.error)
+                if denied == self.pending:
+                    self.call('setup', 'cancel', '--lang', 'ko', code=2)
+                    self.assertIn('설정 진행 파일을 읽을 수 없어 멈췄습니다.', self.error)
+                    self.call('wizard', '4-1', code=2)
+                    self.assertIn(str(denied), self.error)
+                else:
+                    self.call('setup', '--lang', 'ko', code=2)
+                    self.assertIn('프로필 파일을 읽을 수 없어 멈췄습니다.', self.error)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(before[1], self.config.read_bytes())
+
+    def test_write_denied_is_actionable(self):
+        self.existing()
+        with patch.object(wizard, 'acquire_lock', side_effect=PermissionError):
+            self.call('setup', '--lang', 'ko', code=2)
+            self.assertIn('샌드박스', self.error)
+        with patch.object(cli, '_wizard_language', return_value='en'), \
+                patch.object(profiles, '_replace_config', side_effect=PermissionError), \
+                patch.object(wizard, 'atomic_write_json', side_effect=PermissionError):
+            for args in [('setup',), ('set', '--parallel', 'off'), ('init', '--permissions', 'ask')]:
+                self.call(*args, code=2)
+                self.assertIn('Write access was blocked.', self.error)
+                self.assertNotIn('Traceback', self.error)
+
+    def test_retry_full_view_preserves_successes_and_role(self):
+        self.existing()
+        self.catalog.update(agy='timed out', pi='scan failed')
+        self.start('change-4')
+        self.answer('1, 2')
+        first = self.answer('1')
+        self.assertNotIn('불러오지 못한', first)
+        self.assertEqual(self.answer('retry'), first)
+        self.scan.assert_called_once_with()
+        text = self.answer(str(len(self.state()['values']) + 1))
+        self.assertIn('- agy: 응답 시간이 초과되었습니다.', text)
+        self.assertIn('- pi: 모델 목록을 읽지 못했습니다.', text)
+        self.assertIn('"다시 확인"', text)
+        before = self.state()
+        self.scan.side_effect = None
+        self.scan.return_value = {'agy': ['model'], 'pi': 'scan failed'}
+        text = self.answer(' 다시 확인 ')
+        self.scan.assert_called_with(only=['agy', 'pi'])
+        self.assertIn('`agy`', text)
+        self.assertNotIn('- agy:', text)
+        after = self.state()
+        for key in ('queue', 'roles', 'all_tools'):
+            self.assertEqual(before[key], after[key])
+        self.assertEqual(after['catalog']['claude'], self.catalog['claude'])
+
+    def test_zero_models_manual_and_retry(self):
+        self.existing()
+        self.catalog = {'claude': 'Authentication required'}
+        text = self.start('4-1', 'en')
+        self.assertIn('After fixing the issue, reply "retry"', text)
+        self.assertEqual(self.answer('1'), cli.manual_prompt('en') + '\n')
+        self.assertEqual(self.answer('back'), text)
+        self.scan.side_effect = None
+        self.scan.return_value = {'claude': ['opus']}
+        self.assertIn('`claude: opus`', self.answer(' ReTrY '))
+        self.scan.assert_called_with(only=['claude'])
+        self.assertEqual(self.state()['queue'][0], '4-1')
+
+    def test_full_chat_gates_and_exact_screens(self):
+        self.assertEqual(self.start(), self.screen('welcome'))
+        self.assertEqual(self.answer('1'), '')
+        self.assertEqual(self.start('help'), self.screen('help'))
+        self.assertEqual(self.start(), self.screen('welcome'))
+        self.scan.assert_not_called()
+        for command in [('init', '--permissions', 'bypass'), ('set', '--parallel', 'off'), ('wizard', 'done')]:
+            self.call(*command, code=2)
+        self.assertEqual(self.answer('시작'), self.screen('1'))
+        self.assertEqual(self.answer('9'), self.screen('1'))
+        self.assertEqual(self.answer('3'), self.screen('2'))
+        self.assertEqual(self.answer('4'), self.screen('3'))
+        text = self.answer('기본값')
+        for step in wizard.ROLES:
+            self.assertEqual(self.state()['queue'][0], step)
+            self.assertTrue(text.startswith(self.screen(step).split('{models}')[0]))
+            self.assertEqual(self.start(lang='en'), text)
+            self.assertFalse(self.config.exists())
+            text = self.answer('1')
+        self.assertEqual(text, self.screen('5/6'))
+        self.assertEqual(self.answer('2'), self.screen('done'))
+        self.assertFalse(self.pending.exists())
+        self.assertTrue(Path('workflow/history').is_dir())
+        self.assertEqual(set(self.doc()['roles']), set(profiles.ROLE_NAMES))
+        self.assertEqual(self.doc()['settings'], dict(parallel='off', briefing='confirm', fix_cycles=2, debate_rounds=2))
+        self.assertEqual(self.doc()['permissions'], 'ask')
+        self.scan.assert_called_once()
+
+    def test_explicit_restarts_always_include_permissions(self):
+        self.existing()
+        self.assertEqual(self.start('restart', 'en'), self.screen('welcome', 'en'))
+        self.assertEqual(self.answer('Start'), self.screen('1', 'en'))
+        self.assertEqual(self.answer('1'), self.screen('2', 'en'))
+        self.assertEqual(self.start(lang='ko'), self.screen('2', 'en'))
+        self.start('cancel')
+        self.assertEqual(self.doc()['permissions'], 'ask')
+        self.start('change')
+        self.assertEqual(self.answer('6'), self.screen('welcome'))
+        self.assertEqual(self.answer('시작'), self.screen('1'))
+
+    def test_rescan_retry_and_decline(self):
+        self.tools = {'claude'}
+        self.start()
+        self.assertEqual(self.answer('Start'), self.screen('0'))
+        self.answer('1', code=2)
+        self.assertEqual(self.answer('2'), self.screen('1'))
+        self.start('restart')
+        self.answer('Start')
+        self.answer('1', code=2)
+        self.tools.add('codex')
+        self.assertEqual(self.start(), self.screen('1'))
+
+    def test_repeat_answers(self):
+        self.existing()
+        text = self.start('3')
+        for answer in ('3단계가 뭐야?', '아니 1번 말고 설명해줘', '무한 반복은 싫어', '2', '2번',
+                       '2번으로 할게', 'no 5', 'what is 3?', '-2', '0', '3.5'):
+            self.assertEqual(self.answer(answer), text, answer)
+            self.assertNotIn('settings', self.doc())
+        for answer, expected in [('1번', (2, 2)), ('둘 다 3번', (3, 3)),
+                                 ('검토 수정 5회, 토론은 결론이 나올 때까지', (5, 'until-agreed')),
+                                 ('5 review rounds and 3 debate rounds', (5, 3)),
+                                 ('5 rounds of review and fixes, debate until they reach a conclusion', (5, 'until-agreed')),
+                                 ('검토·수정 통과할 때까지', ('until-pass', 2)),
+                                 ('debate 5 times', (2, 5)),
+                                 ('repeat without limit until the review passes', ('until-pass', 2)),
+                                 ('repeat without limit until they reach a conclusion', (2, 'until-agreed')),
+                                 ('until-pass, until-agreed', ('until-pass', 'until-agreed'))]:
+            self.assertEqual(wizard._counts(answer), expected, answer)
+        self.answer('1번')
+        self.assertEqual(self.doc()['settings'], dict(fix_cycles=2, debate_rounds=2))
+
+    def test_manual_exact_names_multiple_and_generic(self):
+        self.existing(providers={'custom': {'command': ['custom-cli'], 'write_args': [], 'format': 'text'}})
+        self.tools.add('custom-cli')
+        text = self.start('4-1')
+        for answer in ('opus가 뭐야?', 'opus는 비싸서 싫어', 'No, not opus', 'opus 말고',
+                       'claude의 opus 말고 다른 걸로 해줘', 'claude의 opus랑 codex의 gpt로 해줘',
+                       'Use anything except opus from claude', 'claude:설명해줘', 'custom의 abc로 해줘',
+                       'claude-sonnet-4-5', 'claude:bad name', 'claude:opus,', 'claude:opus, bad:x'):
+            self.assertEqual(self.answer(answer), text, answer)
+        prompt = self.answer(str(len(self.state()['values']) + 2))
+        self.assertIn('**직접 입력**', prompt)
+        self.assertNotEqual(prompt, text)
+        self.assertEqual(self.start(), prompt)
+        self.assertEqual(self.answer('opus가 뭐야?'), prompt)
+        self.answer('claude:opus, codex:gpt-6.3-astra, custom:model-1')
+        self.assertEqual(self.doc()['roles']['planner'], [dict(provider='claude', model='opus'),
+                         dict(provider='codex', model='gpt-6.3-astra'), dict(provider='custom', model='model-1')])
+        self.ensure.assert_called_once()
+
+    def test_scanned_names_and_displayed_reasoning_aliases(self):
+        catalog = {'agy': ['gemini-4-neon-high', 'gemini-4-neon-low'], 'muse': ['muse-spark']}
+        for reply in ('gemini-4-neon', 'gemini-4-neon-high', 'agy의 gemini-4-neon으로 해줘'):
+            self.assertEqual(wizard._manual(reply, catalog, False), ['agy:gemini-4-neon'])
+        for reply in ('muse의 muse spark로 해줘.', 'Use Muse Spark from Muse.'):
+            self.assertEqual(wizard._manual(reply, catalog, False), ['muse:muse-spark'])
+        catalog['other'] = ['gemini-4-neon']
+        self.assertIsNone(wizard._manual('gemini-4-neon', catalog, False))
+
+    def test_patch_paths_only_for_registered_providers(self):
+        self.existing(providers={'dsh': {'command': ['dsh'], 'write_args': [], 'format': 'text'}})
+        self.tools.add('dsh')
+        self.start('4-1')
+        paths = ['/absolute/path/to/model.yml', r'C:\AI Tools\모델\model.yml']
+        self.answer(', '.join('dsh:' + path for path in paths))
+        self.assertEqual([p['model'] for p in self.doc()['roles']['planner']], paths)
+        self.assertIsNone(wizard._manual('claude:' + paths[0], self.catalog, False))
+
+    def test_custom_only_without_scanned_models(self):
+        self.existing(providers={'custom': {'command': ['custom-cli'], 'write_args': [], 'format': 'text'}})
+        self.tools = {'custom-cli'}
+        self.catalog = {}
+        text = self.start('4-1')
+        self.assertNotIn('전체 보기', text)
+        self.assertIn('1. **직접 입력**', text)
+        self.answer('custom:model-1')
+        self.assertEqual(self.doc()['roles']['planner'][0]['provider'], 'custom')
+
+    def test_back_discards_stale_numbers(self):
+        self.existing()
+        text = self.start('4-1')
+        self.assertEqual(len(self.state()['values']), 2)
+        groups = self.answer('1, 3')
+        self.assertIn('도구를 골라', groups)
+        self.answer('1')
+        self.assertEqual(self.answer('뒤로'), groups)
+        self.assertEqual(self.answer('back'), text)
+        self.answer('1, 4')
+        self.assertEqual(self.answer('뒤로'), text)
+        self.answer('2')
+        self.assertEqual(self.doc()['roles']['planner'], [dict(provider='codex', model='gpt-6.3-astra')])
+
+    def test_only_excluded_review_models(self):
+        self.existing()
+        self.catalog = {'dsh': ['deepseek-v4-flash']}
+        text = self.start('4-4')
+        self.assertNotIn('전체 보기', text)
+        self.assertIn('1. **직접 입력**', text)
+        prompt = self.answer('1')
+        self.assertEqual(self.answer('dsh:deepseek-v4-flash'), prompt)
+
+    def test_extra_cli_only_first_setup(self):
+        self.tools = {'opencode'}
+        self.catalog = {'opencode': ['opus', 'sonnet', 'haiku']}
+        self.start()
+        for reply in ('Start', '2', '3', '1', '1', *(['1'] * 6)):
+            text = self.answer(reply)
+        self.assertEqual(text, self.screen('5/6'))
+        self.assertEqual(self.answer('1'), self.screen('done'))
+        self.assertEqual(self.doc()['roles']['planner'][0]['provider'], 'opencode')
+
+    def test_selected_only_and_failure_retry(self):
+        self.existing(profiles={'old': {'provider': 'gemini'}})
+        self.start('4-1')
+        self.answer('1')
+        self.assertEqual(self.doc()['profiles']['old']['provider'], 'gemini')
+        self.start('4-2')
+        before = self.config.read_bytes()
+        self.tools.remove('claude')
+        self.answer('1', code=2)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertTrue(self.pending.exists())
+        self.tools.add('claude')
+        self.answer('1')
+        self.assertFalse(self.pending.exists())
+
+    def test_failed_first_save_does_not_bypass_welcome(self):
+        self.start()
+        for reply in ('Start', '3', '1', '1', *(['1'] * 6)):
+            self.answer(reply)
+        self.tools.clear()
+        self.answer('1', code=2)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(Path('workflow').exists())
+        self.start('cancel')
+        self.assertEqual(self.start(), self.screen('welcome'))
+
+    def test_pi_change_failure_then_skip_one_write(self):
+        self.existing()
+        before = self.config.read_bytes()
+        self.tools.add('pi')
+        self.start('4-1')
+        self.assertIn('Pi', self.answer('1'))
+        with patch.object(pi_wake, 'manage', side_effect=ValueError('modified')):
+            self.answer('1', code=2)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.state()['queue'], ['4-7'])
+        with patch.object(profiles, '_replace_config', wraps=profiles._replace_config) as save:
+            self.answer('2')
+            save.assert_called_once()
+        self.assertTrue(self.doc()['settings']['skip_pi_wake'])
+        self.assertIn('planner', self.doc()['roles'])
+
+    def test_pi_standalone_and_save_failure(self):
+        self.existing()
+        self.tools.add('pi')
+        self.start('4-7')
+        self.assertIn('설치 안 함', self.answer('2'))
+        self.assertFalse(self.pending.exists())
+        self.start('4-7')
+        before = self.config.read_bytes()
+        with patch.object(profiles, '_replace_config', side_effect=ValueError('write failed')):
+            self.answer('1', code=2)
+        self.assertFalse(pi_wake.target().exists())
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertTrue(self.pending.exists())
+        self.assertIn('/reload', self.answer('1'))
+        self.assertTrue(pi_wake.target().is_file())
+        self.assertNotIn('skip_pi_wake', self.doc()['settings'])
+
+    def test_workflow_retry_preserves_pi_notice_without_saving_again(self):
+        self.tools.add('pi')
+        self.start()
+        for reply in ('Start', '3', '1', '1', *(['1'] * 6), '1'):
+            self.answer(reply)
+        with patch.object(cli, 'prepare_workflow', side_effect=PermissionError('not writable')):
+            self.answer('1', code=2)
+        self.assertTrue(pi_wake.target().exists())
+        self.assertTrue(self.pending.exists())
+        with patch.object(cli, 'save_choices', side_effect=AssertionError('duplicate save')):
+            self.assertIn('/reload', self.start())
+        self.assertFalse(self.pending.exists())
+        self.assertTrue(Path('workflow/history').is_dir())
+
+    def test_missing_project_resume_message(self):
+        self.start()
+        state = self.state()
+        state['cwd'] = str(self.home / 'gone')
+        self.pending.write_text(json.dumps(state), encoding='utf-8')
+        self.call('setup', code=2)
+        self.assertIn('Resume in the original project or restart setup.', self.error)
+        self.assertTrue(self.pending.exists())
+
+    def test_resume_same_directory_other_spelling(self):
+        self.start()
+        state = self.state()
+        state['cwd'] = str(self.home / '..')
+        self.pending.write_text(json.dumps(state), encoding='utf-8')
+        self.assertEqual(self.answer('Start'), self.screen('1'))

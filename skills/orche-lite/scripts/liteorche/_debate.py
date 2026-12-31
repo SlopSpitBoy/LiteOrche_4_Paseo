@@ -9,7 +9,7 @@ import secrets
 import threading
 import time
 
-from . import api, orchestration as engine, profiles, runtime as rt
+from . import api, orchestration as engine, profiles, runtime as rt, steer
 from .api import (ApiTimeoutError, InvalidRequestError, LiteOrcheError,
                   build_ask_prompt)
 from .supervisor import cancel_worker, wait_worker
@@ -65,7 +65,7 @@ def build_round1_prompt(question):
         1)
 
 
-def build_followup_prompt(round_no, question, own_reply, others, hide=(), *, resumed=False):
+def build_followup_prompt(round_no, question, own_reply, others, hide=(), *, resumed=False, consensus=False):
     lines = ["You are a read-only investigator. Do NOT edit, create, or delete any files."]
     if not resumed:
         lines.extend([f"Question: {question.strip()}", "", f"Your round {round_no - 1} answer:",
@@ -81,8 +81,38 @@ def build_followup_prompt(round_no, question, own_reply, others, hide=(), *, res
         "provider, company or profile name.",
         "- Support every factual claim with file:line evidence.",
         "- Keep the answer concise (<= 15 lines).",
-        "- End with exactly one line: Unverified: <items you could not verify, or none>",
     ])
+    if consensus:
+        lines.append('- End with a line `CONCLUDED: yes` or `CONCLUDED: no`. Say yes only if '
+                     'no material disagreement remains.')
+    else:
+        lines.append('- End with exactly one line: Unverified: <items you could not verify, or none>')
+    return "\n".join(lines) + "\n"
+
+
+def build_steer_prompt(message, hide=(), *, consensus=False, resumed=True):
+    continuation = ("Continue in this same session; your earlier answer is kept."
+                    if resumed else
+                    "The earlier worker finished and cannot be resumed; its work is in the "
+                    "current files. Check them and continue from there.")
+    lines = [
+        "You are a read-only investigator. Do NOT edit, create, or delete any files.",
+        continuation,
+        "New instruction (it overrides earlier instructions where they differ):",
+        _hide_identities(message.strip(), hide),
+        "",
+        "Rules:",
+        "- Inspect files directly as needed. Never modify the repository.",
+        "- Do not reveal or guess your own or any participant's identity, model, "
+        "provider, company or profile name.",
+        "- Support every factual claim with file:line evidence.",
+        "- Keep the answer concise (<= 15 lines).",
+    ]
+    if consensus:
+        lines.append('- End with a line `CONCLUDED: yes` or `CONCLUDED: no`. Say yes only if '
+                     'no material disagreement remains.')
+    else:
+        lines.append('- End with exactly one line: Unverified: <items you could not verify, or none>')
     return "\n".join(lines) + "\n"
 
 
@@ -161,7 +191,8 @@ def _wait_states(items, deadline, waiter, run_id, home, env):
 
 
 def debate(question, participants, *, run_id=None, thinking=None, cwd=None, timeout=180,
-           rounds=api._DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True):
+           rounds=api._DEFAULT_ROUNDS, env=None, home=None, waiter=wait_worker, redact_output=True,
+           max_usage=None):
     secret_list = []
     try:
         worker_env = api._api_overlay(home, env)
@@ -196,6 +227,9 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                 if isinstance(term, str) and term.strip():
                     identity_terms.add(term.strip())
 
+        guard = engine.launch_guard(home=home, env=env, max_usage=max_usage)
+        for participant in participants:
+            guard(participant, cwd_path)
         opts = api._opts(home, env)
         dispatch_opts = {}
         if home is not None:
@@ -210,6 +244,7 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
         spec_base = dict(cmd='ask', provider=None, thinking=thinking, cwd=cwd_path,
                          read_only=True)
         deadline = time.monotonic() + timeout
+        consensus = rounds == 'until-agreed'
         launched = []
         attempts = {}
 
@@ -237,6 +272,9 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                     raise TimeoutError()
 
             def launch(pending):
+                if round_no > 1 or launched:
+                    for entry in pending:
+                        guard(entry['participant'], cwd_path)
                 items = []
                 for entry in pending:
                     check_deadline()
@@ -257,6 +295,41 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                                   'reused_session': reused})
                 return items
 
+            def followup(item, state):
+                while isinstance(state, dict) and state.get('status') == rt.COMPLETED:
+                    store = engine.lookup(item['worker_id'], run_id, home=home, env=env)
+                    wstate = store.read_state()
+                    attempt = wstate.get('attempt_id')
+                    record = steer.claim_followup(store, attempt) if attempt else None
+                    if not record:
+                        break
+                    resumed = steer.can_resume(wstate, store.root)
+                    prompt = build_steer_prompt(record['message'], identity_terms,
+                                                consensus=consensus, resumed=resumed)
+                    old_worker = item['worker_id']
+                    try:
+                        guard(item['participant'], cwd_path)
+                        worker = dispatch(item['participant'], prompt,
+                                          reuse=old_worker if resumed else None)
+                    except Exception as exc:
+                        steer.refuse_followup(
+                            store, record, 'The worker could not continue: ' + str(exc))
+                        break
+                    item['worker_id'] = worker
+                    if not resumed and worker != old_worker:
+                        _archive_quietly(old_worker, home, env)
+                        launched.append(worker)
+                    new_state = rt.WorkerStore(None, run_id, worker, home=home, env=env).read_state()
+                    attempts[worker] = new_state.get('attempt_id')
+                    steer.deliver_followup(store, record, new_state.get('attempt_id'))
+                    outcomes = _wait_states([item], deadline, waiter, run_id, home, env)
+                    state, exc = outcomes[item['label']]
+                    if isinstance(exc, TimeoutError):
+                        raise TimeoutError()
+                    if exc is not None:
+                        return None, exc
+                return state, None
+
             def collect(items):
                 outcomes = _wait_states(items, deadline, waiter, run_id, home, env)
                 answers, failures, retries = [], [], []
@@ -264,6 +337,10 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                     state, exc = outcomes[item['label']]
                     if isinstance(exc, TimeoutError):
                         raise TimeoutError()
+                    if exc is None:
+                        state, exc = followup(item, state)
+                        if isinstance(exc, TimeoutError):
+                            raise TimeoutError()
                     if exc is not None:
                         _cancel_quietly(item['worker_id'], run_id, home, env,
                                         attempts.get(item['worker_id']))
@@ -315,52 +392,60 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                     code='quorum_failed', exit_code=1, result=result)
             return answers
 
-        try:
-            answers = run_round(1, [
-                {'label': label, 'participant': participant,
-                 'prompt': build_round1_prompt(question)}
-                for label, participant in zip(LABELS, participants)
-            ])
-            def redact(text):
-                return api._redact(text, secret_list) if secret_list else text
-            for round_no in range(2, rounds + 1):
-                entries = []
-                for answer in answers:
-                    label = answer['label']
-                    others = [(other['label'], redact(other['reply']))
-                              for other in answers if other['label'] != label]
-                    entries.append({
-                        'label': label,
-                        'participant': result['labels'][label],
-                        'prompt': build_followup_prompt(round_no, question, redact(answer['reply']),
-                                                        others, hide=identity_terms),
-                        'resume_prompt': build_followup_prompt(round_no, question, '', others,
-                                                               hide=identity_terms, resumed=True),
-                        'reuse': answer['worker_id'],
-                    })
-                answers = run_round(round_no, entries)
-            for worker in launched:
-                _archive_quietly(worker, home, env)
-            return api._redact_result(result, secret_list)
-        except TimeoutError:
-            for worker in launched:
-                _cancel_quietly(worker, run_id, home, env, attempts.get(worker))
-            for worker in launched:
-                _archive_quietly(worker, home, env)
-            error = ApiTimeoutError('debate: timed out', result=result)
-            raise api._redact_error(error, secret_list)
-        except BaseException as exc:
-            for worker in launched:
-                _cancel_quietly(worker, run_id, home, env, attempts.get(worker))
-            for worker in launched:
-                _archive_quietly(worker, home, env)
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            if isinstance(exc, LiteOrcheError):
-                if exc.result is None:
-                    exc.result = result
-                raise api._redact_error(exc, secret_list)
-            raise api._redact_error(api._api_error(exc), secret_list) from exc
+        with engine.file_lock('steer-owner-' + run_id):
+            try:
+                answers = run_round(1, [
+                    {'label': label, 'participant': participant,
+                     'prompt': build_round1_prompt(question)}
+                    for label, participant in zip(LABELS, participants)
+                ])
+                def redact(text):
+                    return api._redact(text, secret_list) if secret_list else text
+                round_no = 1
+                while consensus or round_no < rounds:
+                    round_no += 1
+                    entries = []
+                    for answer in answers:
+                        label = answer['label']
+                        others = [(other['label'], redact(other['reply']))
+                                  for other in answers if other['label'] != label]
+                        entries.append({
+                            'label': label,
+                            'participant': result['labels'][label],
+                            'prompt': build_followup_prompt(round_no, question, redact(answer['reply']),
+                                                            others, hide=identity_terms, consensus=consensus),
+                            'resume_prompt': build_followup_prompt(round_no, question, '', others,
+                                                                   hide=identity_terms, resumed=True,
+                                                                   consensus=consensus),
+                            'reuse': answer['worker_id'],
+                        })
+                    answers = run_round(round_no, entries)
+                    if consensus and len(answers) == len(entries) and all(
+                            answer['reply'].rstrip('\r\n').splitlines()[-1:] == ['CONCLUDED: yes']
+                            for answer in answers):
+                        break
+                for worker in launched:
+                    _archive_quietly(worker, home, env)
+                return api._redact_result(result, secret_list)
+            except TimeoutError:
+                for worker in launched:
+                    _cancel_quietly(worker, run_id, home, env, attempts.get(worker))
+                for worker in launched:
+                    _archive_quietly(worker, home, env)
+                error = ApiTimeoutError('debate: timed out', result=result)
+                raise api._redact_error(error, secret_list)
+            except BaseException as exc:
+                for worker in launched:
+                    _cancel_quietly(worker, run_id, home, env, attempts.get(worker))
+                for worker in launched:
+                    _archive_quietly(worker, home, env)
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                if isinstance(exc, LiteOrcheError):
+                    if exc.result is None:
+                        exc.result = result
+                    raise api._redact_error(exc, secret_list)
+                raise api._redact_error(api._api_error(exc), secret_list) from exc
     except LiteOrcheError as exc:
         raise api._redact_error(exc, secret_list)
     except Exception as exc:

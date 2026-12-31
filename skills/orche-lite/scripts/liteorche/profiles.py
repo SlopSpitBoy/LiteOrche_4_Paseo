@@ -22,7 +22,7 @@ from pathlib import Path
 import stat
 import tempfile
 
-from .platform_compat import env_value, expand_user
+from .platform_compat import env_value, expand_user, readable_exists, read_utf8
 from .providers.generic import validate_spec
 
 HOME_ENV = "LITEORCHE_HOME"
@@ -58,8 +58,43 @@ FORBIDDEN_LOCAL_KEYS = frozenset(
 # Top-level metadata keys that are not profile entries.
 RESERVED_TOP_LEVEL = frozenset(
     {"version", "default", "profile", "usage_probes", "settings", "probes",
-     "providers", "permissions"}
+     "providers", "permissions", "roles"}
 )
+
+# Keep the original worker and reviewer keys for the light roles.
+ROLE_NAMES = ('planner', 'standard', 'heavy_worker', 'review', 'heavy_review', 'light')
+
+
+def _check_candidates(role, candidates):
+    if not isinstance(candidates, list) or not candidates:
+        raise ProfileError(f'roles.{role} must be a non-empty list')
+    for candidate in candidates:
+        if (not isinstance(candidate, dict)
+                or not isinstance(candidate.get('provider'), str)
+                or not candidate['provider'].strip()
+                or not isinstance(candidate.get('model'), str)
+                or not candidate['model'].strip()
+                or any(key not in ('provider', 'model', 'thinking') for key in candidate)
+                or not isinstance(candidate.get('thinking', ''), str)):
+            raise ProfileError(f'Invalid candidate for role {role}')
+
+
+def _split_roles(stored):
+    if not isinstance(stored, dict):
+        raise ProfileError('roles must be a JSON object')
+    for old, heavy in (('standard', 'heavy_worker'), ('review', 'heavy_review')):
+        if old in stored and heavy not in stored:
+            stored[heavy] = copy.deepcopy(stored[old])
+    return stored
+
+
+def load_roles(home=None):
+    doc = _read_json(_resolve_home(home) / GLOBAL_FILENAME)
+    roles = _split_roles(doc.get('roles', {}))
+    for role in ROLE_NAMES:
+        if role in roles:
+            _check_candidates(role, roles[role])
+    return roles
 
 # The one user-global worker permission choice (top-level ``permissions``).
 PERMISSION_CHOICES = ("ask", "auto", "bypass")
@@ -140,11 +175,12 @@ def _resolve_home(home):
 
 
 def _read_json(path):
-    if not path.exists():
+    if not readable_exists(path):
         return {}
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = json.loads(read_utf8(path))
+    except PermissionError:
+        raise
     except (OSError, ValueError) as exc:
         raise ProfileError("failed to read config %s: %s" % (path, exc)) from exc
     if data is None:
@@ -410,13 +446,23 @@ def check_permissions_writable(doc):
             "rename it (and any default that uses it), then set the choice again")
 
 
-SETTING_LIMITS = {'fix_cycles': 5, 'debate_rounds': 3}
+REPEAT_MODES = {'fix_cycles': 'until-pass', 'debate_rounds': 'until-agreed'}
+PARALLEL_CHOICES = ('auto', 'prefer', 'ask', 'off')
+BRIEFING_CHOICES = ('show', 'confirm', 'off')
 
 
 def validate_setting(name, value):
-    limit = SETTING_LIMITS[name]
-    if type(value) is not int or not 1 <= value <= limit:
-        raise ProfileError(f'{name} must be an integer from 1 to {limit}')
+    if name == 'parallel':
+        if value not in PARALLEL_CHOICES:
+            raise ProfileError('settings.parallel must be one of: ' + ', '.join(PARALLEL_CHOICES))
+        return value
+    if name == 'briefing':
+        if value not in BRIEFING_CHOICES:
+            raise ProfileError('settings.briefing must be one of: ' + ', '.join(BRIEFING_CHOICES))
+        return value
+    mode = REPEAT_MODES[name]
+    if value != mode and (type(value) is not int or value < 1):
+        raise ProfileError(f'{name} must be a positive integer or {mode}')
     return value
 
 
@@ -453,9 +499,83 @@ def load_budget(home=None):
     return interval, providers
 
 
+def saved_briefing(home=None):
+    """Return only an explicit global briefing choice, not the display default."""
+    settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
+    return validate_setting('briefing', settings['briefing']) if 'briefing' in settings else None
+
+
 def load_setting(name, home=None):
     settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
-    return validate_setting(name, settings.get(name, 2))
+    default = {'parallel': 'auto', 'briefing': 'show'}.get(name, 2)
+    return validate_setting(name, settings.get(name, default))
+
+
+def hint_skips():
+    try:
+        settings = _settings(_read_json(default_home() / GLOBAL_FILENAME))
+    except ProfileError:
+        # Optional suggestions must not block init on an unreadable existing file.
+        return True, ()
+    skipped = settings.get('skip_clis', [])
+    return settings.get('skip_pi_wake') is True, skipped if isinstance(skipped, list) else ()
+
+
+def guard_hooks_skipped():
+    try:
+        return _settings(_read_json(default_home() / GLOBAL_FILENAME)).get('skip_guard_hooks') is True
+    except ProfileError:
+        return True
+
+
+def set_guard_hooks_skip(config, skip: bool, dry_run=False):
+    path = Path(os.path.realpath(config))
+    create = not readable_exists(path)
+    doc = {'profiles': {}} if create else _read_json(path)
+    settings = _settings(doc)
+    if skip:
+        settings['skip_guard_hooks'] = True
+        doc['settings'] = settings
+    elif 'skip_guard_hooks' in settings:
+        del settings['skip_guard_hooks']
+    else:
+        return False
+    if not dry_run:
+        _replace_config(path, doc, create=create)
+    return True
+
+
+def update_setup(path, *, add=None, skip=None, wake=None, dry_run=False):
+    path = Path(os.path.realpath(path))
+    create = not readable_exists(path)
+    doc = {'profiles': {}} if create else _read_json(path)
+    settings = _settings(doc)
+    if add:
+        if 'profiles' not in doc and not _extract_profiles(doc):
+            doc['profiles'] = {}
+        roster = doc.get('profiles', doc)
+        if not isinstance(roster, dict):
+            raise ProfileError('profiles must be an object')
+        if add in roster:
+            raise ProfileError(f'Profile name already in use: {add}')
+        roster[add] = {'provider': add}
+    elif skip:
+        skipped = settings.setdefault('skip_clis', [])
+        if not isinstance(skipped, list):
+            raise ProfileError('settings.skip_clis must be a list')
+        if skip not in skipped:
+            skipped.append(skip)
+        doc['settings'] = settings
+    elif wake == 'skip':
+        settings['skip_pi_wake'] = True
+        doc['settings'] = settings
+    elif wake == 'install' and 'skip_pi_wake' in settings:
+        del settings['skip_pi_wake']
+    else:
+        return False
+    if not dry_run:
+        _replace_config(path, doc, create=create)
+    return True
 
 
 def save_settings(path, updates):
@@ -467,6 +587,40 @@ def save_settings(path, updates):
     _replace_config(path, doc)
 
 
+def save_changes(path, *, settings=None, roles=None, permissions=None, initial_profiles=None, wake=None):
+    """Apply settings, role candidates and permissions in one atomic write.
+
+    Only the given keys change; unrelated settings, profiles, providers and
+    roles are preserved. Each given role replaces its whole candidate list.
+    """
+    path = Path(os.path.realpath(path))
+    create = not readable_exists(path)
+    doc = {'profiles': initial_profiles or {}} if create else _read_json(path)
+    if wake == 'skip':
+        doc.setdefault('settings', {})
+        _settings(doc)['skip_pi_wake'] = True
+    elif wake == 'install':
+        _settings(doc).pop('skip_pi_wake', None)
+    if permissions is not None:
+        if permissions not in PERMISSION_CHOICES:
+            raise ProfileError("'permissions' must be one of: " + ", ".join(PERMISSION_CHOICES))
+        check_permissions_writable(doc)
+        doc['permissions'] = permissions
+    if settings:
+        stored = _settings(doc)
+        stored.update({key: validate_setting(key, value) for key, value in settings.items()})
+        doc['settings'] = stored
+    if roles:
+        stored = _split_roles(doc.get('roles', {}))
+        for role, candidates in roles.items():
+            if role not in ROLE_NAMES:
+                raise ProfileError('Unknown role: ' + str(role))
+            _check_candidates(role, candidates)
+            stored[role] = copy.deepcopy(candidates)
+        doc['roles'] = stored
+    _replace_config(path, doc, create=create)
+
+
 def save_permissions(path, choice):
     """Set only ``permissions``, keeping other content and file mode; atomic."""
     path = Path(os.path.realpath(path))  # Replace a symlink's target, not the link.
@@ -476,15 +630,20 @@ def save_permissions(path, choice):
     _replace_config(path, doc)
 
 
-def _replace_config(path, doc):
-    mode = stat.S_IMODE(path.stat().st_mode)
+def _replace_config(path, doc, *, create=False):
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600 if create else stat.S_IMODE(path.stat().st_mode)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
         os.chmod(tmp, mode)
-        os.replace(tmp, str(path))
+        if create:
+            os.link(tmp, path)
+        else:
+            os.replace(tmp, str(path))
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -609,6 +768,9 @@ def resolve_profile(
     return result
 
 
+EXTRA_CLI_CANDIDATES = ('dsh', 'grok', 'opencode', 'copilot', 'aider', 'kimi', 'goose',
+                        'qwen', 'amp', 'cline', 'vibe')
+
 AUTH_HINTS = {
     'claude': (('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'),
                '.claude/.credentials.json'),
@@ -641,17 +803,22 @@ def check_profiles(project_dir):
         for key in ('default', 'profile'):
             if key in doc and (not isinstance(doc[key], str) or doc[key].strip() not in roster):
                 raise ProfileError('default profile not found')
+    supported = BUILTIN_PROVIDERS | generic.keys()
     for name, entry in roster.items():
-        if (not name.strip() or not isinstance(entry, dict)
-                or not isinstance(entry.get('provider'), str) or (entry['provider'] not in AUTH_HINTS and entry['provider'] not in generic)
-                or not isinstance(entry.get('allow_dangerous', False), bool)
-                or not isinstance(entry.get('env', {}), dict)
-                or not isinstance(entry.get('args', []), list)
-                or not all(isinstance(arg, str) for arg in entry.get('args', []))
-                or any(entry.get(key) is not None and not isinstance(entry[key], str)
-                       for key in ('model', 'executable', 'thinking'))):
+        if not valid_profile(name, entry) or entry['provider'] not in supported:
             raise ProfileError('invalid profile: ' + name)
     return roster
+
+
+def valid_profile(name, entry):
+    return (bool(name.strip()) and isinstance(entry, dict)
+            and isinstance(entry.get('provider'), str)
+            and isinstance(entry.get('allow_dangerous', False), bool)
+            and isinstance(entry.get('env', {}), dict)
+            and isinstance(entry.get('args', []), list)
+            and all(isinstance(arg, str) for arg in entry.get('args', []))
+            and all(entry.get(key) is None or isinstance(entry[key], str)
+                    for key in ('model', 'executable', 'thinking')))
 
 
 def _short(text, limit=60):

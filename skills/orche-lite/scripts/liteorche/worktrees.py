@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -346,8 +347,45 @@ def _moved_message(state, drift, expected, head, conflicts, dirty, step_ids=None
             f'or start over on the current HEAD with {rerun}.')
 
 
+def preview_next(action):
+    return (f'NEXT: Run {action} without --approve with the same options and show '
+            'the preview to the user before approving.')
+
+
+def _preview(root, state, action, targets, approve, save, *, force=False, current=None):
+    key = action + '_preview_sha256'
+    message = f'{action} preview missing or stale. {preview_next(action)}'
+    if approve and not state.get(key):
+        raise WorktreeError(message)
+    details = [state.get('run_id'), str(root), force, state.get('merged_steps'),
+               state.get('cleaned_steps'), state.get('merge_verify_cmd'), state.get('base_sha'),
+               state.get('merge_head'), state.get('merge_index'), state.get('merge_verify_timeout')]
+    try:
+        if action == 'merge':
+            details.append([_text(root, 'rev-parse', 'HEAD'), _text(root, 'rev-parse', '--abbrev-ref', 'HEAD'),
+                            _text(root, 'status', '--porcelain', '-uall'), current['has_conflicts']])
+        for item in targets:
+            sid, path = item['step_id'], Path(item['path'])
+            _check_target(root, item)
+            tree = current['worktrees'][sid]['tree_sha'] if current else snapshot_worktree_tree(path)
+            details.append([item, state.get('steps', {}).get(sid, {}).get('status'), tree,
+                            _text(path, 'rev-parse', 'HEAD'), _text(path, 'status', '--porcelain', '-uall')])
+    except WorktreeError as exc:
+        if approve:
+            raise WorktreeError(message) from exc
+        raise
+    digest = hashlib.sha256(json.dumps(details, sort_keys=True, default=str).encode()).hexdigest()
+    if approve:
+        if digest != state[key]:
+            raise WorktreeError(message)
+    else:
+        state[key] = digest
+        save()
+
+
 def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, commit: bool = False,
-                    step_ids: list[str] | None = None, save=None, home=None) -> dict:
+                    step_ids: list[str] | None = None, save=None, home=None, env=None,
+                    require_preview=False) -> dict:
     prediction, plan = _selection(state, step_ids, merging=True)
     for item in plan:
         sid = item['step_id']
@@ -398,6 +436,11 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
                   'conflicts': list(current.get('conflicts') or []),
                   '_fresh_has_conflicts': bool(current.get('has_conflicts')),
                   '_combined_has_conflicts': conflicts}
+        verify = state.get('merge_verify_cmd')
+        if verify is not None:
+            result['merge_verify_cmd'] = verify
+        if (not approve and save) or (approve and require_preview):
+            _preview(repo_root, state, 'merge', plan, approve, save, current=current)
         if not approve:
             return result
         dirty = (_git(repo_root, 'diff', '--quiet', '--', allowed=(0, 1)).returncode
@@ -419,8 +462,8 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
             raise exc
         trees = ([current['predicted_tree_sha']] if current['predicted_tree_sha'] else
                  [record['tree_sha'] for record in current['worktrees'].values()])
-        env = _objects(repo_root, directory)
-        patch = b''.join(_patch(repo_root, base, tree, env) for tree in trees)
+        object_env = _objects(repo_root, directory)
+        patch = b''.join(_patch(repo_root, base, tree, object_env) for tree in trees)
         if patch:
             _git(repo_root, 'apply', '--index', '--whitespace=nowarn', '-', data=patch)
             result['applied'] = True
@@ -428,6 +471,22 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
         state['merge_index'] = _text(repo_root, 'write-tree')
         state['merge_head'] = head
         state.setdefault('merged_steps', []).extend(result['merged_steps'])
+        if verify is not None:
+            from .orchestration import run_verify
+            # Checkpoint the applied steps before verification can time out or be interrupted.
+            state.update(merge_applied=result['applied'], merge_verified=None, merge_verify_rc=None)
+            if save:
+                save()
+            rc, output = run_verify(verify, repo_root, state.get('merge_verify_timeout', 540), env=env)
+            state.update(merge_verified=rc == 0, merge_verify_rc=rc)
+            result.update(merge_verified=rc == 0, merge_verify_rc=rc)
+            if rc:
+                reason = 'timeout' if rc == 124 else f'rc {rc}'
+                result.update(ok=False, merge_verify_output=output, error=(
+                    f'merge_verify_cmd failed ({reason}). Changes kept; no commit made. '
+                    'Next: fix the target repository and rerun merge_verify_cmd there manually '
+                    'before committing.'))
+                return result
         if commit and patch:
             if save:
                 save()
@@ -479,7 +538,7 @@ def _process_alive(pid):
 def _guard_cleanup(state, step, locks, home=None):
     row = state.get('steps', {}).get(step, {})
     error = f'Worker stop not confirmed: {step}'
-    if row.get('status') not in ('DONE', 'FAILED'):
+    if row.get('status') not in ('DONE', 'FAILED', 'limit'):
         raise WorktreeError(error)
     worker = row.get('worker_id') or row.get('agent_id')
     if not worker:
@@ -516,12 +575,17 @@ def _safe_to_remove(root, item, prediction, state):
 
 
 def clean_worktrees(repo_root: Path, state: dict, *, approve: bool = False, force: bool = False,
-                    step_ids: list[str] | None = None, save=None, home=None) -> dict:
+                    step_ids: list[str] | None = None, save=None, home=None,
+                    require_preview=False) -> dict:
     prediction, targets = _selection(state, step_ids)
     result = {'approved': approve, 'cleaned': False, 'targets': targets}
     if not approve:
+        if save:
+            _preview(repo_root, state, 'clean', targets, False, save, force=force)
         return result
     with repo_lock(repo_root, home=home), ExitStack() as locks:
+        if require_preview:
+            _preview(repo_root, state, 'clean', targets, True, save, force=force)
         for item in targets:
             _guard_cleanup(state, item['step_id'], locks, home=home)
             _check_target(repo_root, item)

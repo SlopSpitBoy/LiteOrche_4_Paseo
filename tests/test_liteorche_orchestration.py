@@ -1,5 +1,6 @@
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-l
 from liteorche import cli, detach
 from liteorche import orchestration as orch
 from liteorche import runtime as rt
+from liteorche import steer
 from liteorche.platform_compat import acquire_lock, atomic_write_json
 from liteorche.providers.base import Capabilities, Event, ProviderAdapter
 from liteorche.supervisor import run_supervisor, wait_worker as supervisor_wait_worker
@@ -39,6 +41,7 @@ class FakeAdapter(ProviderAdapter):
     def capabilities(self):
         return Capabilities(
             supports_resume=True,
+            supports_steer=True,
             supports_live_permission=type(self).live,
             supports_retry_approval=True,
             approval_scope=type(self).scope,
@@ -192,12 +195,15 @@ class OrchestrationTestBase(unittest.TestCase):
         path.write_text(header + textwrap.dedent(body), encoding='utf-8')
         return path
 
-    def _git(self, cwd, *args):
-        subprocess.run(
-            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-             '-c', 'commit.gpgsign=false', *args],
-            cwd=str(cwd), check=True, capture_output=True, text=True,
-        )
+    def _git(self, cwd, *args, check=True):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+        config = [] if args[0] == 'init' else [
+            '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+        result = subprocess.run(['git', *config, *args], cwd=str(cwd), env=env,
+                                capture_output=True, text=True)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
 
     def _git_repo(self, name='repo'):
         if not shutil.which('git'):
@@ -281,6 +287,28 @@ class OrchestrationTestBase(unittest.TestCase):
 
 class LowLevelWorkerTests(OrchestrationTestBase):
     @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_worker_rule_preserves_prompt_and_is_idempotent(self, resolve):
+        store = rt.WorkerStore(None, 'r', 'w')
+        spec = dict(provider='pi/test-model', cwd=str(self.root))
+        rule = orch.NO_NESTED_AGENTS + '\n'
+        for text, separator in (('', ''), ('task  ', '\n\n'), ('task\n', '\n'),
+                                ('task\n\n', ''), ('task\n\n\n', '')):
+            with self.subTest(text=text):
+                prompt = orch.prepare_launch(store, 'a', text, spec)['prompt']
+                self.assertEqual(prompt, text + separator + rule)
+                resumed = orch.prepare_launch(store, 'b', prompt, spec, session='s')
+                self.assertEqual(resumed['prompt'], prompt)
+
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
+    def test_agy_argv_includes_worker_rule_once(self, resolve):
+        store = rt.WorkerStore(None, 'r', 'w')
+        spec = dict(provider='agy', cwd=str(self.root))
+        data = orch.prepare_launch(store, 'a', 'task', spec)
+        self.assertTrue(data['prompt'].endswith('task\n\n' + orch.NO_NESTED_AGENTS + '\n'))
+        self.assertEqual(data['cmd'].count(data['prompt']), 1)
+        self.assertEqual(data['prompt'].count(orch.NO_NESTED_AGENTS), 1)
+
+    @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
     def test_pi_and_gemini_routing(self, resolve):
         store = rt.WorkerStore(None, 'r', 'w')
         for provider, name, resume, flags in (
@@ -293,7 +321,7 @@ class LowLevelWorkerTests(OrchestrationTestBase):
                 self.assertEqual(data['adapter'], 'liteorche.providers.' + provider + ':' + name)
                 self.assertFalse(data['live_permission'])
                 self.assertEqual(data['cmd'][-4:], flags + [resume, 's1'])
-                self.assertEqual(data['prompt'], 'task')
+                self.assertEqual(data['prompt'], 'task\n\n' + orch.NO_NESTED_AGENTS + '\n')
                 self.assertNotIn('task', data['cmd'])
         with self.assertRaises(orch.ProfileError):
             orch.prepare_launch(store, 'a', 'task', dict(provider='gemini', cwd=str(self.root), mode='yolo'))
@@ -334,7 +362,7 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         prompt = 'Check & echo %PATH%\n"second line"' * 5000
         for session in (None, 's1'):
             data = orch.prepare_launch(store, 'a', prompt, spec, session=session)
-            self.assertEqual(data['prompt'], prompt)
+            self.assertEqual(data['prompt'], prompt + '\n\n' + orch.NO_NESTED_AGENTS + '\n')
             self.assertNotIn(prompt, data['cmd'])
 
     @patch.object(rt, 'resolve_safe_executable', return_value=sys.executable)
@@ -414,7 +442,7 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         state2 = supervisor_wait_worker(store, timeout=5, poll_interval=0.02)
         self.assertEqual(state2['status'], rt.COMPLETED)
         self.assertNotEqual(state2['attempt_id'], old_attempt)
-        self.assertEqual(state2['last_message'], 'echo:second')
+        self.assertEqual(state2['last_message'], 'echo:second\n\n' + orch.NO_NESTED_AGENTS)
         launch_cfg = orch.config(store, state2['attempt_id'])
         self.assertIn('--resume', launch_cfg['cmd'])
         self.assertIn('sess-1', launch_cfg['cmd'])
@@ -605,11 +633,12 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         self.assertIn('[peek truncated]', out)
 
     def test_ask_command(self):
+        log = self.root / 'ask.jsonl'
         script = self._script('''
             emit({'kind': 'session', 'session_id': 'sess-ask'})
             emit({'kind': 'message', 'text': 'answer: ' + prompt.splitlines()[1]})
             emit({'kind': 'completed'})
-        ''')
+        ''', log=log)
         FakeAdapter.script = str(script)
         orch.ADAPTERS['claude'] = FakeAdapter
         args = Namespace(run_id='rask', provider='claude', thinking=None,
@@ -620,6 +649,9 @@ class LowLevelWorkerTests(OrchestrationTestBase):
         self.assertIn('answer:', out)
         self.assertIn('Question: what is this?', out)
         self.launcher.wait_idle()
+        prompt = json.loads(log.read_text(encoding='utf-8'))['prompt']
+        self.assertEqual(prompt.splitlines()[1], 'Question: what is this?')
+        self.assertEqual(prompt.count(orch.NO_NESTED_AGENTS), 1)
         with self.assertRaises(ValueError):
             cli.cmd_ask(Namespace(run_id='rask2', provider='fake', thinking=None,
                                   cwd=str(self.root), timeout=5, question='   ',
@@ -745,6 +777,7 @@ class PermissionApprovalTests(OrchestrationTestBase):
         self.assertIn('--resume', cfg['cmd'])
         self.assertIn('sess-retry', cfg['cmd'])
         self.assertIn('decision for this request only: allow', cfg['prompt'])
+        self.assertEqual(cfg['prompt'].count(orch.NO_NESTED_AGENTS), 1)
         receipt = store.control_dir / ('retry-' + old_attempt)
         self.assertTrue(receipt.exists())
         self.assertEqual(receipt.read_text(encoding='utf-8'), final['attempt_id'])
@@ -853,6 +886,243 @@ class PermissionApprovalTests(OrchestrationTestBase):
 
 
 class RunAndBatchTests(OrchestrationTestBase):
+    def test_usage_blocks_before_any_ask_debate_or_batch_launch(self):
+        spec = self.root / 'spec.json'
+        steps = [dict(step_id=p, title=p, kind='review', provider=p, brief_file='unused')
+                 for p in ('codex', 'claude')]
+        args = Namespace(spec=spec, state=self.root / 'batch.json', run_id='batch')
+        for maximum, entries in ((None, [dict(provider='claude', status='ok', remaining_percent=5)]),
+                                 (75, [dict(provider='codex', status='ok', remaining_percent=90)])):
+            doc = dict(batch_index=1, steps=steps)
+            if maximum:
+                doc['max_usage'] = maximum
+            spec.write_text(json.dumps(doc))
+            with self.subTest(maximum=maximum), patch.object(orch, 'dispatch') as launch, \
+                    patch.object(orch.usage, 'load_and_run_usage_probes', return_value=entries) as probes:
+                with self.assertRaisesRegex(cli.api.LiteOrcheError, 'claude quota'):
+                    cli.api.ask('question', 'claude', max_usage=maximum)
+                with self.assertRaisesRegex(cli.api.LiteOrcheError, 'claude quota'):
+                    cli.api.debate('question', ['codex', 'claude'], max_usage=maximum)
+                with self.assertRaisesRegex(ValueError, 'claude quota'):
+                    orch.Batch(args).dispatch()
+                self.assertEqual(probes.call_count, 3)
+                launch.assert_not_called()
+
+
+    def _steer_phase_run(self, hold_tag, phase, message):
+        repo = self._git_repo()
+        self.flow_log = self.root / 'steer-flow.jsonl'
+        orch.ADAPTERS['claude'] = FakeAdapter
+        FakeAdapter.script = str(self._script('''
+            from pathlib import Path
+            root = Path(__file__).parent
+            emit({'kind': 'session', 'session_id': resume or 'sess-' + tag})
+            if not resume:
+                (root / (tag + '.started')).write_text('started')
+                if tag == %r:
+                    time.sleep(15)
+            if tag == 's1':
+                Path('a.txt').write_text(tag)
+                reply = 'Status: done\\nVerification: pass'
+            elif '-rev' in tag:
+                status = 'pass' if tag == 's1-rev2' else 'needs-fix'
+                reply = 'Status: ' + status + '\\nFindings: ' + ('none' if status == 'pass' else 'fix it')
+            else:
+                reply = 'Status: done\\nVerification: pass'
+            emit({'kind': 'message', 'text': 'ID: ' + tag + '\\n' + reply})
+            emit({'kind': 'completed'})
+        ''' % hold_tag, log=self.flow_log))
+        step = self._step('s1', allow=['a.txt'], verify_cmd=['verify'],
+                          review=True, review_provider='claude')
+        plan = self._plan([step], repo)
+        state = self.root / 'state.json'
+        key = 'run-' + hashlib.sha256(str(state.resolve()).encode()).hexdigest()
+        result = {}
+
+        def target():
+            with patch.object(orch, 'run_verify', return_value=(0, '')), orch.file_lock(key):
+                run = orch.Run(plan, state, 'rsteer')
+                result['run'] = run
+                result['code'], result['out'], result['err'] = self._capture(
+                    run.execute, out=self._out)
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        started = False
+        try:
+            marker = self.root / (hold_tag + '.started')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    saved = json.loads(state.read_text(encoding='utf-8'))
+                    row = saved['steps']['s1']
+                    worker = row.get(phase + '_worker_id')
+                    if worker and rt.WorkerStore(None, saved['run_id'], worker).read_state().get('session_id'):
+                        started = True
+                        break
+                time.sleep(.02)
+            if started:
+                result['steer'] = steer.request_steer(state, message, 's1')
+        finally:
+            thread.join(timeout=15)
+            self.assertFalse(thread.is_alive(), 'run did not finish')
+            self.launcher.wait_idle()
+        if not started:
+            self.fail('worker did not start: %r' % (result,))
+        return result
+
+    @staticmethod
+    def _flow_entries(path):
+        return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+
+    def test_steer_review_worker_adds_criteria_and_next_fix(self):
+        result = self._steer_phase_run('s1-rev1', 'review', 'CHECK SECURITY')
+        self.assertEqual(result['code'], 0, result.get('out', '') + result.get('err', ''))
+        self.assertEqual(result['steer']['delivery'], 'delivered')
+        row = result['run'].state['steps']['s1']
+        self.assertEqual(row['steers'], ['CHECK SECURITY'])
+        entries = self._flow_entries(self.flow_log)
+        reviews = [entry for entry in entries if entry['tag'] == 's1-rev1']
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[1]['resume'], 'sess-s1-rev1')
+        self.assertIn('CHECK SECURITY', reviews[1]['prompt'])
+        self.assertIn('Added review criteria', reviews[1]['prompt'])
+        fixes = [entry for entry in entries if entry['tag'] == 's1-fix1']
+        self.assertEqual(len(fixes), 1)
+        self.assertIn('CHECK SECURITY', fixes[0]['prompt'])
+        rereviews = [entry for entry in entries if entry['tag'] == 's1-rev2']
+        self.assertEqual(len(rereviews), 1)
+        self.assertIn('CHECK SECURITY', rereviews[0]['prompt'])
+
+    def test_steer_fix_worker_resumes_same_session(self):
+        result = self._steer_phase_run('s1-fix1', 'fix', 'ALSO UPDATE DOCS')
+        self.assertEqual(result['code'], 0, result.get('out', '') + result.get('err', ''))
+        self.assertEqual(result['steer']['delivery'], 'delivered')
+        row = result['run'].state['steps']['s1']
+        self.assertEqual(row['steers'], ['ALSO UPDATE DOCS'])
+        fixes = [entry for entry in self._flow_entries(self.flow_log)
+                 if entry['tag'] == 's1-fix1']
+        self.assertEqual(len(fixes), 2)
+        first_session = fixes[0]['resume'] or 'sess-s1-fix1'
+        self.assertEqual(fixes[1]['resume'], first_session)
+        self.assertIn('ALSO UPDATE DOCS', fixes[1]['prompt'])
+        self.assertEqual(fixes[1]['prompt'].count(orch.NO_NESTED_AGENTS), 1)
+
+    def _nonresume_adapter(self):
+        class NoResumeAdapter(FakeAdapter):
+            @property
+            def capabilities(self):
+                return Capabilities(supports_resume=False, supports_steer=False)
+        orch.ADAPTERS['fake'] = NoResumeAdapter
+        self.addCleanup(lambda: orch.ADAPTERS.__setitem__('fake', FakeAdapter))
+        return NoResumeAdapter
+
+    def _run_nonresume_steer(self, adapter, body, replace=False, wait=5):
+        repo = self._git_repo('repo_nore_' + ('replace' if replace else 'follow'))
+        flow = self.root / ('nore_%s.jsonl' % ('replace' if replace else 'follow'))
+        adapter.script = str(self._script(body, log=flow))
+        step = self._step('s1', allow=['a.txt'], verify_cmd=['verify'])
+        plan = self._plan([step], repo)
+        state = self.root / ('nore_%s_state.json' % ('replace' if replace else 'follow'))
+        result = {}
+
+        def target():
+            key = 'run-' + hashlib.sha256(str(state.resolve()).encode()).hexdigest()
+            with patch.object(orch, 'run_verify', return_value=(0, '')), orch.file_lock(key):
+                run = orch.Run(plan, state, 'rnore')
+                result['run'] = run
+                result['code'], result['out'], result['err'] = self._capture(
+                    run.execute, out=self._out)
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (self.root / 'nore-started').exists():
+                    saved = json.loads(state.read_text(encoding='utf-8'))
+                    row = saved['steps']['s1']
+                    worker = row.get('impl_worker_id')
+                    if worker and rt.WorkerStore(None, saved['run_id'], worker).read_state().get('session_id'):
+                        break
+                time.sleep(.02)
+            else:
+                self.fail('worker did not start')
+            result['steer'] = steer.request_steer(
+                state, 'NEW DIRECTION', 's1', replace=replace, wait=wait)
+        finally:
+            (self.root / 'nore-go').write_text('1')
+            thread.join(timeout=15)
+            self.assertFalse(thread.is_alive(), 'run did not finish')
+            self.launcher.wait_idle()
+        self.assertEqual(result['code'], 0, result.get('out', '') + result.get('err', ''))
+        return repo, flow, result
+
+    def test_steer_without_resume_queues_followup_and_restarts_fresh(self):
+        adapter = self._nonresume_adapter()
+        repo, flow, result = self._run_nonresume_steer(adapter, '''
+            from pathlib import Path
+            root = Path(__file__).parent
+            follow = 'NEW DIRECTION' in prompt
+            tag = tag or 's1'
+            emit({'kind': 'session', 'session_id': resume or ('sess-' + tag + ('-f' if follow else ''))})
+            if not follow:
+                (root / 'nore-started').write_text('1')
+                while not (root / 'nore-go').exists():
+                    time.sleep(0.02)
+                Path('a.txt').write_text('first')
+            else:
+                Path('a.txt').write_text(Path('a.txt').read_text() + 'second')
+            emit({'kind': 'message', 'text': 'ID: ' + tag + '\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''', wait=0.2)
+        self.assertEqual(result['steer']['delivery'], 'queued')
+        entries = self._flow_entries(flow)
+        self.assertEqual(len(entries), 2)
+        self.assertIsNone(entries[0]['resume'])
+        self.assertIsNone(entries[1]['resume'])
+        self.assertIn('NEW DIRECTION', entries[1]['prompt'])
+        self.assertEqual((repo / 'a.txt').read_text(), 'firstsecond')
+        self.assertEqual(result['run'].state['steps']['s1']['steers'], ['NEW DIRECTION'])
+
+    def test_steer_replace_without_resume_cancels_and_restarts_on_files(self):
+        adapter = self._nonresume_adapter()
+        repo, flow, result = self._run_nonresume_steer(adapter, '''
+            from pathlib import Path
+            root = Path(__file__).parent
+            follow = 'NEW DIRECTION' in prompt
+            tag = tag or 's1'
+            emit({'kind': 'session', 'session_id': resume or ('sess-' + tag + ('-f' if follow else ''))})
+            if not follow:
+                Path('a.txt').write_text('first')
+                (root / 'nore-started').write_text('1')
+                time.sleep(15)
+            else:
+                Path('a.txt').write_text(Path('a.txt').read_text() + 'second')
+            emit({'kind': 'message', 'text': 'ID: ' + tag + '\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''', replace=True)
+        self.assertEqual(result['steer']['delivery'], 'delivered')
+        entries = self._flow_entries(flow)
+        self.assertEqual(len(entries), 2)
+        self.assertIsNone(entries[0]['resume'])
+        self.assertIsNone(entries[1]['resume'])
+        self.assertIn('NEW DIRECTION', entries[1]['prompt'])
+        self.assertEqual((repo / 'a.txt').read_text(), 'firstsecond')
+        self.assertEqual(result['run'].state['steps']['s1']['steers'], ['NEW DIRECTION'])
+
+    def test_undelivered_steer_holds_later_steps(self):
+        repo = self._git_repo('repo_hold_steer')
+        plan = self._plan([self._step('s1'), self._step('s2')], repo)
+        state = self.root / 'hold_steer_state.json'
+        run = orch.Run(plan, state, 'rholdsteer')
+        run.state['steps']['s1'].update(status='DONE', steer_pending='The worker could not continue: boom')
+        run.save()
+        code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(run.state['steps']['s2']['status'], 'pending')
+        self.assertIn('STEER s1: not delivered. The worker could not continue: boom', out)
+
     def test_running_status_groups_quiet_steps_without_losing_action_items(self):
         steps = [dict(step_id=str(i), status='pending', phase='', error='') for i in range(20)]
         steps.append(dict(step_id='bad', status='FAILED', phase='', error='failure' * 120))
@@ -890,6 +1160,35 @@ class RunAndBatchTests(OrchestrationTestBase):
         prompt = run.review_brief(step, row)
         self.assertNotIn('界', prompt)
         self.assertIn('uncovered files directly: a.txt, new.txt', prompt)
+
+    def test_codex_review_inlines_scoped_scrubbed_changes(self):
+        repo = self._git_repo()
+        step = self._step('s1', review=True, review_provider='codex',
+                          allow=['a.txt', 'new.txt', 'large.txt', 'binary.bin'])
+        run = orch.Run(self._plan([step], repo), self.root / 'state.json', 'codexdiff')
+        run.state['snapshots']['s1'] = orch.snapshot(cwd=repo)
+        run.scrub = lambda text: text.replace('private-token', '[masked]')
+        (repo / 'a.txt').write_text('tracked private-token\n')
+        (repo / 'new.txt').write_text('untracked private-token\n')
+        (repo / 'allowed.txt').write_text('out-of-scope\n')
+        (repo / 'large.txt').write_text('界' * 4200, encoding='utf-8')
+        (repo / 'binary.bin').write_bytes(b'binary-content\x00')
+        changed = ['a.txt', 'new.txt', 'allowed.txt']
+        for make in (run.review_brief, run.rereview_brief):
+            for extra in ([], ['large.txt', 'binary.bin']):
+                with self.subTest(brief=make.__name__, extra=extra):
+                    prompt = make(step, dict(changed=changed + extra))
+                    self.assertIn('+tracked [masked]', prompt)
+                    self.assertIn('untracked [masked]', prompt)
+                    self.assertIn('Do NOT run shell commands to reread covered files', prompt)
+                    for excluded in ('private-token', 'out-of-scope', '界', 'binary-content'):
+                        self.assertNotIn(excluded, prompt)
+                    if extra:
+                        self.assertIn('Inspect only these uncovered files', prompt)
+                        self.assertIn('direct read: large.txt, binary.bin', prompt)
+                    else:
+                        self.assertIn('All scoped changes are included below', prompt)
+                        self.assertNotIn('git diff', prompt)
 
     def test_short_context_requires_known_bounded_usage(self):
         self.assertTrue(orch._short_context(dict(total_tokens=32000)))
@@ -1080,23 +1379,23 @@ class RunAndBatchTests(OrchestrationTestBase):
         config = self.home / 'profiles.json'
         config.write_text(json.dumps({'settings': {'fix_cycles': 4}}))
         self.assertEqual(orch.Run(plan, state).state['fix_cycles'], 4)
-        for bad in (False, 0, 6, '2', 2.0, None):
+        for bad in (False, 0, 'until-agreed', '2', 2.0, None):
             with self.assertRaisesRegex(orch.ProfileError, 'fix_cycles'):
                 orch.Run(dict(plan, fix_cycles=bad), state)
-        plan['fix_cycles'] = 5
+        plan['fix_cycles'] = 12
         run = orch.Run(plan, state)
-        self.assertEqual(run.state.pop('fix_cycles'), 5)
+        self.assertEqual(run.state.pop('fix_cycles'), 12)
         run.save()
         self.assertEqual(orch.Run(plan, state).state['fix_cycles'], 1)
 
-    def _two_fix_run(self, final='pass'):
+    def _two_fix_run(self, final='pass', final_review=3):
         repo = self._git_repo()
         self.flow_log = self.root / 'flow.jsonl'
         orch.ADAPTERS['claude'] = FakeAdapter
         FakeAdapter.script = str(self._script('''
             emit({'kind': 'session', 'session_id': resume or 'session-' + tag})
             if '-rev' in tag:
-                status = %r if tag == 's1-rev3' else 'needs-fix'
+                status = %r if tag == 's1-rev%d' else 'needs-fix'
                 reply = 'Status: ' + status + '\\nFindings: ' + ('none' if status == 'pass' else tag)
             else:
                 with open('a.txt', 'w') as f:
@@ -1104,10 +1403,19 @@ class RunAndBatchTests(OrchestrationTestBase):
                 reply = 'Status: done\\nVerification: pass'
             emit({'kind': 'message', 'text': 'ID: ' + tag + '\\n' + reply})
             emit({'kind': 'completed'})
-        ''' % final, log=self.flow_log))
+        ''' % (final, final_review), log=self.flow_log))
         step = self._step('s1', allow=['a.txt'], require_change=True, verify_cmd=['verify'],
                           review=True, review_provider='claude')
         return orch.Run(self._plan([step], repo), self.root / 'state.json', 'rfix')
+
+    def test_until_pass_continues_past_five_fixes(self):
+        (self.home / 'profiles.json').write_text(json.dumps({'settings': {'fix_cycles': 'until-pass'}}))
+        run = self._two_fix_run(final_review=7)
+        with patch.object(orch, 'run_verify', return_value=(0, '')):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 0, out + err)
+        tags = [json.loads(line)['tag'] for line in self.flow_log.read_text().splitlines()]
+        self.assertEqual(tags[-2:], ['s1-fix6', 's1-rev7'])
 
     def test_second_fix_verify_failure_stops_before_review(self):
         run = self._two_fix_run()
@@ -1210,7 +1518,9 @@ class RunAndBatchTests(OrchestrationTestBase):
             verify.assert_called_once()
 
     def test_resume_after_second_fix_verify_timeout(self):
+        (self.home / 'profiles.json').write_text(json.dumps({'settings': {'fix_cycles': 'until-pass'}}))
         run = self._two_fix_run()
+        self.assertEqual(run.state['fix_cycles'], 'until-pass')
         with patch.object(orch, 'run_verify', side_effect=[(0, ''), (0, ''), (124, 'timeout')]):
             code, out, err = self._capture(run.execute, out=self._out)
         self.assertEqual(code, 124, out + err)
@@ -1541,6 +1851,8 @@ class RunAndBatchTests(OrchestrationTestBase):
         with patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
                 patch.object(orch.usage, 'read_codex_local_quota', return_value=[]), \
                 patch.object(orch.usage, 'read_claude_local_quota', return_value=[]), \
+                patch.object(orch.usage, 'read_agy_local_quota', return_value=[]), \
+                patch.object(orch.usage, 'read_grok_local_quota', return_value=[]), \
                 patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')), \
                 patch.dict(os.environ, HOME=str(self.home), PATH=str(self.root)):
             cli.api.run(plan, self.root / 'api.json', run_id='api-probe', env=env)
@@ -1739,6 +2051,75 @@ class RunAndBatchTests(OrchestrationTestBase):
         with self.assertRaises(ValueError):
             orch.recover('rrecover', {'worker_id': 'wmissing', 'attempt_id': 'a2',
                                       'status': rt.RUNNING})
+
+    def test_batch_steer_continues_same_session_without_cancelling(self):
+        repo = self._git_repo('repo_batch_steer')
+        brief = self.root / 'batch_steer_brief.txt'
+        brief.write_text('[STEP_ID: s1]\nImplement s1', encoding='utf-8')
+        spec_path = self.root / 'batch_steer.json'
+        spec_path.write_text(json.dumps({
+            'batch_index': 1,
+            'steps': [{'step_id': 's1', 'kind': 'impl', 'title': 't',
+                       'provider': 'fake', 'brief_file': str(brief),
+                       'cwd': str(repo), 'allow': ['a.txt']}],
+        }), encoding='utf-8')
+        state_path = self.root / 'batch_steer_state.json'
+        flow = self.root / 'batch-steer-flow.jsonl'
+        FakeAdapter.script = str(self._script('''
+            from pathlib import Path
+            root = Path(__file__).parent
+            emit({'kind': 'session', 'session_id': resume or 'sess-bs'})
+            if not resume:
+                (root / 'bs_started').write_text('1')
+                while not (root / 'bs_go').exists():
+                    time.sleep(0.02)
+            Path('a.txt').write_text('batch')
+            emit({'kind': 'message',
+                  'text': 'ID: s1\\nStatus: done\\nVerification: pass'})
+            emit({'kind': 'completed'})
+        ''', log=flow))
+        args = Namespace(run_id='rbsteer', spec=spec_path, state=state_path, timeout=10)
+        result = {}
+
+        def target():
+            result['code'], result['out'], result['err'] = self._capture(
+                orch.cmd_run_batch, args)
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        steered = {}
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (self.root / 'bs_started').exists():
+                    saved = json.loads(state_path.read_text(encoding='utf-8'))
+                    worker = saved['steps']['s1'].get('worker_id')
+                    if worker and rt.WorkerStore(None, saved['run_id'], worker).read_state().get('session_id'):
+                        break
+                time.sleep(0.02)
+            else:
+                self.fail('batch worker did not start')
+            steer_thread = threading.Thread(target=lambda: steered.update(
+                item=steer.request_steer(state_path, 'NEW DIRECTION', 's1')))
+            steer_thread.start()
+            time.sleep(0.2)
+            (self.root / 'bs_go').write_text('1')
+            steer_thread.join(timeout=10)
+            self.assertFalse(steer_thread.is_alive())
+        finally:
+            (self.root / 'bs_go').write_text('1')
+            thread.join(timeout=15)
+            self.assertFalse(thread.is_alive(), 'batch did not finish')
+            self.launcher.wait_idle()
+        self.assertEqual(result['code'], 0, result.get('out', '') + result.get('err', ''))
+        self.assertEqual(steered['item']['delivery'], 'delivered')
+        entries = self._flow_entries(flow)
+        self.assertEqual(len(entries), 2)
+        self.assertIsNone(entries[0]['resume'])
+        self.assertEqual(entries[1]['resume'], 'sess-bs')
+        self.assertIn('NEW DIRECTION', entries[1]['prompt'])
+        saved = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['steps']['s1']['status'], 'DONE')
 
     def test_batch_recovers_existing_worker_without_duplicate(self):
         repo = self._git_repo('repo_batch')

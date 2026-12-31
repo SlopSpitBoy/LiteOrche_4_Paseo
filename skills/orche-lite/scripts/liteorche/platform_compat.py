@@ -19,6 +19,31 @@ if os.name == 'nt':
 else:
     import fcntl
 
+PI_WAKE_ENV = 'LITEORCHE_PI_WAKE'
+
+
+class ReadDenied(PermissionError):
+    def __init__(self, path):
+        super().__init__(errno.EACCES, 'Read access denied', str(path))
+
+
+def readable_exists(path):
+    """Only a missing file or parent counts as absent, even on Python 3.14+."""
+    try:
+        with path.open('rb'):
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except PermissionError as exc:
+        raise ReadDenied(path) from exc
+
+
+def read_utf8(path):
+    try:
+        return path.read_text(encoding='utf-8')
+    except PermissionError as exc:
+        raise ReadDenied(path) from exc
+
 
 def acquire_lock(path, blocking=False):
     """Return an open handle. Closing it releases the lock without unlinking it."""
@@ -158,8 +183,14 @@ def merge_env(base=None, overrides=None, *, case_insensitive=None, strip_git=Fal
 
 
 def clean_env(overrides=None, *, base=None, case_insensitive=None):
-    """Merge overrides into a parent environment without any GIT_* variables."""
-    return merge_env(base, overrides, case_insensitive=case_insensitive, strip_git=True)
+    """Keep Git overrides and the coordinator's Pi signal out of workers."""
+    env = merge_env(base, overrides, case_insensitive=case_insensitive, strip_git=True)
+    env = {key: value for key, value in env.items()
+           if key.upper() not in (PI_WAKE_ENV, 'LITEORCHE_WORKER')}
+    env['LITEORCHE_WORKER'] = '1'
+    if not any(key.upper() == 'PYTHONDONTWRITEBYTECODE' for key in env):
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
 
 
 def resolve_safe_executable(executable, cwd=None, env=None):
@@ -182,13 +213,22 @@ def resolve_safe_executable(executable, cwd=None, env=None):
                 continue
             # Search each safe folder explicitly so Windows PATHEXT still applies.
             resolved = shutil.which(name, path=folder)
-            if not resolved or not Path(resolved).is_absolute():
+            if not resolved:
                 continue
-            parent = Path(resolved).parent.resolve()
-            # Windows shutil.which may return a match from os.curdir instead.
-            if parent != folder_resolved or parent in excluded:
-                continue
-            return resolved
+            match = Path(resolved)
+            if match.is_absolute() and match.parent.resolve() == folder_resolved:
+                return resolved
+            # Windows may search curdir first. Older Python versions do not
+            # expand PATHEXT for absolute paths, so check the suffixes here.
+            if sys.platform == 'win32':
+                pathext = os.environ.get('PATHEXT') or '.COM;.EXE;.BAT;.CMD'
+                suffixes = tuple(ext for ext in pathext.split(';') if ext and '/' not in ext and '\\' not in ext)
+                if name.upper().endswith(tuple(ext.upper() for ext in suffixes)):
+                    suffixes = ('',)
+                for suffix in suffixes:
+                    candidate = Path(folder) / (name + suffix)
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        return str(candidate)
         raise FileNotFoundError('Executable not found on safe PATH: ' + name)
     resolved = shutil.which(name)
     if resolved and Path(resolved).is_absolute():
@@ -196,10 +236,10 @@ def resolve_safe_executable(executable, cwd=None, env=None):
     raise FileNotFoundError('Executable not found on safe PATH: ' + name)
 
 
-def detached_popen_kwargs():
+def detached_popen_kwargs(no_window=False):
     if os.name == 'nt':
-        return dict(close_fds=True, creationflags=(subprocess.DETACHED_PROCESS |
-                                                  subprocess.CREATE_NEW_PROCESS_GROUP))
+        console = subprocess.CREATE_NO_WINDOW if no_window else subprocess.DETACHED_PROCESS
+        return dict(close_fds=True, creationflags=console | subprocess.CREATE_NEW_PROCESS_GROUP)
     return dict(close_fds=True, start_new_session=True)
 
 
@@ -209,11 +249,8 @@ def detached_popen(args, no_window=False, **kwargs):
     ``no_window`` gives a Windows child a hidden console instead of none, so the
     console programs it starts do not open windows.
     """
-    options = detached_popen_kwargs()
+    options = detached_popen_kwargs(no_window=no_window)
     if os.name == 'nt':
-        if no_window:
-            options['creationflags'] = (subprocess.CREATE_NO_WINDOW |
-                                        subprocess.CREATE_NEW_PROCESS_GROUP)
         flags = options['creationflags'] | subprocess.CREATE_BREAKAWAY_FROM_JOB
         try:
             return subprocess.Popen(args, close_fds=True, creationflags=flags, **kwargs)

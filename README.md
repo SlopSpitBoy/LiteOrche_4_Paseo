@@ -10,10 +10,10 @@ npx skills add SlopSpitBoy/Orche-lite
 
 **First time? Let your AI set it up.** After installing, open your project in your coding app, invoke `orche-lite` (`/orche-lite` in Claude Code / Antigravity, `$orche-lite` in Codex), and ask:
 
-> Set up Orche-lite only. Check which coding tools are available, explain the permission choices, and ask before saving anything. Then check the setup and tell me what's ready. Don't start a task or send test requests to providers.
+> Set up Orche-lite only. Find my coding tools and show the setup screens in my language (Korean or English) one at a time. Don't start a task or send test requests to providers.
 
-- **`/orche-lite`** runs planned steps end-to-end: investigate, implement, verify, cross-review, and clean up.
-- **`/handoff-lite`** records progress and open questions so the next session can pick up cleanly.
+- **`/orche-lite`** runs planned steps end-to-end: investigate, implement, verify, cross-review, and clean up. While `/orche-lite` is active, all delegation—including read-only exploration, debates, implementation, and review—runs exclusively through `orche` CLI workers, not the host CLI's built-in subagents.
+- **`/handoff-lite`** records progress and open questions so the next session can pick up cleanly. It also starts when you ask to wrap up in plain words (e.g. "세션 정리해줘").
 
 Pure Python 3.9+ standard library. Zero external Python dependencies.
 
@@ -37,8 +37,8 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
 | `codex` | Yes | No | Yes | Yes | Sandbox-scope approval via `--sandbox` on retry; built-in local 5h/weekly quota reading |
 | `pi` | Yes | No | No | Yes | Print-mode JSON; prompt over stdin |
 | `gemini` | Yes | No | No | Yes | Adapter follows the documented stream-json contract (not measured against a local CLI) |
-| `agy` | Yes | No | No | Yes | Antigravity CLI 1.6.4 stream-json (`--print`, `--mode auto` for impl, `--mode plan` best-effort read-only) |
-| [Generic CLI](#generic-providers) | Optional | No | No | Optional | Configure `resume_args` and usage event mapping in `~/.liteorche/profiles.json` |
+| `agy` | Yes | No | No | Yes | Antigravity stream-json; best-effort read-only; built-in quota via `agy usage --json` |
+| [Generic CLI](#generic-providers) | Optional | No | No | Optional | Includes Grok with built-in quota via local login or environment credentials; worker features depend on configuration |
 
 `ask`, `debate`, and `review` enforce read-only mode for `claude`, `codex`, and `pi`. `agy` read-only sessions use `--mode plan` (best effort: your own `agy` allow rules can still apply). `gemini` cannot enforce read-only mode and is blocked for read-only sessions (`ask`, `debate`, `review`, `doctor --smoke`). Unless `agy` runs in `auto` mode, denied commands fail the worker — use `verify_cmd` for checks.
 
@@ -50,18 +50,22 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    ```
    Or copy `skills/orche-lite/` and `skills/handoff-lite/` from the [latest ZIP](https://github.com/SlopSpitBoy/Orche-lite/releases/latest) into `~/.agents/skills/` (Claude Code: also symlink into `~/.claude/skills/`). Optional packaged CLI from a repo checkout: `pip install .` (`orche` / `liteorche`).
 
-2. **Finish setup with your AI** using the [first-time prompt above](#orche-lite). It finds your CLIs, proposes profiles, asks for permissions once, confirms the defaults (`fix_cycles: 2`, `debate_rounds: 2`, the `workflow/` files) and runs `doctor`. Or run manually:
+2. **Finish setup in chat** using the [first-time prompt above](#orche-lite). On first setup or a full restart, reply `Start` or `시작` to the welcome screen. The wizard checks each answer, remembers progress and returns one screen at a time. It scans built-in and extra terminal tools (`dsh`, `grok`, `opencode`, `copilot`, `aider`, `kimi`, `goose`, `qwen`, `amp`, `cline`, `vibe`), offers optional Pi steering after model selection if Pi is detected and the extension is missing and not declined, and prepares five project documents and a history directory. Choose permissions, parallel work, repeat settings and six model pools: coordinator, light and heavy workers, light and heavy reviewers, and simple explorer. The wizard scans once, suggests up to two model makers per role, and offers other models under View all. Existing worker and reviewer pools seed both tiers. The coordinator assigns implementation by difficulty and review independently by risk, preferring a different model maker for review. Your AI checks the result.
+
+   **Full access (`bypass`) is recommended to avoid blocked work and Codex sandbox errors. Workers can delete files or change your system without confirmation.** Choose `auto` or `ask` for tighter controls where supported.
+
+   To resume, continue in the same project. You can ask to change individual settings or start over. For manual model entry, use a unique scanned name or `provider:model`.
+
+   Optional helper commands for the same flow:
    ```bash
    H="$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"
-   python3 "$H" init --dry-run
-   python3 "$H" init --permissions auto   # ask | auto (recommended) | bypass
-   python3 "$H" init --workflow --fix-cycles 2 --debate-rounds 2
-   python3 "$H" doctor
+   python3 "$H" setup
+   python3 "$H" setup --answer Start
    ```
    *(Windows PowerShell: use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python`.)*
 
    - **Desktop app note (Codex):** Invoke skills with `$orche-lite`. Because the default Codex workspace sandbox blocks writes to `~/.liteorche` and external CLI config directories, grant write access or use Full Access when coordinating external CLIs.
-   - **Permissions:** Chosen once during `init` and reused silently. `ask`/`debate`/review always stay read-only. `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
+   - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review always stay read-only. `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
 
 <details>
 <summary>Customizing profiles &amp; optional external usage probes</summary>
@@ -72,16 +76,15 @@ Profiles live in `~/.liteorche/profiles.json` (overridable via `LITEORCHE_HOME`)
 {
   "default": "standard",
   "profiles": {
-    "standard": {"provider": "claude", "model": "sonnet", "thinking": "medium", "description": "Standard implementation"},
-    "review": {"provider": "codex", "model": "gpt-5", "thinking": "medium", "description": "Cross-family review"}
+    "standard": {"provider": "claude", "model": "<implementation-model>", "thinking": "medium", "description": "Standard implementation"},
+    "review": {"provider": "codex", "model": "<review-model>", "thinking": "medium", "description": "Cross-family review"}
   },
   "usage_probes": [
-    {"name": "agy-quota", "provider": "agy", "argv": ["/path/to/your/probe", "--json"]}
+    {"name": "custom-quota", "provider": "custom", "argv": ["/path/to/your/probe", "--json"]}
   ]
 }
 ```
-Each `usage_probes` entry is an argv list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. 
-Codex and Claude 5h/weekly limits need no probe: Codex from local session telemetry, Claude read-only from the local Claude login, sent only to Anthropic and never stored. A working probe for either provider replaces the built-in reading. `agy` and other providers need a probe if you want quota limits.
+Replace model placeholders with names from `orche models`. For other providers, `usage_probes` runs an argument list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. A working probe for Codex or Claude replaces its built-in reading.
 
 To cap spend, set `settings.budget` in the same file (user-global only):
 
@@ -90,7 +93,7 @@ To cap spend, set `settings.budget` in the same file (user-global only):
   "claude": {"5h": {"usd": 5}, "7d": {"tokens": 2000000}}}}}}
 ```
 
-Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget is based on the local ledger, so it is not an exact cap. `run` stops before starting the next step; `run-parallel` only warns.
+Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget is based on the local ledger, so it is not an exact cap. `run` and `run-parallel` stop before starting the next step.
 
 </details>
 
@@ -108,24 +111,36 @@ Invoke the skill and say what you want in plain language. Your coordinator write
   /orche-lite --max-usage 85
   ```
 
-Other things you can just say: "do these in parallel", "have two models debate this", "change direction: keep the old format" while work runs, or "keep reviewing and fixing until it passes" (sequential runs, at most 5 rounds). `--timeout <sec>` is also accepted.
+Other things you can just say: "do these in parallel", "have two models debate this", "change direction: keep the old format" while work runs, or "keep reviewing and fixing until it passes". `--timeout <sec>` is also accepted.
 
-Wrap up a session with:
+Use `/orche-lite help` to see the guide again. The main coordinator saves progress once when the entire orchestration succeeds, not after individual steps, retries, failures, or while awaiting approval. This updates only the active workbench's `BOARD.md`, without cleanup or Git changes. Long conversations prompt a question first while work remains.
+
+Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리해줘" or "Wrap up this session", or type:
 ```
 /handoff-lite
 ```
 *(Codex starts skills with `$`: `$orche-lite` and `$handoff-lite`.)*
 
+### Usage limits
+
+`orche usage` reads quota for Codex (local session data), Claude (local login, sent only to Anthropic), Antigravity (`agy usage --json`) and Grok (local login or environment credentials). Other providers can use `usage_probes` or an optional local spending cap. [How limits work](skills/orche-lite/reference.md#usage-limits).
+
 ## Helper Commands
 
-- `init` — detect CLIs, create `~/.liteorche/profiles.json`, and save worker permissions and defaults (`--dry-run`, `--workflow`, `--permissions ask|auto|bypass`, `--fix-cycles 1-5`, `--debate-rounds 1-3`); `--workflow` adds `PLAN.md` (spec), `BOARD.md` (live status), `NOTES.md` (current investigation, no to-dos), `BACKLOG.md` (follow-ups), `DEAD_ENDS.md` (permanent constraints) and `history/` under `workflow/`
+- `setup` — start or redisplay one question; `setup --answer TEXT` checks one answer and returns the next screen. `setup restart` starts over, `setup change` changes individual settings, and `setup cancel` discards pending answers.
+- `wizard help` — show the guide without changing progress. Other `wizard STEP` commands preview individual screens outside an active setup.
+- `set` — save specific settings or model pools outside an active setup. For guided changes use `setup change`.
+- `init -n` — preview detected built-in and extra CLIs. `init` saves profiles and defaults (`--permissions ask|auto|bypass`, `--fix-cycles N|until-pass`, `--debate-rounds N|until-agreed` (N is any positive integer), `--parallel auto|prefer|ask|off`). Use `--add-cli NAME` to add a tool without changing the default.
+- `init --workflow` — create `PLAN.md`, `BOARD.md`, `NOTES.md`, `BACKLOG.md`, `DEAD_ENDS.md` and `history/` under `workflow/`.
+- `models` — list every detected CLI with its scanned models or `unavailable (reason)`. Scans run in parallel without sending prompts.
 - `doctor` — check PATH, profiles, and local auth hints without model calls (`--smoke --profile NAME` for a read-only test)
-- `profiles` — list merged profiles
-- `usage [--since-hours N]` — summarize the local token/cost ledger, built-in Codex and Claude quota, and user-global `usage_probes`
+- Optional guard hooks prevent Claude Code, Codex, Antigravity and Pi from starting other agents outside Orche-lite during an active session. Check `orche hooks status`. Use `orche hooks install --harness NAME` or `orche hooks remove --harness NAME` with `claude`, `codex`, `agy` or `pi`. Approve Codex hooks yourself in `/hooks`. Send `/orche-lite --off` to turn the guard off for this session.
+- `profiles` — list merged profiles. For coordinators in Pi or with a saved Pi profile and Pi detected, hints flag missing or outdated Pi steering. Your AI asks once per session about installation after work or immediately after saving a Pi profile. Declining stops future prompts. Your AI updates outdated copies without asking and never overwrites local edits. Workers receive no hints.
+- `usage [--since-hours N]` — summarize the local token/cost ledger, built-in Codex, Claude, Antigravity and Grok quota, and user-global `usage_probes`
 - `run` / `run-parallel` / `run-batch` — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches (`--dry-run`, `--detach`)
-- `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers in another terminal (`--once`)
+- `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers and their short model names in another terminal (`--once`)
 - `merge` / `clean` — approval-gated worktree integration and cleanup (`--approve`, `--commit`, `--force`, `--step`)
-- `approve` / `steer` — answer permission requests or redirect a running `run` step without restarting
+- `approve` / `steer` — answer permission requests or redirect a running worker without restarting (implementation, fix, review and child workers; `ask`, `debate`, `run-batch`). Tools without resume get the instruction as a follow-up after finishing; `--replace` stops the worker and restarts from its files. Undelivered instructions hold later steps and are reported
 - `ask` / `debate` — read-only investigation (1 worker) or anonymous debate (2–3 workers, `debate_rounds`, default 2)
 - `inspect` / `reply` / `cancel` / `peek` / `archive` / `cleanup` / `run-id` — worker control and bounded file inspection
 
@@ -134,7 +149,7 @@ Wrap up a session with:
 
 ### Background runs
 
-`run`, `run-parallel`, and `run-batch` accept `--detach` (`-d`): validates the plan, starts in the background, and returns the state/log paths. Keep `--state` outside the worktree. `status --state STATE --wait 270` returns as soon as action is needed; stopping `status` never stops the run. Experimental (macOS): `--wake` returns early on input.
+`run`, `run-parallel`, and `run-batch` accept `--detach` (`-d`): validates the plan, starts in the background, and returns the state/log paths. Keep `--state` outside the worktree. `status --state STATE --wait 270` returns as soon as action is needed; stopping `status` never stops the run. After your AI installs or updates Pi steering (`orche init --pi-wake install`), enter `/reload` or open a new session. A steering message lets `--wake` return immediately without storing message text. It also returns control to Pi during any running bash command, which continues in the background. Without the extension, `--wake` uses experimental input detection.
 
 ### Sequential plans
 
@@ -149,7 +164,7 @@ Wrap up a session with:
   }]
 }
 ```
-The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review with fix and re-review up to `fix_cycles` times (saved setting, default 2; a plan's `fix_cycles` of 1–5 overrides it), and prints a `STATS:` summary per step. A plan's `max_usage` stops before a step once that quota percentage is used. `steer --state STATE --message-file FILE` redirects an active `run` implementation worker without widening `allow` or permissions.
+The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review with fix and re-review up to `fix_cycles` times (saved setting, default 2; a plan's `fix_cycles` overrides it with any positive integer or `until-pass`), and prints a `STATS:` summary per step. A plan's `max_usage` stops before a step once that quota percentage is used. `steer --state STATE --message-file FILE` redirects an active worker without widening `allow` or permissions. A queued follow-up is delivered when the current work finishes, or `--replace` restarts a non-resumable worker from its changed files; an undelivered instruction stops later steps until resolved.
 
 ### Parallel plans and integration
 
@@ -161,10 +176,16 @@ The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-revie
 ```
 Each step runs in its own Git worktree with optional `setup_cmd` and `verify_cmd`. `allow: []` means no edits allowed. A failed `verify_cmd` fails only that step and keeps it out of `merge`. Preview with `merge --state STATE` / `clean --state STATE`; apply only with `--approve`.
 
+- Use parallel plans for work that does not share files; run overlapping or dependent steps sequentially.
+- Add `"review": true` and `"review_provider"` to a step for cross-review and fixes in its worktree, up to the top-level `fix_cycles` (any positive integer or `until-pass`; saved setting, default 2). It must pass review to be merged.
+- A top-level `max_usage`, the quota block limits or a spend budget stop new steps with status `limit`; a running child step can still launch work on providers that are within their limits. Rerun the same command and state to resume. This is not an exact cap.
+- A top-level `merge_verify_cmd` runs in your repository during `merge --approve`; if it fails, the applied changes are kept and nothing is committed.
+- For large independent features, `"child": true` (with `worker_provider`, `verify_cmd` and review; optional `worker_thinking`, `max_rounds` 1–5, default 3) lets a read-only coordinator plan several rounds of steps that the engine runs. It costs more tokens. See [child coordinators](skills/orche-lite/reference.md#child-coordinators).
+
 ### Batch reference &amp; permissions
 
 - `run-batch --run-id ID --spec SPEC --state STATE` runs 1–3 independent steps (`allow` lists exact editable paths). Exit codes: `0` pass, `1` fail/input, `2` invalid, `3` out-of-scope edit, `4` missing change, `5` unexpected commit, `124` timeout.
-- `watch` refreshes every 2s (read-only; columns: task title, phase, branch/worktree, status, time, target/action; `-a` includes hidden workers and their IDs; `--once` for one snapshot).
+- `watch` refreshes every 2s (read-only; columns: task title, short model name, phase, branch/worktree, status, time, target/action; `-a` includes hidden workers and their IDs; `--once` for one snapshot).
 - `approve ID --attempt-id A --request-id R --decision allow|deny` answers `live_permission` or `retry_with_approval` (Codex retry also accepts `--sandbox read-only|workspace-write`).
 - Add `--json` to `status`, `steer`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, or `cancel` for a single JSON envelope (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) with secret redaction.
 
@@ -172,7 +193,7 @@ Each step runs in its own Git worktree with optional `setup_cmd` and `verify_cmd
 
 ### Code mode
 
-Prefer built-in commands for single tasks. For multiple lookups or condensing long results, script `--json` calls outside the worktree and preview before execution:
+Prefer direct `orche` commands for single tasks. For multiple lookups or condensing long results, script `--json` calls outside the worktree and preview before execution:
 
 ```python
 import json
@@ -283,9 +304,11 @@ Add any headless CLI under `providers` in user-global `~/.liteorche/profiles.jso
       ]
     }
   },
-  "profiles": {"deepseek": {"provider": "dsh"}}
+  "profiles": {"deepseek": {"provider": "dsh", "model": "/absolute/path/to/model.yml"}}
 }
 ```
+
+For `dsh`, replace the example path with the absolute path to a patch file, not a model name. Follow [Setup](skills/orche-lite/reference.md#setup) to set `agent-default-model` → `config.model` and verify the patch.
 
 </details>
 

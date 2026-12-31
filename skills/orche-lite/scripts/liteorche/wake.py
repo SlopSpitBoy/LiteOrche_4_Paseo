@@ -1,7 +1,7 @@
 """Notice that the program running a blocking wait has received user input.
 
-Only ancestor processes are looked at, and only their counters or the time their
-terminal was last read: never message text, command lines or the program's files.
+Pi can publish a private pending flag. Otherwise look only at ancestor process
+counters or the time their terminal was last read, never message text.
 Experimental. Anything that cannot be read raises, and ``Detector`` then turns
 into a plain sleep.
 """
@@ -9,14 +9,18 @@ into a plain sleep.
 from collections import namedtuple
 import ctypes
 import glob
+import json
 import os
+from pathlib import Path
 import re
+import stat
 import statistics
 import sys
 import time
 
 from . import runtime as rt
-from .platform_compat import acquire_lock, atomic_write_json
+from .platform_compat import PI_WAKE_ENV, acquire_lock, atomic_write_json
+from .watch import _pid_alive
 
 CAP = 270          # a longer wait would let a 5-minute prompt cache go cold
 CALIBRATE = 45
@@ -41,6 +45,38 @@ WRAPPERS = frozenset((
 
 # ``tty`` is a device number or None; ``start`` tells a reused pid apart.
 Process = namedtuple('Process', 'pid ppid name start tty')
+
+
+def pi_pending():
+    """True or False from a live Pi extension; None selects the usual detector."""
+    name = os.environ.get(PI_WAKE_ENV)
+    if not name:
+        return None
+    try:
+        path = Path(name)
+        for attempt in range(3):
+            try:
+                info = path.lstat()
+                # The extension refreshes the file every ten seconds, even when idle.
+                if (not path.is_absolute() or not stat.S_ISREG(info.st_mode) or info.st_size > 128
+                        or abs(time.time() - info.st_mtime) > 30):
+                    return None
+                with path.open('rb') as stream:
+                    data = json.loads(stream.read(129))
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 2:
+                    return None
+                time.sleep(0.02)
+        if not isinstance(data, dict):
+            return None
+        pid, pending = data.get('pid'), data.get('pending')
+        if (type(pid) is int and 0 < pid < 2 ** 31 and type(pending) is bool
+                and _pid_alive(pid)):
+            return pending
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def is_wrapper(name):

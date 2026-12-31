@@ -1,5 +1,7 @@
 """Parallel worktree runs and their merge and cleanup commands."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from copy import deepcopy
 import datetime
 import hashlib
 import json
@@ -10,16 +12,29 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import runtime as rt
+from . import steer
 from .git_checks import GitError
-from .platform_compat import (atomic_write_json, clean_env, env_value, is_locked, merge_env,
-                              redact, run_process_group, secret_values)
+from .platform_compat import (_windows_job, atomic_write_json, clean_env, env_value, is_locked,
+                              merge_env, redact, resolve_safe_executable, run_process_group,
+                              secret_values, terminate_process_tree)
 from .profiles import ProfileError
 
 
 SETUP_OUTPUT = re.compile(r"Setup failed \((-?\d+)\): (.*)", re.DOTALL)
+
+
+def _verify_command(value, name):
+    if isinstance(value, str):
+        if not value.strip():
+            raise orch.RunError(f'{name} must not be empty', code=2)
+    elif value is not None and not (isinstance(value, list) and value and all(
+            isinstance(arg, str) and arg for arg in value)):
+        raise orch.RunError(f'{name} must be a string or list', code=2)
+    return value
 
 
 class ParallelRun:
@@ -69,6 +84,7 @@ class ParallelRun:
         if not isinstance(mp, int) or isinstance(mp, bool) or mp < 1:
             raise orch.RunError("max_parallel must be an integer >= 1", code=2)
         self.max_parallel = mp
+        self.max_usage = orch._max_usage(plan)
 
         self.branch_prefix = plan.get("branch_prefix") or "liteorche"
         if not isinstance(self.branch_prefix, str) or not self.branch_prefix.strip():
@@ -87,6 +103,7 @@ class ParallelRun:
         if timeout is not None and (not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0):
             raise orch.RunError("timeout must be a positive integer", code=2)
 
+        merge_verify = _verify_command(plan.get('merge_verify_cmd'), 'merge_verify_cmd')
         steps = plan.get("steps")
         if not isinstance(steps, list) or not steps:
             raise orch.RunError("plan requires non-empty steps[]", code=2)
@@ -111,6 +128,11 @@ class ParallelRun:
             if not isinstance(allow, list) or not all(isinstance(p, str) and p for p in allow):
                 raise orch.RunError(f"step {sid}: allow must be a list of paths", code=2)
             step["allow"] = allow
+            if step.get('review') and (not isinstance(step.get('review_provider'), str)
+                                       or not step['review_provider'].strip()):
+                raise orch.RunError(f'step {sid}: review_provider required when review is true', code=2)
+            if step.get('review') and not isinstance(step.get('require_change', True), bool):
+                raise orch.RunError(f'step {sid}: require_change must be boolean', code=2)
             for key in ("thinking", "mode"):
                 if step.get(key) is not None and not isinstance(step[key], str):
                     raise orch.RunError(f"step {sid}: {key} must be a string", code=2)
@@ -129,20 +151,9 @@ class ParallelRun:
                 else:
                     raise orch.RunError(f"step {sid}: setup_cmd must be a string or list", code=2)
             step["setup_cmd"] = setup_cmd
-            verify_cmd = step.get("verify_cmd")
-            if verify_cmd is not None:
-                if isinstance(verify_cmd, str):
-                    if not verify_cmd.strip():
-                        raise orch.RunError(
-                            f"step {sid}: verify_cmd must not be empty", code=2)
-                elif isinstance(verify_cmd, list) and verify_cmd and all(
-                    isinstance(x, str) and x for x in verify_cmd
-                ):
-                    pass
-                else:
-                    raise orch.RunError(
-                        f"step {sid}: verify_cmd must be a string or list", code=2)
-            step["verify_cmd"] = verify_cmd
+            step['verify_cmd'] = _verify_command(step.get('verify_cmd'), f'step {sid}: verify_cmd')
+            if 'child' in step:
+                child.validate_step(step, orch.profile_home_for(home, self.env), self.cwd)
             env = step.get("env")
             if env is not None:
                 if not isinstance(env, dict):
@@ -206,6 +217,44 @@ class ParallelRun:
                 "merged_steps": [],
                 "cleaned_steps": [],
             }
+        if merge_verify is not None:
+            self.state['merge_verify_cmd'] = merge_verify
+            self.state.setdefault('merge_verify_timeout', timeout or 540)
+        self.reviewed = any(step.get('review') for step in self.steps)
+        self._state_lock = threading.RLock()
+        self._verify_lock = threading.Lock()
+        self.steer_notes = []
+        self._interrupted = threading.Event()
+        if 'fix_cycles' in plan:
+            orch.validate_setting('fix_cycles', plan['fix_cycles'])
+        if self.reviewed:
+            if 'fix_cycles' not in self.state:
+                self.state['fix_cycles'] = (plan['fix_cycles'] if 'fix_cycles' in plan else
+                                            orch.load_setting('fix_cycles', orch.profile_home_for(home, self.env)))
+            orch.validate_setting('fix_cycles', self.state['fix_cycles'])
+            for key in ('snapshots', 'review_snapshots', 'fix_snapshots'):
+                self.state.setdefault(key, {})
+            for step in self.steps:
+                sid = step['step_id']
+                row = self.state['steps'][sid]
+                step['review'] = bool(step.get('review'))
+                step.setdefault('require_change', bool(step['allow']) and step['review'])
+                if 'review_required' not in row:
+                    # Earlier parallel runs ignored review, even when the plan requested it.
+                    if row['status'] != 'pending':
+                        row.setdefault('attempts', None)
+                    if row['status'] == 'DONE' and step['review'] and sid not in self.state['merged_steps']:
+                        row['status'] = 'RUNNING'
+                    if row.get('verify_rc') == 0:
+                        row['verify_done_phase'] = 'impl'
+                        row['verify_started'] = False
+                row['review_required'] = step['review']
+                if step.get('child'):
+                    row.setdefault('phase', 'child')
+                    row.setdefault('round', 0)
+                    row['max_rounds'] = step['max_rounds']
+                for key, value in orch.Run._new_row().items():
+                    row.setdefault(key, value)
         self._step_errors = {}
         self._step_changes = {}
         self.last_output = ""
@@ -252,18 +301,71 @@ class ParallelRun:
             return step_env
         return merge_env(self.process_env, step_env)
 
+    def _run_command(self, cmd, *, cwd, env, timeout, combine_output=False):
+        # Pool threads don't receive Ctrl-C. Poll the same process group (and Windows
+        # job) throughout communicate, including when a descendant holds the pipes.
+        if self._interrupted.is_set():
+            raise KeyboardInterrupt
+        if isinstance(cmd, list):
+            cmd = [resolve_safe_executable(cmd[0], cwd=cwd, env=env), *cmd[1:]]
+        options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt'
+                   else dict(start_new_session=True))
+        job = _windows_job() if os.name == 'nt' else None
+        if job is not None:
+            options['creationflags'] |= job.CREATE_SUSPENDED
+        try:
+            with subprocess.Popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str),
+                                  stdout=subprocess.PIPE, encoding='utf-8', errors='replace',
+                                  stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
+                                  **options) as proc:
+                try:
+                    if job is not None:
+                        job.start(proc)
+                    deadline = time.monotonic() + timeout
+                    while not self._interrupted.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(cmd, timeout)
+                        try:
+                            stdout, stderr = proc.communicate(timeout=min(.1, remaining))
+                        except subprocess.TimeoutExpired:
+                            continue
+                        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+                    raise KeyboardInterrupt
+                except BaseException:
+                    try:
+                        if job is None or not job.terminate():
+                            terminate_process_tree(proc.pid)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                    finally:
+                        if proc.poll() is None:
+                            try:
+                                proc.kill()
+                            except PermissionError:
+                                if os.name != 'nt':
+                                    raise
+                        if os.name == 'nt':
+                            # Do not wait on reader threads if a descendant kept a pipe open.
+                            proc.stdout = proc.stderr = None
+                    raise
+        finally:
+            if job is not None:
+                job.close()
+
     def _run_setup(self, wt, wt_info, setup_cmd, env, timeout):
-        if self.process_env is None:
+        if self.process_env is None and not self.reviewed:
             return wt.run_setup(wt_info, setup_cmd, env=env, timeout=timeout)
         injected = wt.build_worktree_env(wt_info)
         extra = {key: value for key, value in (env or {}).items() if key not in injected}
-        overrides = merge_env(self.process_env, wt.build_worktree_env(wt_info, extra))
-        variables = clean_env(overrides=overrides)
+        variables = clean_env(overrides=self._child_env(wt.build_worktree_env(wt_info, extra)))
+        runner = self._run_command if self.reviewed else run_process_group
         try:
-            result = run_process_group(setup_cmd, cwd=wt_info['path'], env=variables,
-                                       timeout=timeout, combine_output=True)
+            result = runner(setup_cmd, cwd=wt_info['path'], env=variables,
+                            timeout=timeout, combine_output=True)
         except subprocess.TimeoutExpired as exc:
-            raise wt.WorktreeError(f'Setup timed out after {timeout}s') from exc
+            error = TimeoutError if self.reviewed else wt.WorktreeError
+            raise error(f'Setup timed out after {timeout}s') from exc
         except (OSError, ValueError) as exc:
             raise wt.WorktreeError(f'Setup failed: {exc}') from exc
         if result.returncode:
@@ -282,7 +384,7 @@ class ParallelRun:
         lines = [
             f"PARALLEL RUN: {self.run_id} | repo: {self.repo_root} | "
             f"base_sha: {self.base_sha[:12]} | max_parallel: {self.max_parallel}",
-            "STEP | PROFILE | BRANCH | SETUP | VERIFY",
+            "STEP | PROFILE | BRANCH | SETUP | VERIFY" + (" | REVIEW" if self.reviewed else ""),
         ]
         for step in self.steps:
             profile = step["provider"]
@@ -300,7 +402,9 @@ class ParallelRun:
                 self._planned_branch(step["step_id"]),
                 setup or "-",
                 verify or ("-" if step.get("read_only") else "none (unverified)"),
-            ]))
+            ] + ([step['review_provider'] if step['review'] else 'no'] if self.reviewed else [])))
+        if self.state.get('merge_verify_cmd') is not None:
+            lines.append(f"merge_verify_cmd: {self.state['merge_verify_cmd']}")
         text = orch.cap_output(self.scrub("\n".join(lines)), orch.OUTPUT_LIMIT)
         sink = out if out is not None else emit
         if sink is not None:
@@ -332,43 +436,37 @@ class ParallelRun:
                 return wt_info
         return None
 
+    def _ensure_worktree(self, wt, sid, row, save):
+        wt_info = self._worktree_for(sid)
+        if wt_info is None:
+            core_home = (rt.ScopedHome(self.home, self.env)
+                         if self.process_env is not None and self.env is not None
+                         else self.home)
+            wt_info = wt.create_worktree(
+                self.repo_root, self.run_id, sid, self.base_sha,
+                worktree_root=self.worktree_root, branch_prefix=self.branch_prefix, home=core_home)
+            self.state['worktrees'].append(wt_info)
+            row['worktree_path'] = str(wt_info.get('path', ''))
+            row['branch'] = str(wt_info.get('branch', ''))
+            save()
+        return wt_info
+
+    def _setup_step(self, wt, wt_info, step, row, save):
+        env = wt.build_worktree_env(wt_info, step.get('env'))
+        if step.get('setup_cmd') is not None and not row.get('setup_done'):
+            result = self._run_setup(wt, wt_info, step['setup_cmd'], env, step['timeout'])
+            if isinstance(result, dict) and (
+                    result.get('ok') is False or result.get('returncode', 0) != 0):
+                raise wt.WorktreeError(result.get('error') or result.get('stderr') or 'setup_cmd failed')
+            row['setup_done'] = True
+            save()
+        return env
+
     def _start_step(self, wt, step, row):
-        sid = step["step_id"]
+        sid = step['step_id']
         try:
-            wt_info = self._worktree_for(sid)
-            if wt_info is None:
-                core_home = (rt.ScopedHome(self.home, self.env)
-                             if self.process_env is not None and self.env is not None
-                             else self.home)
-                wt_info = wt.create_worktree(
-                    self.repo_root,
-                    self.run_id,
-                    sid,
-                    self.base_sha,
-                    worktree_root=self.worktree_root,
-                    branch_prefix=self.branch_prefix,
-                    home=core_home,
-                )
-                self.state["worktrees"].append(wt_info)
-                row["worktree_path"] = str(wt_info.get("path", ""))
-                row["branch"] = str(wt_info.get("branch", ""))
-                self.save()
-            env = wt.build_worktree_env(wt_info, step.get("env"))
-            if step.get("setup_cmd") is not None and not row.get("setup_done"):
-                setup_res = self._run_setup(
-                    wt, wt_info, step["setup_cmd"], env, step["timeout"]
-                )
-                if isinstance(setup_res, dict) and (
-                    setup_res.get("ok") is False or setup_res.get("returncode", 0) != 0
-                ):
-                    msg = setup_res.get("error") or setup_res.get("stderr") or "setup_cmd failed"
-                    msg = str(msg)
-                    self._step_errors[sid] = msg
-                    row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
-                    self.save()
-                    return
-                row["setup_done"] = True
-                self.save()
+            wt_info = self._ensure_worktree(wt, sid, row, self.save)
+            env = self._setup_step(wt, wt_info, step, row, self.save)
             spec = dict(
                 step_id=sid,
                 title=step["title"], allow=step["allow"],
@@ -639,6 +737,40 @@ class ParallelRun:
             raise GitError(f"cannot resolve git HEAD: {root}")
         orch.staged_entries(cwd=root)
 
+    def _apply_pending_steer(self, step, row):
+        """Deliver a steer request to a non-reviewed implementation worker."""
+        worker = row.get('impl_worker_id')
+        if (not worker or row.get('status') not in ('launching', 'RUNNING', 'NEEDS_INPUT')
+                or row.get('phase', 'impl') != 'impl'):
+            return False
+        try:
+            store = orch.recover(self.run_id, row, **self._rt_kwargs())
+            state = orch.current(store, row)
+        except (OSError, ValueError, KeyError):
+            return False
+        attempt = state.get('attempt_id')
+        record = steer.read(store, attempt) if attempt else None
+        if not record or record.get('status') not in steer.OPEN:
+            return False
+        host = _WorktreeStep(self, step)
+        host.cwd = Path(row.get('worktree_path') or '')
+        host.row.setdefault('changed', [])
+        host._steer_interrupt = None
+        try:
+            if record.get('mode') == 'followup':
+                if state.get('status') != rt.COMPLETED:
+                    return False
+                host._deliver_followup(step, host.row, store, record)
+            elif record.get('replace'):
+                host._apply_replace(step, host.row, store, record,
+                                    time.monotonic() + step['timeout'])
+            else:
+                host._apply_steer(step, host.row, store, record,
+                                  time.monotonic() + step['timeout'])
+        finally:
+            self.steer_notes.extend(host.steer_notes)
+        return True
+
     def execute(self, timeout=None, *, out=None, emit=None):
         wt = orch._require_worktrees()
         rows = self.state['steps']
@@ -648,34 +780,82 @@ class ParallelRun:
             saved = self.state.setdefault('merged_snapshots', {})
             saved.update({sid: previous[sid] for sid in merged if sid in previous})
         self.state['prediction'] = None
+        if self.state.get('stop_reason') == 'limit':
+            self.state.pop('stop_reason')
+            self.state.pop('limit_reason', None)
         pending = [s for s in self.steps if rows[s['step_id']]['status'] == 'pending']
         by_id = {s['step_id']: s for s in self.steps}
         rt.permission_notice(
-            ((s['provider'], str(self.cwd), s.get('mode')) for s in pending
-             if not s.get('read_only')),
+            ((s['worker_provider'] if s.get('child') else s['provider'], str(self.cwd), s.get('mode'))
+             for s in pending if not s.get('read_only')),
             orch.profile_home_for(self.home, self.env))
         for step in self.steps:
             step.setdefault('timeout', timeout or self.default_timeout or 540)
-        warnings = []
-        config_home = orch.profile_home_for(self.home, self.env)
-        _, budget = orch.load_budget(config_home)
-        if pending and budget:
-            root = rt.runtime_root(home=self.home, env=self.env)
-            providers = dict.fromkeys(orch.resolve_profile(s['provider'], home=config_home,
-                                                           project_dir=self.cwd)['provider']
-                                      for s in pending)
-            for provider in providers:
-                reason, incomplete = orch.usage.check_budget(root, provider, budget.get(provider, {}))
-                for message in incomplete + ([reason] if reason else []):
+        warnings = orch.start_warnings(self)
+        for warning in warnings:
+            orch._emit(out if out is not None else emit, self.scrub(warning))
+        check_usage = orch._usage_checker(self)
+        limit_reason = ''
+
+        usage_lock = threading.Lock()
+
+        def check_launch(step):
+            nonlocal limit_reason
+            with usage_lock:
+                reason, messages = check_usage(step)
+                for message in messages:
                     warning = f'WARNING: {message}; parallel budget is not a hard cap.'
                     warnings.append(warning)
                     orch._emit(out if out is not None else emit, self.scrub(warning))
+                if reason:
+                    limit_reason = self.scrub(reason, reason=True)[:300]
+                return not reason
+
+        self._check_launch = check_launch
+
+        def next_pending():
+            if any(r.get('steer_pending') for r in rows.values()):
+                pending.clear()  # Hold later steps until the instruction is delivered.
+                return None
+            step = pending.pop(0)
+            if limit_reason or not check_launch(step):
+                pending.clear()  # Stop scheduling, not the workers already in flight.
+                return None
+            return step
+
         live = ('launching', 'RUNNING', 'NEEDS_INPUT')
         timed_out = False
         active = [sid for sid, row in rows.items() if row['status'] in live]
+        if self.reviewed:
+            # Resume existing workers first. Each task owns a slot through its last review.
+            resume = [s for s in self.steps
+                      if rows[s['step_id']]['status'] not in ('pending', 'DONE', 'FAILED')]
+            self.save()
+            self._interrupted = threading.Event()
+            with ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
+                try:
+                    waiting = {pool.submit(_WorktreeStep(self, step).execute, wt) for step in resume}
+                    while pending or waiting:
+                        # Never queue unchecked implementations behind occupied slots.
+                        while pending and len(waiting) < self.max_parallel:
+                            step = next_pending()
+                            if step is None:
+                                break
+                            waiting.add(pool.submit(_WorktreeStep(self, step).execute, wt))
+                        # An unbounded wait can defer Ctrl-C on Windows.
+                        done, waiting = wait(waiting, timeout=.1)
+                        for future in done:
+                            if future.result() == 124:
+                                timed_out = True
+                except KeyboardInterrupt:
+                    self._interrupted.set()
+                    raise
+            active = []
         while pending or active:
             while pending and len(active) < self.max_parallel:
-                step = pending.pop(0)
+                step = next_pending()
+                if step is None:
+                    break
                 sid = step['step_id']
                 row = rows[sid]
                 row['started_at_epoch'] = time.time()
@@ -687,6 +867,23 @@ class ParallelRun:
                 row = rows[sid]
                 step = by_id[sid]
                 row.setdefault('started_at_epoch', time.time())
+                try:
+                    if self._apply_pending_steer(step, row):
+                        row = rows[sid]
+                except orch.RunError as exc:
+                    timed_out = timed_out or exc.code == 124
+                    message = str(exc) or type(exc).__name__
+                    self._step_errors[sid] = message
+                    if getattr(exc, 'status', None) == 'NEEDS_INPUT':
+                        row['status'] = 'NEEDS_INPUT'
+                    else:
+                        row['status'] = 'FAILED'
+                    row['error'] = self._redact_verify_text(step, message,
+                                                            mask_trailing=True)[:300]
+                    self.save()
+                    if row['status'] not in live:
+                        active.remove(sid)
+                    continue
                 self._observe_step(step, row)
                 if (row['status'] in ('launching', 'RUNNING') and
                         time.time() >= row['started_at_epoch'] + step['timeout']):
@@ -708,7 +905,7 @@ class ParallelRun:
                 break
             time.sleep(.15)
 
-        if not active and all(self._stopped(row) for row in rows.values()):
+        if not self.reviewed and not active and all(self._stopped(row) for row in rows.values()):
             for step in self.steps:
                 row = rows[step['step_id']]
                 if (row['status'] == 'DONE' and step.get('verify_cmd') is not None
@@ -731,9 +928,27 @@ class ParallelRun:
                 if rc == 124:
                     timed_out = True
 
-        if not active and all(self._stopped(row) for row in rows.values()):
+        excluded = set(self.state.get('cleaned_steps', [])) | set(merged)
+        if limit_reason:
+            # Interrupted setup can leave a worktree even for a pending step.
+            excluded.update(sid for sid, row in rows.items() if row['status'] == 'pending')
+        if self.reviewed:
+            for sid, row in rows.items():
+                if sid in excluded:
+                    continue
+                if row['status'] == 'DONE':
+                    if row.get('review_required') and row.get('review_status') != 'pass':
+                        self._fail_step(sid, f'{sid} review not passed')
+                    elif ((by_id[sid].get('verify_cmd') and row.get('verify_rc') != 0)
+                          or ((by_id[sid].get('verify_cmd') or row.get('review_required'))
+                              and not row.get('verify_sha256'))):
+                        self._fail_step(sid, f'{sid} missing verified content')
+                    elif not self._stopped(row):
+                        self._fail_step(sid, 'Worker stop not confirmed')
+                if row['status'] != 'DONE':
+                    excluded.add(sid)
+        if self.reviewed or (not active and all(self._stopped(row) for row in rows.values())):
             try:
-                excluded = set(self.state.get('cleaned_steps', [])) | set(merged)
                 remaining = [item for item in self.state['worktrees']
                              if item['step_id'] not in excluded]
                 valid = []
@@ -802,6 +1017,8 @@ class ParallelRun:
         elif not active:
             self.state['prediction'] = {'error': 'Worker stop not confirmed'}
 
+        if limit_reason:
+            self.state.update(stop_reason='limit', limit_reason=limit_reason)
         self.save()
 
         lines = [
@@ -813,6 +1030,8 @@ class ParallelRun:
             sid = step["step_id"]
             row = self.state["steps"][sid]
             parts = [sid, row["status"]]
+            if step.get('review'):
+                parts.append(f"({orch.phase_label(row)}; review: {row['review_status'] or 'pending'})")
             if row.get("branch"):
                 parts.append(row["branch"])
             if row.get("error"):
@@ -851,11 +1070,26 @@ class ParallelRun:
             else:
                 lines.append("PREDICTION: clean")
 
-        if any(self.state["steps"][s["step_id"]]["status"] == "NEEDS_INPUT" for s in self.steps):
-            lines.append(orch.APPROVAL_NEXT)
+        for note in self.steer_notes:
+            lines.append(self.scrub(note))
+            keep.append(lines[-1])
+        if limit_reason:
+            lines.append(f'STATUS: limit | {limit_reason}; parallel budget is not a hard cap.')
+            keep.append(lines[-1])
+        if any(row['status'] == 'NEEDS_INPUT' for row in rows.values()):
+            next_line = orch.APPROVAL_NEXT
+            if limit_reason:
+                next_line = next_line.removesuffix('.') + ' when the limit clears.'
+            lines.append(next_line)
+        elif limit_reason:
+            lines.append('NEXT: Rerun the same command and state when the limit clears.')
         else:
             lines.append(f"NEXT: merge|clean --state {self.state_path} (preview; "
                          "add --approve only with user approval)")
+            if (not timed_out and pred and 'error' not in pred
+                    and all(row['status'] == 'DONE' for row in rows.values())):
+                keep.append(lines[-1])
+                lines.append(orch.HANDOFF_NEXT)
         keep.append(lines[-1])
         output = "\n".join(lines)
         self.last_output = '\n'.join(warnings + [output])
@@ -873,6 +1107,8 @@ class ParallelRun:
             return 124
         if not pred or 'error' in pred:
             return 1
+        if limit_reason and all(row['status'] in ('DONE', 'pending', 'limit') for row in rows.values()):
+            return 0
         if all(self.state["steps"][s["step_id"]]["status"] == "DONE" for s in self.steps):
             return 0
         return 1
@@ -926,6 +1162,10 @@ def format_merge(result, args):
     if result.get('commit_sha'):
         head.append('commit: ' + result['commit_sha'])
     lines = [' | '.join(head)]
+    if result.get('merge_verify_cmd') is not None:
+        lines.append(f"merge_verify_cmd: {result['merge_verify_cmd']}")
+        if result.get('merge_verified'):
+            lines.append('Merge verification passed.')
     lines.extend('%s: %s' % (item['step_id'], ', '.join(item.get('changed_files') or []) or 'no changes')
                  for item in plan)
     lines.extend('CONFLICT %s' % ', '.join(item.get('files') or []) if item.get('files')
@@ -956,10 +1196,19 @@ def cmd_merge(args):
     from . import api
     try:
         result = api.merge(args.state, approve=args.approve, commit=args.commit,
-                           step_ids=args.step, legacy=True)
-        sys.stdout.write(orch.cap_output(format_merge(result, args)) + "\n")
+                           step_ids=args.step, legacy=True, _require_preview=True)
+        if result.get('merge_verify_output'):
+            path = Path(args.state).resolve()
+            log = path.with_name(path.name + '.merge-verify.log')
+            try:
+                orch.write_private(log, (result['merge_verify_output'] + '\n').encode('utf-8', 'backslashreplace'))
+                result['error'] += f'; log: {log}'
+            except OSError:
+                pass
+        keep = ['ERROR: %s' % result['error']] if result.get('error') else []
+        sys.stdout.write(orch.cap_output(format_merge(result, args), keep=keep) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
-            sys.exit(1)
+            sys.exit(124 if result.get('merge_verify_rc') == 124 else 1)
     except api.LiteOrcheError as exc:
         if exc.code == 'git_error':
             sys.stderr.write(f"{exc.message}\n")
@@ -972,7 +1221,7 @@ def cmd_clean(args):
     from . import api
     try:
         result = api.clean(args.state, approve=args.approve, force=args.force,
-                           step_ids=args.step, legacy=True)
+                           step_ids=args.step, legacy=True, _require_preview=True)
         sys.stdout.write(orch.cap_output(format_clean(result, args)) + "\n")
         if isinstance(result, dict) and result.get("ok") is False:
             sys.exit(1)
@@ -985,5 +1234,209 @@ def cmd_clean(args):
 
 
 # Import after definitions because orchestration re-exports this module's commands.
-from . import orchestration as orch
+from . import orchestration as orch, child
+
+
+class _WorktreeStep(orch.Run):
+    """Run one sequential step against private state, publishing complete checkpoints."""
+
+    def __init__(self, parent, step):
+        self.parent = parent
+        self._check_launch = getattr(parent, '_check_launch', None)
+        self.step = dict(step)
+        self.sid = sid = step['step_id']
+        self.run_id = parent.run_id
+        self.state_path = parent.state_path
+        self.home, self.env, self.process_env = parent.home, parent.env, parent.process_env
+        self.scrub = parent.scrub
+        self._saved_state_hash = None
+        self._retry_fix_sha256 = None
+        self.verify_outputs = {}
+        self.steer_notes = []
+        self.row = deepcopy(parent.state['steps'][sid])
+        self.state = {'fix_cycles': parent.state.get('fix_cycles')}
+        for key in ('snapshots', 'fix_snapshots', 'review_snapshots'):
+            saved = parent.state.get(key) or {}
+            self.state[key] = {sid: deepcopy(saved[sid])} if sid in saved else {}
+        # Include setup changes and work done by an older parallel implementation.
+        self.state['snapshots'].setdefault(sid, {'git': True, 'head': parent.base_sha})
+        self._steer_interrupt = getattr(parent, '_interrupted', None)
+
+    def save(self):
+        parent, sid = self.parent, self.sid
+        # A quota pause happens before dispatch, so the cancelled fix still owns its edits.
+        if self._retry_fix_sha256 and self.row.get('paused_phase') == 'fix':
+            self.row['retry_worker'] = self._retry_fix_sha256
+        work = self.row.get('child_work')
+        if work and work.get('worker_id'):
+            # Keep the normal approval and status paths pointed at the active attempt.
+            for key in ('worker_id', 'attempt_id', 'impl_worker_id', 'impl_attempt_id', 'read_only'):
+                self.row[key] = work.get(key)
+            if self.row['status'] != 'FAILED':
+                self.row['status'] = 'RUNNING' if work['status'] == 'DONE' else work['status']
+        with parent._state_lock:
+            parent.state['steps'][sid] = deepcopy(self.row)
+            for key in ('snapshots', 'fix_snapshots', 'review_snapshots'):
+                if key in parent.state and sid in self.state[key]:
+                    parent.state[key][sid] = deepcopy(self.state[key][sid])
+            parent._step_changes[sid] = list(self.row.get('changed') or [])
+            parent.save()
+
+    def _check_content(self, expected):
+        if not expected or self.parent._worktree_fingerprint(self.cwd) != expected:
+            raise orch.RunError(f'{self.sid} worktree content changed after verification')
+
+    def start_worker_phase(self, step, row, phase, *args, **kwargs):
+        if self.parent._interrupted.is_set():
+            raise KeyboardInterrupt
+        if phase != 'impl':
+            # An interrupted fix may have partially edited the verified files.
+            self._check_content(self._retry_fix_sha256 or row.get('verify_sha256'))
+        worker = super().start_worker_phase(step, row, phase, *args, **kwargs)
+        self._retry_fix_sha256 = None
+        return worker
+
+    def wait_worker(self, row, tag, timeout, step=None):
+        if step is not None:
+            # Implementation, fix, review and child workers accept steer requests, with one full budget.
+            if row.get('child_worker') or (row.get('max_rounds') and row.get('phase') == 'child'):
+                # A steer request names the plan step; the child worker keeps its own tag.
+                step = dict(step, step_id=self.sid)
+            try:
+                return super().wait_worker(row, tag, timeout, step=step)
+            except orch.RunError as exc:
+                if exc.code != 124:
+                    raise
+                store = orch.recover(self.run_id, row, **self._rt_kwargs())
+                orch.cancel_worker(store)
+                if self.parent._stopped(row) and store.read_state()['status'] == rt.CANCELLED:
+                    row['retry_worker'] = self.parent._worktree_fingerprint(self.cwd)
+                raise orch.RunError(f'{tag} timeout after {timeout}s', code=124)
+        # Review/fix/child phases: poll so a coordinator interrupt can leave workers
+        # detached and resumable rather than waiting for every worker timeout.
+        deadline = time.monotonic() + timeout
+        while not self.parent._interrupted.is_set():
+            try:
+                return super().wait_worker(row, tag, min(1, deadline - time.monotonic()))
+            except orch.RunError as exc:
+                if exc.code != 124:
+                    raise
+                if time.monotonic() < deadline:
+                    continue
+                store = orch.recover(self.run_id, row, **self._rt_kwargs())
+                orch.cancel_worker(store)
+                if self.parent._stopped(row) and store.read_state()['status'] == rt.CANCELLED:
+                    row['retry_worker'] = self.parent._worktree_fingerprint(self.cwd)
+                raise orch.RunError(f'{tag} timeout after {timeout}s', code=124)
+        raise KeyboardInterrupt
+
+    def _resume_cancelled(self, row):
+        self._check_content(row['retry_worker'])
+        # Go back only to the dispatch boundary for the confirmed cancelled attempt.
+        phase = row['phase']
+        if phase == 'child':
+            row.update(child_waiting=False, child_worker_id='', status='RUNNING')
+        elif phase == 'impl':
+            if not self.parent._check_launch(self.step):
+                row.update(status='limit', error='')
+                self.save()
+                return False
+            row['status'] = 'pending'
+        elif phase == 'review':
+            row.update(phase='impl', worker_id=row['impl_worker_id'], attempt_id=row['impl_attempt_id'])
+        elif phase == 'fix':
+            self._retry_fix_sha256 = row['retry_worker']
+            row['fix_pending'] = True
+        else:
+            row['phase'] = 'fix'
+        row.pop('retry_worker')
+        return True
+
+    def verify_step(self, step, row):
+        phase = 'impl' if row['phase'] == 'impl' else f'fix-{self._cycle(row)}'
+        if row.get('verify_done_phase') == phase:
+            self._check_content(row.get('verify_sha256'))
+            return
+        if 'verify_pending_sha256' not in row:
+            row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
+        expected = row['verify_pending_sha256']
+        if step['verify_cmd'] is not None:
+            row.update(status='VERIFY_PENDING', verify_rc=None, verify_output='')
+            self.save()
+            with self.parent._verify_lock:
+                if self.parent._interrupted.is_set():
+                    raise KeyboardInterrupt
+                self._check_content(expected)
+                row.update(status='VERIFYING', verify_started=phase)
+                self.save()
+                try:
+                    rc, output = orch.run_verify(step['verify_cmd'], self.cwd, step['timeout'],
+                                                 env=self._child_env(step['env']),
+                                                 runner=self.parent._run_command)
+                except KeyboardInterrupt:
+                    # The stopped command may have rewritten files. Pin them for retry only.
+                    row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
+                    self.save()
+                    raise
+                if rc in (0, 124):
+                    row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
+                output = self.parent._redact_verify_text(step, output)
+                row.update(status='RUNNING', verify_started=False, verify_rc=rc, verify_output=output)
+                if rc:
+                    raise orch.RunError(f'{self.sid} verify_cmd failed (rc {rc}): {output[:200]}',
+                                        code=124 if rc == 124 else 1)
+        else:
+            self._check_content(expected)
+        row.update(verify_done_phase=phase, verify_sha256=row.pop('verify_pending_sha256'))
+        self.save()
+
+    def finish_step(self, step, row):
+        if step['review'] and row['review_status'] != 'pass':
+            raise orch.RunError(f'{self.sid} review not passed')
+        self._check_content(row.get('verify_sha256'))
+        super().finish_step(step, row)
+
+    def execute(self, wt):
+        parent, row, step = self.parent, self.row, self.step
+        if parent._interrupted.is_set():
+            return 1
+        try:
+            with parent._state_lock:
+                info = parent._ensure_worktree(wt, self.sid, row, self.save)
+            self.cwd = Path(info['path'])
+            step['env'] = parent._setup_step(wt, info, step, row, self.save)
+            if row['status'] in ('VERIFY_PENDING', 'VERIFYING'):
+                row.update(status='RUNNING', verify_started=False)
+            if row.get('retry_worker') and not self._resume_cancelled(row):
+                return 0
+            row['error'] = ''
+            if step.get('child'):
+                if not child.run_rounds(self, step, row):
+                    return 0
+                step.update(provider=step['worker_provider'], thinking=step.get('worker_thinking'))
+            self.run_step(step, row)
+            return 0
+        except orch._UsagePause:
+            return 0
+        except (Exception, KeyboardInterrupt) as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                # Never publish a half-mutated phase on an interrupt.
+                with parent._state_lock:
+                    parent.state['steps'][self.sid]['error'] = 'KeyboardInterrupt'
+                    parent.save()
+                return 1
+            message = str(exc) or type(exc).__name__
+            timeout = isinstance(exc, TimeoutError) or getattr(exc, 'code', None) == 124
+            if getattr(exc, 'status', None) == 'NEEDS_INPUT':
+                row['status'] = 'NEEDS_INPUT'
+            elif not timeout:
+                row['status'] = 'FAILED'
+            row['error'] = parent._redact_verify_text(step, message, mask_trailing=True)[:300]
+            with parent._state_lock:
+                parent._step_errors[self.sid] = row['error']
+                self.save()
+            return 124 if timeout else 1
+        finally:
+            with parent._state_lock:
+                parent.steer_notes.extend(self.steer_notes)
 

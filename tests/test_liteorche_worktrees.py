@@ -40,6 +40,7 @@ class FakeAdapter(ProviderAdapter):
     def capabilities(self):
         return Capabilities(
             supports_resume=True,
+            supports_steer=True,
             supports_live_permission=type(self).live,
             supports_retry_approval=True,
             approval_scope=type(self).scope,
@@ -136,6 +137,10 @@ class WorktreeTestBase(unittest.TestCase):
         env = patch.dict(os.environ, {'LITEORCHE_HOME': str(self.home)})
         env.start()
         self.addCleanup(env.stop)
+        self.load_probes = orch.usage.load_and_run_usage_probes
+        probes = patch.object(orch.usage, 'load_and_run_usage_probes', return_value=[])
+        self.probes = probes.start()
+        self.addCleanup(probes.stop)
         old_adapters = dict(orch.ADAPTERS)
         orch.ADAPTERS['fake'] = FakeAdapter
         self.addCleanup(lambda: (orch.ADAPTERS.clear(), orch.ADAPTERS.update(old_adapters)))
@@ -153,11 +158,14 @@ class WorktreeTestBase(unittest.TestCase):
             thread.join(timeout=3.0)
 
     def _git(self, cwd, *args, check=True):
-        return subprocess.run(
-            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-             '-c', 'commit.gpgsign=false', *args],
-            cwd=str(cwd), check=check, capture_output=True, text=True,
-        )
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+        config = [] if args[0] == 'init' else [
+            '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+        result = subprocess.run(['git', *config, *args], cwd=str(cwd), env=env,
+                                capture_output=True, text=True)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
 
     def _git_repo(self, name='repo'):
         if not shutil.which('git'):
@@ -748,6 +756,79 @@ class ParallelRunTests(WorktreeTestBase):
         for name in ('check_files', 'git_head', 'git_root', 'in_git_repo', 'staged_entries'):
             self.assertFalse(hasattr(parallel_run, name), name)
 
+    def test_parallel_budget_pauses_after_first_launch_and_resumes(self):
+        repo = self._git_repo()
+        log = self.root / 'events'
+        FakeAdapter.script = str(self._parallel_script(log))
+        config = {'settings': {'budget': {'providers': {'fake': {'5h': {'tokens': 10}}}}}}
+        (self.home / 'profiles.json').write_text(json.dumps(config), encoding='utf-8')
+        ledger = self.home / 'usage'
+        ledger.mkdir()
+        record = ledger / 'usage.json'
+        usage = dict(provider='fake', ended_at=time.time(), input_tokens=8, output_tokens=2)
+        setup = [sys.executable, '-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])',
+                 str(record), json.dumps(usage)]
+        plan = self._plan([self._pstep('first', setup_cmd=setup), self._pstep('second')], repo)
+        state = self.root / 'state'
+        args = ['run-parallel', '--plan', str(plan), '--state', str(state)]
+        code, out, err = self._capture(cli.main, args)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('STATUS: limit', out)
+        self.assertIn('budget reached', out)
+        self.assertIn('not a hard cap', out)
+        self.assertNotIn('completed', out)
+        self.assertIn('second pending', out)
+        self.assertEqual(log.read_text().splitlines(), ['start first', 'end first'])
+        code, out, err = self._capture(cli.main, ['status', str(state)])
+        self.assertEqual(code, 0, err)
+        self.assertIn('STATUS: limit', out)
+        self.assertIn('budget reached', out)
+        record.unlink()
+        code, out, err = self._capture(cli.main, args)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('second DONE', out)
+        self.assertEqual(log.read_text().splitlines(), ['start first', 'end first', 'start second', 'end second'])
+        self.assertNotIn('limit_reason', json.loads(state.read_text(encoding='utf-8')))
+
+    def test_parallel_default_quota_warns_once_then_refreshes_at_interval(self):
+        plan = self._plan([self._pstep(s) for s in ('a', 'b', 'c')], self._git_repo(), max_parallel=1)
+        config = {'settings': {'budget': {'check_interval_minutes': 2}}}
+        (self.home / 'profiles.json').write_text(json.dumps(config), encoding='utf-8')
+        self.probes.side_effect = [[dict(provider='fake', status='error', error='timeout')],
+                                   [dict(provider='fake', status='ok', remaining_percent=10)]]
+        run = orch.ParallelRun(plan, self.root / 'state')
+        with patch.object(orch, 'time', wraps=time) as clock:
+            clock.monotonic.return_value = 0
+
+            def start(wt, step, row):
+                row['status'] = 'DONE'
+                clock.monotonic.return_value = 119 if step['step_id'] == 'a' else 120
+
+            with patch.object(run, '_start_step', side_effect=start):
+                self.assertEqual(run.execute(), 0)
+        self.assertEqual(self.probes.call_count, 2)
+        self.assertEqual(run.last_output.count('quota lookup failed'), 1)
+        self.assertIn('limit 90%', run.state['limit_reason'])
+        self.assertEqual(run.state['steps']['c']['status'], 'pending')
+
+    def test_parallel_quota_validation_and_isolated_probe_home(self):
+        plan = dict(cwd=str(self._git_repo()), steps=[self._pstep('first')])
+        state = self.root / 'state'
+        for bad in (False, True, 0, -1, 101, '50', None):
+            with self.subTest(max_usage=bad), self.assertRaisesRegex(ValueError, 'max_usage'):
+                orch.ParallelRun(dict(plan, max_usage=bad), state)
+        with patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
+                patch.object(orch.usage, 'read_codex_local_quota', return_value=[]) as codex, \
+                patch.object(orch.usage, 'read_claude_local_quota', return_value=[]) as claude, \
+                patch.object(orch.ParallelRun, '_start_step') as launch:
+            result = api.run_parallel(dict(plan, max_usage=80.5), state, home=self.home)
+        codex.assert_called_once_with(self.home / '.liteorche' / '.codex')
+        claude.assert_called_once_with(self.home / '.liteorche' / '.claude')
+        launch.assert_not_called()
+        self.assertEqual(result['status'], 'limit')
+        self.assertEqual(result['limit_reason'], 'fake quota data missing')
+        self.assertEqual(result['steps'][0]['status'], 'pending')
+
     def test_done_requires_confirmed_stop_and_successful_prediction(self):
         repo = self._git_repo()
         plan = self._plan([self._pstep('a')], repo)
@@ -885,6 +966,21 @@ class ParallelRunTests(WorktreeTestBase):
         self.assertGreater(row['started_at_epoch'], 0)
         self.assertEqual(row['status'], 'NEEDS_INPUT')
 
+    def test_limit_with_waiting_step_keeps_both_next_actions(self):
+        plan = self._plan([self._pstep('a'), self._pstep('b')], self._git_repo(), max_parallel=2)
+        run = orch.ParallelRun(plan, self.root / 'state')
+        run.state['steps']['a']['status'] = 'NEEDS_INPUT'
+        self.probes.return_value = [dict(provider='fake', status='ok', remaining_percent=5)]
+        with patch.object(run, '_observe_step'):
+            code, out, err = self._capture(run.execute, out=self._out)
+        self.assertEqual(code, 1, err)
+        self.assertIn('STATUS: limit', out)
+        last = out.strip().splitlines()[-1]
+        self.assertTrue(last.startswith('NEXT:'))
+        self.assertIn('show each request to the user', last)
+        self.assertIn('run approve', last)
+        self.assertIn('rerun the same command and state when the limit clears', last)
+
     def test_input_holds_slot_and_is_observed_on_resume(self):
         repo = self._git_repo()
         plan = self._plan([self._pstep('a'), self._pstep('b')], repo, max_parallel=1)
@@ -918,12 +1014,17 @@ class ParallelRunTests(WorktreeTestBase):
                 orch.ParallelRun(plan, self.root / ('bad_v_%d.json' % index), 'bad')
             self.assertEqual(ctx.exception.code, 2)
             self.assertIn('verify_cmd', str(ctx.exception))
+            plan = self._plan([self._pstep('s1')], repo, merge_verify_cmd=bad)
+            with self.assertRaisesRegex(orch.RunError, 'merge_verify_cmd'):
+                orch.ParallelRun(plan, self.root / 'invalid.json')
         verify = [sys.executable, '-c', 'pass']
-        plan = self._plan([self._pstep('s1', verify_cmd=verify)], repo, 'verify_plan.json')
+        plan = self._plan([self._pstep('s1', verify_cmd=verify)], repo, 'verify_plan.json',
+                          merge_verify_cmd='git status')
         run = orch.ParallelRun(plan, self.root / 'dry_verify.json', 'rdryv')
         text = run.dry_run()
         self.assertIn('STEP | PROFILE | BRANCH | SETUP | VERIFY', text)
         self.assertIn(' '.join(verify), text)
+        self.assertIn('merge_verify_cmd: git status', text)
 
     def test_parallel_verify_success_failure_and_post_check(self):
         repo = self._git_repo()
@@ -1599,6 +1700,139 @@ class ParallelRunTests(WorktreeTestBase):
 
 
 class CliMergeCleanTests(WorktreeTestBase):
+    def test_approval_requires_current_preview(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}})
+        path = self.root / 'state'
+        path.write_text(json.dumps(state))
+        target = Path(state['worktrees'][0]['path']) / 'a.txt'
+        for command in ('merge', 'clean'):
+            args = [command, '--state', str(path)]
+            def refused():
+                code, _, err = self._capture(cli.main, args + ['--approve'])
+                self.assertEqual(code, 2, err)
+                self.assertIn('NEXT:', err)
+                self.assertTrue(target.exists())
+            refused()
+            self.assertEqual(self._capture(cli.main, args)[0], 0)
+            if command == 'merge':
+                target.write_text('new content')
+                refused()
+                target.write_text('one')
+            else:
+                args.append('--force')
+                refused()
+            self.assertEqual(self._capture(cli.main, args)[0], 0)
+            code, _, err = self._capture(cli.main, args + ['--approve'])
+            self.assertEqual(code, 0, err)
+
+
+    def test_combined_verification_failure_keeps_both_steps_without_commit_or_reapply(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        FakeAdapter.script = str(self._parallel_script(self.root / 'events'))
+        verify = [sys.executable, '-c',
+                  "from pathlib import Path; import sys; "
+                  "sys.exit(7 if len(list(Path.cwd().glob('step-*.txt'))) > 1 else 0)"]
+        steps = [self._pstep(sid, verify_cmd=verify) for sid in ('s1', 's2')]
+        plan = self._plan(steps, repo, merge_verify_cmd=verify)
+        path = self.root / 'state.json'
+        api.run_parallel(plan, path, timeout=30)
+        self.launcher.wait_idle()
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual([row['verify_rc'] for row in saved['steps'].values()], [0, 0])
+        self.assertEqual(saved['merge_verify_cmd'], verify)
+        self.assertEqual(saved['merge_verify_timeout'], 30)
+        self._capture(cli.main, ['merge', '--state', str(path)])
+        args = ['merge', '--state', str(path), '--approve', '--commit']
+        code, out, err = self._capture(cli.main, args)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('merge_verify_cmd failed (rc 7)', out)
+        self.assertIn('Next:', out)
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertTrue(saved['merge_applied'])
+        self.assertIs(saved['merge_verified'], False)
+        self.assertEqual(saved['merge_verify_rc'], 7)
+        self.assertCountEqual(saved['merged_steps'], ['s1', 's2'])
+        self.assertEqual(self._git(repo, 'write-tree').stdout.strip(), saved['merge_index'])
+        for sid in ('s1', 's2'):
+            self.assertEqual((repo / f'step-{sid}.txt').read_text(), sid + '\n')
+        code, _, err = self._capture(cli.main, args)
+        self.assertNotEqual(code, 0)
+        self.assertIn('No remaining steps', err)
+        self.assertEqual(self._head(repo), base)
+
+    def test_merge_verify_launch_error_shows_preview_and_private_redacted_log(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}})
+        state['merge_verify_cmd'] = ['check']
+        path = self.root / 'state.json'
+        path.write_text(json.dumps(state), encoding='utf-8')
+        self._capture(cli.main, ['merge', '--state', str(path)])
+        secret = 'fake-merge-token'
+        detail = 'cannot launch check: ' + secret + '\n' + 'x' * 500 + ' end of output'
+        with patch.dict(os.environ, API_TOKEN=secret), \
+                patch.object(orch, 'run_process_group', side_effect=FileNotFoundError(detail)):
+            code, out, err = self._capture(cli.main, ['merge', '--state', str(path), '--approve'])
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('merge_verify_cmd failed (rc 127)', out)
+        self.assertIn('cannot launch check: [REDACTED]', out)
+        self.assertNotIn(secret, out + err + path.read_text(encoding='utf-8'))
+        self.assertNotIn('end of output', out)
+        self.assertIn('; log: ', out)
+        log = Path(out.split('; log: ', 1)[1].splitlines()[0])
+        self.assertEqual(log.read_text(encoding='utf-8').strip(), detail.replace(secret, '[REDACTED]'))
+        if os.name != 'nt':
+            self.assertEqual(log.stat().st_mode & 0o077, 0)
+
+    def test_partial_merge_previews_then_verifies_target_before_commit(self):
+        repo = self._git_repo()
+        base = self._head(repo)
+        state = self._predicted(repo, base, {'s1': {'a.txt': 'one'}, 's2': {'b.txt': 'two'}})
+        state['merge_verify_cmd'] = 'git status --short'
+        path = self.root / 'state.json'
+        path.write_text(json.dumps(state), encoding='utf-8')
+        args = ['merge', '--state', str(path), '--step', 's1', '--commit']
+        with patch.object(orch, 'run_verify') as verify:
+            code, out, err = self._capture(cli.main, args)
+            self.assertEqual(code, 0, err)
+            self.assertIn('merge_verify_cmd: git status --short', out)
+            verify.assert_not_called()
+        preview = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(len(preview.pop('merge_preview_sha256')), 64)
+        self.assertEqual(preview, state)
+        run_verify = orch.run_verify
+
+        def check(cmd, cwd, timeout, env):
+            checkpoint = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(checkpoint['merged_steps'], ['s1'])
+            self.assertTrue(checkpoint['merge_applied'])
+            self.assertIsNone(checkpoint['merge_verified'])
+            self.assertEqual(Path(cwd), repo)
+            self.assertIsNone(env)
+            self.assertEqual(self._head(repo), base)
+            self.assertEqual((repo / 'a.txt').read_text(), 'one')
+            self.assertEqual((repo / 'b.txt').read_text(), 'base\n')
+            return run_verify(cmd, cwd, timeout, env=env)
+
+        with patch.object(orch, 'run_verify', side_effect=check) as verify:
+            code, out, err = self._capture(cli.main, args + ['--approve'])
+            self.assertEqual(code, 0, out + err)
+            verify.assert_called_once()
+        self.assertIn('verification passed', out)
+        self.assertNotEqual(self._head(repo), base)
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertTrue(saved['merge_verified'])
+        self.assertEqual(saved['merge_verify_rc'], 0)
+
+        with patch.object(orch, 'run_verify', return_value=(5, 'failed')) as verify:
+            with self.assertRaisesRegex(api.LiteOrcheError, 'Next:') as ctx:
+                api.merge(path, approve=True, env={'CHECK_MODE': 'combined'})
+            self.assertEqual(verify.call_args.kwargs['env'], {'CHECK_MODE': 'combined'})
+        self.assertEqual(ctx.exception.result['merged_steps'], ['s2'])
+        self.assertEqual(ctx.exception.result['already_merged_steps'], ['s1'])
+        self.assertIs(json.loads(path.read_text(encoding='utf-8'))['merge_verified'], False)
+
     def test_sequential_steps_and_explicit_commit(self):
         repo = self._git_repo()
         base = self._head(repo)
@@ -1606,6 +1840,7 @@ class CliMergeCleanTests(WorktreeTestBase):
         path = self.root / 'state'
         path.write_text(json.dumps(state))
         args = ['merge', '--state', str(path)]
+        self._capture(cli.main, args + ['--step', 's1'])
         code, out, err = self._capture(cli.main, args + ['--approve', '--step', 's1'])
         self.assertEqual(code, 0, err)
         self.assertEqual(self._head(repo), base)
@@ -1616,7 +1851,11 @@ class CliMergeCleanTests(WorktreeTestBase):
         self.assertEqual(code, 0, err)
         self.assertNotEqual(self._head(repo), base)
         self.assertIn('commit: ' + self._head(repo), out)
-        self.assertEqual(json.loads(path.read_text())['merged_steps'], ['s1', 's2'])
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved['merged_steps'], ['s1', 's2'])
+        self.assertNotIn('merge_verify_cmd', saved)
+        self.assertNotIn('merge_verified', saved)
+        self.assertNotIn('merge_verify_cmd', out)
         self.assertEqual(self._git(repo, 'status', '--porcelain').stdout, '')
         self.assertEqual((repo / 'a.txt').read_text(), 'one')
         self.assertEqual((repo / 'b.txt').read_text(), 'two')
@@ -1645,11 +1884,13 @@ class CliMergeCleanTests(WorktreeTestBase):
                 raise wt.WorktreeError('commit rejected')
             return git(root, *cmd, **kwargs)
 
+        self._capture(cli.main, ['merge', *args[:-1]])
         with patch.object(wt, '_git', side_effect=fail_commit):
             code, _, err = self._capture(cli.main, ['merge', *args, '--commit'])
         self.assertEqual(code, 2)
         self.assertIn('commit rejected', err)
         self.assertEqual((repo / 'a.txt').read_text(), 'one')
+        self._capture(cli.main, ['clean', *args[:-1]])
         code, _, err = self._capture(cli.main, ['clean', *args])
         self.assertEqual(code, 0, err)
 
@@ -1660,8 +1901,10 @@ class CliMergeCleanTests(WorktreeTestBase):
         path = self.root / 'state'
         path.write_text(json.dumps(state))
         args = ['--state', str(path), '--approve']
+        self._capture(cli.main, ['clean', *args[:-1], '--step', 's1'])
         code, out, err = self._capture(cli.main, ['clean', *args, '--step', 's1'])
         self.assertEqual(code, 0, err)
+        self._capture(cli.main, ['merge', *args[:-1]])
         code, out, err = self._capture(cli.main, ['merge', *args])
         self.assertEqual(code, 0, err)
         self.assertIn('MERGE applied', out)
@@ -1673,10 +1916,12 @@ class CliMergeCleanTests(WorktreeTestBase):
                 raise wt.WorktreeError('interrupted')
             return git(root, *cmd, **kwargs)
 
+        self._capture(cli.main, ['clean', *args[:-1]])
         with patch.object(wt, '_git', side_effect=fail_last):
             code, out, err = self._capture(cli.main, ['clean', *args])
         self.assertIn('interrupted', err)
         self.assertEqual(json.loads(path.read_text())['cleaned_steps'], ['s1', 's2'])
+        self._capture(cli.main, ['clean', *args[:-1]])
         code, out, err = self._capture(cli.main, ['clean', *args])
         self.assertEqual(code, 0, err)
         self.assertEqual(out.strip(), 'CLEANED: s3')
@@ -1697,6 +1942,7 @@ class CliMergeCleanTests(WorktreeTestBase):
             return call
 
         for command in ('merge', 'clean'):
+            self._capture(cli.main, [command, '--state', str(path)])
             with patch.object(parallel_run, '_load_parallel_state', side_effect=checked(load)) as read, \
                     patch.object(orch, 'atomic_write', side_effect=checked(save)) as write:
                 code, out, err = self._capture(cli.main, [command, '--state', str(path), '--approve'])
@@ -1754,6 +2000,7 @@ class CliMergeCleanTests(WorktreeTestBase):
         state = self._predicted(repo, base, {'s1': {'a.txt': 'changed\n'}})
         state_path = self.root / 'manual_state.json'
         state_path.write_text(json.dumps(state), encoding='utf-8')
+        self._capture(cli.main, ['clean', '--state', str(state_path)])
         code, out, err = self._capture(cli.main, ['clean', '--state', str(state_path), '--approve'])
         self.assertEqual(code, 2)
         self.assertIn('Unmerged', err)

@@ -1,5 +1,5 @@
 interface:
   display_name: "Handoff-lite"
-  short_description: "Wrap up an Orche-lite session and reset BOARD.md for minimal-token restart"
+  short_description: "Save progress and next steps for a new session"
 policy:
-  allow_implicit_invocation: false
+  allow_implicit_invocation: true
