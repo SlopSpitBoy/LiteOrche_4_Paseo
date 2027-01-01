@@ -197,14 +197,32 @@ class ChatSetupTests(unittest.TestCase):
 
     def test_explicit_restarts_always_include_permissions(self):
         self.existing()
-        self.assertEqual(self.start('restart', 'en'), self.screen('welcome', 'en'))
+        self.assertEqual(self.start('restart', 'en'), (
+            'Welcome to **Orche-lite**.\n'
+            "This lightweight orchestration skill lets the AI you're chatting with assign tasks to other AIs and review their work.\n\n"
+            '- **Save tokens:** Python handles rule-based tasks so AI can focus on decisions and implementation.\n'
+            '- **Work in parallel:** Multiple AIs work at once while another AI reviews their results.\n'
+            '- **Manage limits and retain context:** Orche-lite assigns models based on remaining usage and saves context in Markdown files.\n\n'
+            'Set up once and change your settings anytime.\n'
+            'Questions or bug reports: [GitHub Issues](https://github.com/SlopSpitBoy/Orche-lite/issues/new) · '
+            '[spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)\n\n'
+            '**Type "Start" when you\'re ready.**\n'))
         self.assertEqual(self.answer('Start'), self.screen('1', 'en'))
         self.assertEqual(self.answer('1'), self.screen('2', 'en'))
         self.assertEqual(self.start(lang='ko'), self.screen('2', 'en'))
         self.start('cancel')
         self.assertEqual(self.doc()['permissions'], 'ask')
         self.start('change')
-        self.assertEqual(self.answer('6'), self.screen('welcome'))
+        self.assertEqual(self.answer('6'), (
+            '**Orche-lite**에 오신 것을 환영합니다.\n'
+            '지금 대화 중인 AI가 관제탑이 되어 여러 AI에게 작업을 분배·검토하는 경량 오케스트레이션 스킬입니다.\n\n'
+            '- **토큰 절약:** 규칙 작업은 Python 엔진이 처리하고, AI는 판단·구현에만 집중합니다.\n'
+            '- **병렬·교차 검증:** 여러 AI가 동시에 작업하고 다른 AI가 검토합니다.\n'
+            '- **자동 한도·장기 기억:** 남은 사용량에 맞춰 모델을 배정하고 MD 파일로 맥락을 이어갑니다.\n\n'
+            '최초 설정은 한 번만 진행하며, 언제든 바꿀 수 있습니다.\n'
+            '문의·제보: [GitHub 이슈](https://github.com/SlopSpitBoy/Orche-lite/issues/new) · '
+            '[spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)\n\n'
+            '**준비되셨으면 "시작"이라고 입력해 주세요.**\n'))
         self.assertEqual(self.answer('시작'), self.screen('1'))
 
     def test_rescan_retry_and_decline(self):

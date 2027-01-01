@@ -334,42 +334,19 @@ class CliTests(unittest.TestCase):
         base = (
             '**6/6 사용법 안내**\n\n'
             '**설정이 끝났습니다.**\n\n'
-            '**시작하기**\n\n'
-            '`/orche-lite`는 매번 자동으로 켜지면 토큰을 더 소모할 수 있어서 수동 호출이 기본값입니다. 사용하고 싶으면 직접 입력해야 합니다.\n\n'
-            '새 대화를 열면 `/orche-lite`를 한 번만 입력해 주세요. 그다음부터는 그냥 말하면 됩니다. (Codex에서는 `$orche-lite`)\n\n'
-            '**작업지시 예시**\n\n'
-            '이런 식으로 자연어를 통해 원하는 방식대로 얼마든 명령을 내려도 됩니다.\n\n'
-            '- "로그인에 카카오 계정 연결 기능을 추가할 거야. 클로드는 주간 한도 35%까지만 쓰고, 나머지 작업은 agy로 해."\n'
-            '- "이번엔 결제 화면을 고치고 싶어. 작업 전에 관제탑끼리 토의해서 결론 내고, 그대로 알아서 작업해."\n'
-            '- "검색, 알림, 프로필 화면을 동시에 만들어. 구현은 Astra로 하고 리뷰는 Opus로 해. 다 되면 합치기 전에 나한테 보여줘."\n'
-            '- "앱이 가끔 꺼지는데 원인부터 찾아. 고친 다음엔 다른 회사 AI한테 검토받고, 통과할 때까지 계속 고쳐."\n'
-            '\n*글자 색 변경이나 간단한 문구 수정처럼 짧은 작업은 오케스트레이션을 사용하지 않는 편이 더 빠르고 토큰도 절약됩니다. 이런 작업은 일반 대화에서 AI에게 바로 요청해 주세요.*\n\n'
-            '**작업 중 명령**\n\n'
-            '스티어링이 지원되는 하네스(Claude, ChatGPT, Antigravity 앱 등)를 사용하고 계시면 작업 중에 명령을 내려도 됩니다.\n\n'
-            '- "잠깐, 카카오 말고 구글 로그인부터 해. 지금까지 만든 화면은 그대로 써."\n'
-            '- "클로드 한도 얼마 안 남았으니까 남은 리뷰는 agy로 돌려."\n'
-            '- "지금 어디까지 됐어? 남은 것만 짧게 말해."\n\n'
-            '**설정 바꾸기**\n\n'
-            '지금까지 한 설정은 언제든 다시 바꿔도 됩니다. 아래와 비슷한 맥락으로 AI에게 말하면 됩니다.\n\n'
-            '- "설정 바꿔줘": 설정 메뉴 열기\n'
-            '- "리뷰어 바꿔줘": 그 역할만 바꾸기\n'
-            '- "브리핑 꺼줘": 작업 전 브리핑 끄기\n'
-            '- "도움말": 이 안내 다시 보기\n\n'
-            '**세션 마무리: 핸드오프**\n\n'
-            '관제탑을 닫기 전에 해야 할 일 입니다.\n\n'
-            '핸드오프는 작업 맥락을 기록해서 새 대화에서도 AI가 한 일과 할 일을 기억하고 바로 이어갈 수 있게 해주는 기능입니다.\n\n'
-            '세션이 길어져서 컨텍스트가 찰 수록 토큰을 더 많이 소모하므로, 작업이 끝났거나 대화가 길어졌을 땐 핸드오프를 하고 새로 대화방을 만드는 게 좋습니다.\n\n'
-            '*작업을 마무리하면 자동으로 handoff-lite를 사용하지만 마무리하지 않고 새로운 관제탑을 쓰거나 프로젝트 내에서 orche-lite를 쓰지 않고 단일 AI로 간단한 작업을 하셨으면 직접 `/handoff-lite`를 사용하여 수동으로 해야 합니다. (예시: 지금까지 한 거 `/handoff-lite` 해줘)*\n\n'
-            '- "세션 정리해줘", "핸드오프 해" 등 비슷한 맥락으로 말하면 자동으로 실행됩니다. 명령어를 외울 필요가 없습니다.\n'
-            '- 한 오케스트레이션이 끝나면 자동으로 핸드오프를 합니다.\n'
-            '- 대화가 길어지면 AI가 먼저 정리할지 물어봅니다.\n'
-            '- 정리가 끝나면 새 대화를 열고 `/orche-lite 이어서 해`라고 입력해 주세요.\n\n'
-            '**터미널에서 직접 보기**\n\n'
-            '터미널에서 아래 명령어를 치시면 현재 돌아가는 에이전트들을 확인하고, 각 서비스의 한도조회도 가능합니다.\n\n'
-            '- `orche watch`: 진행 상황\n'
-            '- `orche usage`: 남은 한도\n'
-            '- `orche doctor`: 설정 점검\n\n'
-            '도움말은 언제든 다시 “`/orche-lite 도움말 보여줘.`” 같이 도움말을 요청하면 다시 볼 수 있습니다.\n')
+            '**시작하기**\n'
+            '새 대화에서 `/orche-lite`를 한 번 입력한 뒤 평소처럼 말하면 됩니다. (Codex는 `$orche-lite`)\n'
+            '*짧은 수정은 일반 대화에서 바로 요청하는 편이 빠르고 토큰도 적게 듭니다.*\n\n'
+            '**자연어 지시 예시**\n'
+            '- "로그인에 카카오 계정 추가해 줘. 클로드는 주간 한도 35%까지만 쓰고 나머지는 agy로."\n'
+            '- "검색·알림·프로필을 동시에 만들고 다른 회사 AI로 리뷰해 줘. 합치기 전에 보여줘."\n'
+            '- 작업 중 방향 수정·진행 확인도 말로 바로 지시할 수 있습니다.\n\n'
+            '**설정 변경**\n'
+            '`"설정 바꿔줘"`, `"리뷰어 바꿔줘"`, `"브리핑 꺼줘"`, `"도움말"`처럼 말하면 됩니다.\n\n'
+            '**핸드오프 (세션 정리)**\n'
+            '작업이 끝나면 자동 기록되며, 중간 정리나 일반 작업은 `"세션 정리해줘"` 또는 `/handoff-lite`로 저장합니다. 새 대화에서는 `/orche-lite 이어서 해`로 이어갑니다.\n\n'
+            '**터미널 명령**\n'
+            '`orche watch`(진행) · `orche usage`(한도) · `orche doctor`(점검)\n')
         self.assertEqual(self.invoke('wizard', 'done', '--lang', 'ko'), base)
         self.assertEqual(
             self.invoke('wizard', 'done', '--lang', 'ko', '--pi-installed'),
@@ -452,7 +429,7 @@ class CliTests(unittest.TestCase):
         self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
         self.assertEqual(
             self.invoke('wizard', 'briefing', '--lang', 'ko', '--input', self.file),
-            '**시작하기 전에 이번 작업을 요약하겠습니다.**\n\n'
+            '**작업 전 요약**\n\n'
             '**작업:** 게임 모델링 및 스킬 사용 처리\n\n'
             '**병렬 작업:** 구현 1.1과 1.2는 서로 다른 파일을 고치므로, 각자 분리된 작업 폴더(워크트리)에서 동시에 합니다.\n\n'
             '**리뷰·수정 횟수:** 최대 2번\n\n'
@@ -468,20 +445,22 @@ class CliTests(unittest.TestCase):
             '6. **최종 수정:** 문제가 나오면 수정 (`pi: gpt-6.3-astra`)\n\n'
             '**특이사항**\n'
             '- Claude는 주간 한도를 확인하며 사용합니다.\n\n'
-            '**해당 브리핑은 계획이며, 변수 발생 시 기존 에이전트 프로필을 참고해 조금 수정 진행될 수 있습니다.**\n')
+            '*상황에 따라 저장된 프로필 범위 안에서 일부 조정될 수 있습니다.*\n')
         content['notes'] = []
         content['rounds'] = {'max': 3, 'once': True}
         content['steps'] = [{'kind': 'check', 'text': '결과 확인'}]
         self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
         output = self.invoke('wizard', 'briefing', '--lang', 'ko', '--input', self.file)
         self.assertIn('**리뷰·수정 횟수:** 최대 3번 (이번 작업만)\n\n', output)
-        self.assertIn('1. **확인:** 결과 확인 (관제탑)\n\n**해당 브리핑은', output)
+        self.assertIn('1. **확인:** 결과 확인 (관제탑)\n\n*상황에 따라 저장된 프로필', output)
         self.assertNotIn('특이사항', output)
         content['rounds'] = 'until-pass'
         content['steps'] = [{'kind': 'impl', 'provider': 'pi: gpt-6.3-astra',
                              'items': [{'text': '작업'}]}]
         self.file.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
         output = self.invoke('wizard', 'briefing', '--lang', 'en', '--input', self.file)
+        self.assertTrue(output.startswith('**Pre-task summary**\n\n'))
+        self.assertTrue(output.endswith('\n\n*Details may adjust within your saved profiles if conditions change.*\n'))
         self.assertIn('**Review and fix rounds:** Until it passes\n\n', output)
         self.assertIn('1. **Implementation** (`pi: gpt-6.3-astra`)\n   - 1.1 작업\n', output)
         for bad in ({}, {'task': 't'}, {**content, 'notes': ['x'] * 6},
@@ -1121,7 +1100,15 @@ if name == 'codex': sys.exit(1)
         self.assertIn('HINT: Pi wake missing', output)
         guard_hint = ('HINT: Guard hooks: orche hooks install --harness codex; '
                       'orche hooks install --harness agy; orche hooks install --harness pi or orche hooks skip')
+        self.assertEqual(output.splitlines()[-3:-1], [
+            'NOTICE: (ko) 실수로 Orche-lite 밖에서 작업을 위임하지 않도록 선택 사항인 보호 훅을 설치할까요?',
+            'NOTICE: (en) Install optional guard hooks to prevent accidental delegation outside Orche-lite?',
+        ])
         self.assertEqual(output.splitlines()[-1], guard_hint)
+        with TextIOWrapper(BytesIO(), encoding='cp1252') as stream, redirect_stdout(stream):
+            self.assertEqual(cli.main(['profiles']), 0)
+            stream.flush()
+            self.assertEqual(stream.buffer.getvalue().decode('utf-8').splitlines(), output.splitlines())
         self.assertNotIn('--add-cli codex', output)
         self.assertNotIn('--add-cli pi', output)
         self.assertNotIn('--add-cli agy', output)

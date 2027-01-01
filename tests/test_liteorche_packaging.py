@@ -122,7 +122,10 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         self.assertIn('세션 정리해줘', skill)
         self.assertIn('honor requests anytime', skill)
         self.assertIn('once when the entire requested orchestration succeeds', skill)
-        self.assertIn('Never on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo task, setup or help', skill)
+        self.assertIn('Never on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo task, setup, help or `--off`', skill)
+        self.assertIn('`orche cleanup RUN_ID`', skill)
+        self.assertIn('omitting it scans all runs', skill)
+        self.assertNotIn('wc -l', skill)
         self.assertIn('skip a duplicate automatic snapshot', skill)
         self.assertIn('`Active: <run_id>` line with `Completed: <run_id>`', skill)
         self.assertIn('Manual requests always refresh current state', skill)
@@ -167,7 +170,9 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         meta = (REPO / 'skills' / 'orche-lite' / 'agents' / 'openai.yaml').read_text(encoding='utf-8')
         self.assertIn('allow_implicit_invocation: false', meta)
         ref = (REPO / 'skills' / 'orche-lite' / 'reference.md').read_text(encoding='utf-8')
-        self.assertIn('## Handoff', ref)
+        self.assertIn('full revised briefing with the same ID and **STOP** again', skill)
+        self.assertIn('`--off`', skill.split('### 5. Handoff')[1].split('## ')[0])
+        self.assertIn('`--off`', ref.split('## Handoff')[1].split('## ')[0])
         self.assertIn('세션 정리해줘', ref)
 
 

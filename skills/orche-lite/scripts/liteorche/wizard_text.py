@@ -301,75 +301,25 @@ Reply with a number. *(You can pick more than one, e.g. `1, 3`)*'''),
 {changes}
 
 {pi}Applies from your next task.'''),
-    'welcome': ('''안녕하세요! 어디서나 여러 에이전트를 동시에 쓸 수 있게 하는 터미널 기반 오케스트레이션 스킬, **Orche-lite**를 선택해 주셔서 감사합니다!
+    'welcome': ('''**Orche-lite**에 오신 것을 환영합니다.
+지금 대화 중인 AI가 관제탑이 되어 여러 AI에게 작업을 분배·검토하는 경량 오케스트레이션 스킬입니다.
 
-**여러 AI를 동시에 사용하면서도 불필요한 토큰 소모는 최소화하세요.**
+- **토큰 절약:** 규칙 작업은 Python 엔진이 처리하고, AI는 판단·구현에만 집중합니다.
+- **병렬·교차 검증:** 여러 AI가 동시에 작업하고 다른 AI가 검토합니다.
+- **자동 한도·장기 기억:** 남은 사용량에 맞춰 모델을 배정하고 MD 파일로 맥락을 이어갑니다.
 
-Orche-lite는 지금 대화하고 있는 AI가 관제탑이 되어 여러 AI에게 작업을 분배하고, 진행 상황을 관리하며, 결과를 검토하는 경량 오케스트레이션 스킬입니다.
+최초 설정은 한 번만 진행하며, 언제든 바꿀 수 있습니다.
+문의·제보: [GitHub 이슈](https://github.com/SlopSpitBoy/Orche-lite/issues/new) · [spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)
 
-**Orche-lite는 무엇이 다른가요?**
+**준비되셨으면 "시작"이라고 입력해 주세요.**''', '''Welcome to **Orche-lite**.
+This lightweight orchestration skill lets the AI you're chatting with assign tasks to other AIs and review their work.
 
-- **가벼운 실행 구조** — 토큰 소모를 늘리는 불필요한 도구 호출과 MCP 의존성을 줄이고, 별도의 오케스트레이션 프로그램 없이 **Python 엔진만으로** 터미널을 통해 각 AI를 직접 실행합니다.
+- **Save tokens:** Python handles rule-based tasks so AI can focus on decisions and implementation.
+- **Work in parallel:** Multiple AIs work at once while another AI reviews their results.
+- **Manage limits and retain context:** Orche-lite assigns models based on remaining usage and saves context in Markdown files.
 
-- **AI는 판단이 필요한 일에만** — 복잡한 추론이 필요 없는 작업까지 AI에게 맡겨 토큰을 낭비하지 않습니다. 작업 순서 관리, 테스트 실행, 변경 범위 확인, 사용량 조회 등 정해진 규칙으로 처리할 수 있는 일은 Python 엔진이 직접 수행합니다.
-
-- **독립적인 작업 맥락** — 일반적인 오케스트레이션에서 많은 토큰을 소모하는 에이전트 간 맥락 공유를 최소화합니다. MD 파일과 요약된 작업 지시를 통해 필요한 맥락만 공유하여 불필요한 토큰 소모를 줄입니다.
-
-- **코드 모드를 통한 토큰 절약** — 반복적인 조회와 긴 실행 결과의 가공은 코드로 처리하여 AI가 읽어야 하는 정보량을 줄입니다.
-
-- **MD 파일 기반의 장기 기억** — 작업 맥락을 문서로 관리하여 새로운 대화에서도 이전 작업을 효율적으로 이어갈 수 있습니다.
-
-- **병렬 작업과 교차 검증** — 여러 AI가 동시에 작업하고 서로 다른 AI가 결과를 검토하여 작업 속도와 완성도를 높입니다.
-
-- **효율적인 모델 배정** — 작업 난이도와 각 서비스의 남은 사용량을 고려하여 적절한 모델을 배정합니다.
-
-**AI가 판단해야 하는 일은 AI에게, 코드로 처리할 수 있는 일은 코드에게.**
-
-복잡한 명령어를 외울 필요 없이 평소처럼 AI에게 원하는 작업을 말해 주세요.
-
-**이제 나만의 AI 팀을 구성해 볼까요?**
-
-최초 설정은 한 번만 진행하면 되며, 모든 설정은 나중에 언제든 변경할 수 있습니다.
-
-사용 중 문의나 건의 사항, 버그 제보는 언제든 환영합니다.
-
-- [GitHub 이슈 등록하기](https://github.com/SlopSpitBoy/Orche-lite/issues/new)
-- [spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)
-
-**준비되셨으면 "시작"이라고 입력해 주세요.**''', '''Welcome to **Orche-lite**, a lightweight, terminal-based orchestration skill that lets you run multiple AI agents in parallel.
-
-**More agents. Less wasted tokens.**
-
-Your current AI becomes the coordinator, delegating tasks, managing progress, and reviewing results across multiple AI services.
-
-**Why Orche-lite?**
-
-- **Lightweight by design** — Run agents directly through the terminal with **just a Python engine**. No MCP server or separate orchestration app required.
-
-- **AI only where it matters** — Python handles routine tasks like scheduling, testing, change verification, and usage monitoring. Save AI tokens for actual reasoning.
-
-- **Independent contexts** — Agents share only what they need through Markdown files and concise instructions, not entire conversation histories.
-
-- **Code Mode** — Process repetitive queries and lengthy outputs with code before they reach the AI.
-
-- **Persistent memory** — Markdown-based work records let you resume seamlessly in a new conversation.
-
-- **Parallel execution & cross-review** — Multiple agents work simultaneously and review each other's results.
-
-- **Smart model allocation** — Assign models based on task complexity and remaining usage limits.
-
-**Let AI think. Let code do the rest.**
-
-Just tell your AI what you need in plain language.
-
-**Ready to build your own AI team?**
-
-Set up once. Change anything, anytime.
-
-Questions, suggestions, or bug reports?
-
-- [Open a GitHub Issue](https://github.com/SlopSpitBoy/Orche-lite/issues/new)
-- [spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)
+Set up once and change your settings anytime.
+Questions or bug reports: [GitHub Issues](https://github.com/SlopSpitBoy/Orche-lite/issues/new) · [spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)
 
 **Type "Start" when you're ready.**'''),
     'done': ('''**6/6 사용법 안내**
@@ -377,110 +327,42 @@ Questions, suggestions, or bug reports?
 **설정이 끝났습니다.**
 
 **시작하기**
+새 대화에서 `/orche-lite`를 한 번 입력한 뒤 평소처럼 말하면 됩니다. (Codex는 `$orche-lite`)
+*짧은 수정은 일반 대화에서 바로 요청하는 편이 빠르고 토큰도 적게 듭니다.*
 
-`/orche-lite`는 매번 자동으로 켜지면 토큰을 더 소모할 수 있어서 수동 호출이 기본값입니다. 사용하고 싶으면 직접 입력해야 합니다.
+**자연어 지시 예시**
+- "로그인에 카카오 계정 추가해 줘. 클로드는 주간 한도 35%까지만 쓰고 나머지는 agy로."
+- "검색·알림·프로필을 동시에 만들고 다른 회사 AI로 리뷰해 줘. 합치기 전에 보여줘."
+- 작업 중 방향 수정·진행 확인도 말로 바로 지시할 수 있습니다.
 
-새 대화를 열면 `/orche-lite`를 한 번만 입력해 주세요. 그다음부터는 그냥 말하면 됩니다. (Codex에서는 `$orche-lite`)
+**설정 변경**
+`"설정 바꿔줘"`, `"리뷰어 바꿔줘"`, `"브리핑 꺼줘"`, `"도움말"`처럼 말하면 됩니다.
 
-**작업지시 예시**
+**핸드오프 (세션 정리)**
+작업이 끝나면 자동 기록되며, 중간 정리나 일반 작업은 `"세션 정리해줘"` 또는 `/handoff-lite`로 저장합니다. 새 대화에서는 `/orche-lite 이어서 해`로 이어갑니다.
 
-이런 식으로 자연어를 통해 원하는 방식대로 얼마든 명령을 내려도 됩니다.
-
-- "로그인에 카카오 계정 연결 기능을 추가할 거야. 클로드는 주간 한도 35%까지만 쓰고, 나머지 작업은 agy로 해."
-- "이번엔 결제 화면을 고치고 싶어. 작업 전에 관제탑끼리 토의해서 결론 내고, 그대로 알아서 작업해."
-- "검색, 알림, 프로필 화면을 동시에 만들어. 구현은 Astra로 하고 리뷰는 Opus로 해. 다 되면 합치기 전에 나한테 보여줘."
-- "앱이 가끔 꺼지는데 원인부터 찾아. 고친 다음엔 다른 회사 AI한테 검토받고, 통과할 때까지 계속 고쳐."
-
-*글자 색 변경이나 간단한 문구 수정처럼 짧은 작업은 오케스트레이션을 사용하지 않는 편이 더 빠르고 토큰도 절약됩니다. 이런 작업은 일반 대화에서 AI에게 바로 요청해 주세요.*
-
-**작업 중 명령**
-
-스티어링이 지원되는 하네스(Claude, ChatGPT, Antigravity 앱 등)를 사용하고 계시면 작업 중에 명령을 내려도 됩니다.
-
-- "잠깐, 카카오 말고 구글 로그인부터 해. 지금까지 만든 화면은 그대로 써."
-- "클로드 한도 얼마 안 남았으니까 남은 리뷰는 agy로 돌려."
-- "지금 어디까지 됐어? 남은 것만 짧게 말해."
-
-**설정 바꾸기**
-
-지금까지 한 설정은 언제든 다시 바꿔도 됩니다. 아래와 비슷한 맥락으로 AI에게 말하면 됩니다.
-
-- "설정 바꿔줘": 설정 메뉴 열기
-- "리뷰어 바꿔줘": 그 역할만 바꾸기
-- "브리핑 꺼줘": 작업 전 브리핑 끄기
-- "도움말": 이 안내 다시 보기
-
-**세션 마무리: 핸드오프**
-
-관제탑을 닫기 전에 해야 할 일 입니다.
-
-핸드오프는 작업 맥락을 기록해서 새 대화에서도 AI가 한 일과 할 일을 기억하고 바로 이어갈 수 있게 해주는 기능입니다.
-
-세션이 길어져서 컨텍스트가 찰 수록 토큰을 더 많이 소모하므로, 작업이 끝났거나 대화가 길어졌을 땐 핸드오프를 하고 새로 대화방을 만드는 게 좋습니다.
-
-*작업을 마무리하면 자동으로 handoff-lite를 사용하지만 마무리하지 않고 새로운 관제탑을 쓰거나 프로젝트 내에서 orche-lite를 쓰지 않고 단일 AI로 간단한 작업을 하셨으면 직접 `/handoff-lite`를 사용하여 수동으로 해야 합니다. (예시: 지금까지 한 거 `/handoff-lite` 해줘)*
-
-- "세션 정리해줘", "핸드오프 해" 등 비슷한 맥락으로 말하면 자동으로 실행됩니다. 명령어를 외울 필요가 없습니다.
-- 한 오케스트레이션이 끝나면 자동으로 핸드오프를 합니다.
-- 대화가 길어지면 AI가 먼저 정리할지 물어봅니다.
-- 정리가 끝나면 새 대화를 열고 `/orche-lite 이어서 해`라고 입력해 주세요.
-
-**터미널에서 직접 보기**
-
-터미널에서 아래 명령어를 치시면 현재 돌아가는 에이전트들을 확인하고, 각 서비스의 한도조회도 가능합니다.
-
-- `orche watch`: 진행 상황
-- `orche usage`: 남은 한도
-- `orche doctor`: 설정 점검
-
-도움말은 언제든 다시 “`/orche-lite 도움말 보여줘.`” 같이 도움말을 요청하면 다시 볼 수 있습니다.''', '''**6/6 Quick Guide**
+**터미널 명령**
+`orche watch`(진행) · `orche usage`(한도) · `orche doctor`(점검)''', '''**6/6 Quick Guide**
 
 **Setup is complete.**
 
 **Getting Started**
+In a new chat, type `/orche-lite` once (`$orche-lite` in Codex), then talk as usual.
+*For small edits, asking directly in a regular chat is faster and uses fewer tokens.*
 
-Type `/orche-lite` once per conversation (`$orche-lite` in Codex), then talk naturally. Manual activation saves tokens.
-
-**Example Instructions**
-
-- "Add Google sign-in. Keep Claude's weekly usage below 35%."
-- "Build three screens in parallel. Use Astra to code and Opus to review."
-- "Fix the crash and keep reviewing until it passes."
-
-*For small tasks, asking a single AI directly is faster and cheaper.*
-
-**During Work**
-
-If your app supports steering, you can give instructions anytime.
-
-- "Wait, do Google sign-in first."
-- "Switch the remaining reviews to agy."
-- "What's left?"
+**Example Requests**
+- "Add Kakao sign-in. Use up to 35% of Claude's weekly limit, then switch to agy."
+- "Build search, notifications, and profiles in parallel. Have another provider's AI review them. Show me before merging."
+- You can also change direction or ask for a progress update mid-task.
 
 **Changing Settings**
+Say `"Change my settings"`, `"Change the reviewer"`, `"Turn off briefings"`, or `"Help"`.
 
-- "Change my settings"
-- "Change the reviewer"
-- "Turn off briefings"
-- "Help"
-
-**Handoff**
-
-A handoff saves your progress so you can resume in a new conversation.
-
-- Automatic when orchestration finishes.
-- Available anytime with `/handoff-lite` or "Wrap up this session."
-- Your AI will ask when conversations get long.
-
-To resume, type `/orche-lite pick up where we left off` in a new conversation.
+**Handoff (Session Wrap-up)**
+Orche-lite saves progress automatically when work ends. To save mid-task or in a regular chat, say `"Wrap up this session"` or use `/handoff-lite`. Resume in a new chat with `/orche-lite pick up where we left off`.
 
 **Terminal Commands**
-
-- `orche watch`: Progress
-- `orche usage`: Remaining usage
-- `orche doctor`: Setup check
-
-Need this guide again? Just ask `/orche-lite help`.'''),
+`orche watch` (progress) · `orche usage` (limits) · `orche doctor` (setup check)'''),
 })
 
 # Optional paragraph in the 'changed' screen when Pi steering was installed now.
@@ -551,14 +433,13 @@ CHANGE_LABELS = {
 # Fixed labels and wording for the pre-task briefing template.
 BRIEFING = {
     'ko': {
-        'intro': "**시작하기 전에 이번 작업을 요약하겠습니다.**\n\n",
+        'intro': "**작업 전 요약**\n\n",
         'task': '**작업:** {value}\n\n',
         'parallel': '**병렬 작업:** {value}\n\n',
         'rounds': '**리뷰·수정 횟수:** {value}\n\n',
         'steps': '**단계**\n\n',
         'notes': '\n\n**특이사항**\n{lines}',
-        'outro': '\n\n**해당 브리핑은 계획이며, 변수 발생 시 기존 에이전트 프로필을 참고해 '
-                 '조금 수정 진행될 수 있습니다.**',
+        'outro': '\n\n*상황에 따라 저장된 프로필 범위 안에서 일부 조정될 수 있습니다.*',
         'labels': {
             'impl': '구현', 'review': '리뷰', 'fix': '수정', 'final_review': '최종 리뷰',
             'final_fix': '최종 수정', 'check': '확인', 'explore': '조사', 'debate': '토론',
@@ -571,14 +452,13 @@ BRIEFING = {
         },
     },
     'en': {
-        'intro': "**Before starting, I'll summarize this task.**\n\n",
+        'intro': "**Pre-task summary**\n\n",
         'task': '**Task:** {value}\n\n',
         'parallel': '**Parallel work:** {value}\n\n',
         'rounds': '**Review and fix rounds:** {value}\n\n',
         'steps': '**Steps**\n\n',
         'notes': '\n\n**Notes**\n{lines}',
-        'outro': '\n\n**This briefing is a plan and may change slightly based on existing '
-                 'agent profiles if variables come up.**',
+        'outro': '\n\n*Details may adjust within your saved profiles if conditions change.*',
         'labels': {
             'impl': 'Implementation', 'review': 'Review', 'fix': 'Fix',
             'final_review': 'Final review', 'final_fix': 'Final fix', 'check': 'Check',

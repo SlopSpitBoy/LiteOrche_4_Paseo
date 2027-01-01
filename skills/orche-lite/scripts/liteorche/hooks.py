@@ -233,7 +233,12 @@ def manage(harness, action, dry_run=False):
         return f'{harness} guard hooks already missing: {path}'
     note = ''
     if action == 'install' and harness == 'codex':
-        note = ' Run /hooks in Codex and approve the new orche-lite hooks.'
+        note = (
+            '\nNOTICE: (ko) Codex에서 /hooks를 실행해 새 orche-lite 훅을 승인하세요. '
+            'Codex 데스크톱 앱이나 Paseo에서 승인 창이 뜨지 않으면 터미널에서 codex를 실행하고 /hooks를 한 번 입력하세요.'
+            '\nNOTICE: (en) Run /hooks in Codex to approve the new orche-lite hooks. '
+            'If no approval popup appears in the Codex desktop app or Paseo, run codex in a terminal and enter /hooks once.'
+        )
     if action == 'install' and state == 'installed':
         return f'{harness} guard hooks already installed: {path}' + note
     new = _render(harness, doc, action == 'install')

@@ -19,7 +19,7 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 - Run `orche profiles` once at entry. On `Setup missing`, `Permissions unset` or `Setup pending`, pause work and run `orche setup`. Follow [Setup](reference.md#setup).
 - For the next answer, submit only the user's actual text once via `orche setup --answer TEXT`. Never pick a screen or answer for them. Use `--lang ko` or `--lang en` if clear.
 - Setup alone needs no plan. For requested [settings changes](reference.md#change-settings), use the matching setup mode; restart only on explicit request. Never substitute `init` or `set`.
-- **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
+- **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. For guard hooks, copy the matching-language `NOTICE:` line verbatim without omission or paraphrase. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
 - After setup completion resume a paused task on the next user turn with fresh settings. Handle Pi wake hints per [Pi steering](reference.md#pi-steering) and optional guard HINTs per [Guard hooks](reference.md#guard-hooks).
 
 ### 1. Settings & usage
@@ -34,7 +34,7 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 
 - Mandatory before **any** worker, including `ask`, `debate`, `run`, `parallel`, `batch` and `launch`. Follow [Pre-task briefing](reference.md#pre-task-briefing) once per request, not once per step.
 - For `Briefing: show` or `confirm`, choose a fresh ID and run `orche wizard briefing --brief-id ID --input FILE --lang ko` (or `en`). Include parallel choice and reason, rounds, actual roles and models.
-- `show`: output exact stdout and proceed immediately. `confirm`: output exact stdout and **STOP** until the user approves. Recording an ID is not approval.
+- `show`: output exact stdout and proceed immediately. `confirm`: output exact stdout and **STOP** until explicit approval. If the user requests changes, re-render the full revised briefing with the same ID and **STOP** again. Recording an ID is not approval.
 - `off` or an explicit user request to skip this briefing: pass `--brief-id skip`. Never infer a skip from urgency or autonomy.
 
 ### 3. Dispatch
@@ -61,7 +61,7 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 
 - Follow [Handoff](reference.md#handoff) immediately on manual request. While work remains, at `HANDOFF_RECOMMENDED` or ~80k context, pause between batches, summarize progress and blockers, and ask whether to hand off; if the user agrees, run `handoff-lite` right away.
 - Only the main coordinator runs `handoff-lite` automatically, once after the entire orchestration succeeds. Skip if already recorded. Before the final success reply, verify the exact line `Completed: <run_id>` on the active board. Report recording failures.
-- Never auto-trigger on a worker, step, review, retry, failure, pending approval, question, solo work, setup or help.
+- Never auto-trigger on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo work, setup, help or `--off`.
 
 ## Selection and boundaries
 

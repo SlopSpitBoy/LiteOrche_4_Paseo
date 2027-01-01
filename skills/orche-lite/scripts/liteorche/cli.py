@@ -323,6 +323,7 @@ def _emit_screen(text, output):
     if output is not None:
         output.write_bytes(text.encode('utf-8'))
     elif hasattr(sys.stdout, 'buffer'):
+        sys.stdout.flush()
         sys.stdout.buffer.write(text.encode('utf-8'))
     else:
         sys.stdout.write(text)
@@ -735,7 +736,8 @@ def cmd_hooks(args):
     if args.json:
         return 0, result, None
     for name, value in result.items():
-        print(f'{name}: {value}' if args.action == 'status' else value)
+        line = f'{name}: {value}' if args.action == 'status' else value
+        _emit_screen(line + '\n', None)
 
 
 def cmd_doctor(args):
@@ -839,6 +841,11 @@ def cmd_profiles(args):
         commands = [f'orche hooks install --harness {name}' for name in hooks.detected_harnesses(detect_cli)
                     if hooks.status(name) in ('missing', 'outdated')]
         if commands:
+            _emit_screen(
+                'NOTICE: (ko) 실수로 Orche-lite 밖에서 작업을 위임하지 않도록 선택 사항인 보호 훅을 설치할까요?\n'
+                'NOTICE: (en) Install optional guard hooks to prevent accidental delegation outside Orche-lite?\n',
+                None,
+            )
             print('HINT: Guard hooks:', '; '.join(commands), 'or orche hooks skip')
 
 

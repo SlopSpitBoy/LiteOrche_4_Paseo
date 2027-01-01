@@ -7,35 +7,30 @@ argument-hint: "[close | pause]"
 
 # Handoff-lite
 
-- **Manual:** honor requests anytime (`/handoff-lite`, `$handoff-lite`, “세션 정리해줘”, “핸드오프 해”, “Wrap up this session”), even during setup, work, failure, approval waits or solo sessions. No Orche-lite setup required. When the conversation gets long during work, ask the user first; if they agree, do the handoff right away.
-- **Automatic:** only the main Orche-lite coordinator, once when the entire requested orchestration succeeds after required checks and reviews. Never on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo task, setup or help.
+## Triggers
 
-Files: the workbench is `workflow/` on `main`, or `workflow/branches/<slug>/` on a branch/worktree: `BOARD.md` (≤20 lines), `PLAN.md`, `NOTES.md`. Permanent in `workflow/`: `history/YYYY-MM-DD-<slug>.md` (one per task; `-2` on same-day collision), optional `BACKLOG.md` (follow-ups) and `DEAD_ENDS.md` (no-retry constraints).
+- **Manual:** honor requests anytime (`/handoff-lite`, `$handoff-lite`, “세션 정리해줘”, “핸드오프 해”, “Wrap up this session”). No Orche-lite setup required. If context is running low, ask first; if they agree, do the handoff right away.
+- **Automatic:** only the main Orche-lite coordinator, once when the entire requested orchestration succeeds after all required checks and reviews. Never on a worker, step, batch, review, retry, ongoing work, failure, pending approval, question, solo task, setup, help or `--off`.
+
+## Workbench
+
+Use `workflow/` on `main` or outside Git. On other branches and their worktrees use `workflow/branches/<slug>/`, replacing `/` in the branch name with `-`. For detached HEAD or an uncertain branch or merge target, stop and ask.
+
+Create only the missing workbench directory and `BOARD.md`. A new branch board must include `Merge target: <branch>`; ask if unknown, never assume `main`. Keep branch records out of root workflow files.
 
 ## Record-only snapshot (automatic and default manual)
 
-1. Use existing results and only needed documents. Identify the active workbench (replace `/` in branch names with `-`). On a branch or worktree write only there, never to root workflow files. If uncertain, ask rather than guessing.
-2. Update or create its `BOARD.md` (≤20 lines). Preserve the merge target, open items and unrelated work. Record the request, current status, completed work, checks, active runs, blockers, remaining work and next action. For automatic handoff, use the main coordinator's original orchestration ID. Before writing, skip a duplicate automatic snapshot if the exact standalone line `Completed: <run_id>` already exists for that ID. Otherwise replace the matching `Active: <run_id>` line with `Completed: <run_id>` in the same update as the snapshot. Substitute the actual ID, without bullets or formatting. If the original ID is verified but the active line is missing, add the completion line. Never guess an ID. Manual requests always refresh current state, even without an ID; preserve existing markers and never mark unfinished work complete.
-3. Verify the saved record. Report failures honestly. Stop here. Do not delete plans, reset notes, archive or stop workers, change Git state or merge.
+1. Read the active board and relevant results. Automatic handoff requires the verified original orchestration `run_id`, never a worker or retry ID. If unavailable, report the failure and stop. Before writing, skip a duplicate automatic snapshot only if the exact standalone line `Completed: <run_id>` already exists for that ID.
+2. Record the request, status, completed work, checks, active runs, blockers, remaining work and next action. Preserve unrelated work, the merge target and open items.
+3. For automatic handoff, replace the matching bare `Active: <run_id>` line with `Completed: <run_id>` in the same update, or append the completion line if the active line is absent. Use the actual ID without bullets or formatting. Manual requests always refresh current state, preserving markers and never marking unfinished `Active:` runs complete.
+4. Reread `BOARD.md`, count lines directly (≤20) and verify the saved state and any required completion line. Report any failure honestly and stop. Do not delete plans, reset notes, archive or stop workers, change Git state or merge.
 
-## Manual cleanup only
+## Explicit cleanup & Git
 
-Only proceed below on an explicit request for cleanup or close, never for an automatic handoff. If work is still active, take a snapshot instead. Preserve ongoing work.
+Only an explicit cleanup, close or pause request authorizes this section, never automatic handoff. If work is still running, take a snapshot instead and stop.
 
-Workers: `python3 ~/.agents/skills/orche-lite/scripts/orche_helper.py cleanup RUN_ID` (or `inspect ID` / `archive RUN_ID ID`). Archive only idle, unarchived workers of this run or workspace (on a branch: its `cwd`); never touch running workers or other projects.
-
-Never run `git commit` or `git push` unless explicitly requested.
-
-### On `main` (or non-Git)
-
-1. Archive lingering `[Orche]` workers. Read `BOARD.md` and any `PLAN.md` / `NOTES.md`.
-2. Write the history file: `# YYYY-MM-DD <topic> (<keywords>, <agent>)`, `Completed:` (or `Paused: <reason>`), `Key notes:` (1–2 bullets), `Verification:` (commands and result), `Commits:` (hashes or `none`).
-3. Closing: delete `PLAN.md`. Pausing: keep it or move remaining steps to `BACKLOG.md`.
-4. Reset `NOTES.md` to `- none`, moving permanent constraints to `DEAD_ENDS.md`. In `BACKLOG.md` remove finished items and add follow-ups.
-5. Rewrite `BOARD.md`. Idle: `- Status: idle`, `- Last completed: <1 line + history path>`, `- Waiting on User: <items or none>`. Paused: `- Status: paused`, remaining checklist, `- Next Baton: <tier/profile>`, `- Waiting on User: <items>`.
-6. Verify `wc -l workflow/BOARD.md` ≤ 20.
-
-### On a branch / worktree (`WF=workflow/branches/<slug>`)
-
-- **Pause:** archive its idle workers. Keep `$WF/` (`BOARD.md` ≤20 lines with `Merge target: <branch>`, `PLAN.md`, `NOTES.md`). Do not touch root `workflow/` files.
-- **Close and merge (only with explicit approval):** archive its idle workers. Read `Merge target:` from `$WF/BOARD.md` (if missing, ask; never assume `main`), merge the target into the branch, write the history file, update `BACKLOG.md`/`DEAD_ENDS.md`, remove `$WF/`, fast-forward the target.
+- **Pause:** keep `PLAN.md` and `NOTES.md`. Record paused status, remaining steps, pending decisions and next action on the board.
+- **Close:** first write and verify `history/YYYY-MM-DD-<slug>.md` under the active workbench (use `-2` on collision). Include the topic, outcome, key notes, checks and results, and commits or `none`. Only then remove the finished plan, clear resolved notes and update the board with the history link and open items. On `main` or outside Git, retain follow-ups in `BACKLOG.md` and permanent constraints in `DEAD_ENDS.md`.
+- **Worker cleanup:** skip if Orche-lite is absent or the run ID is unknown. Archive only idle, unarchived workers of the verified run in this workspace. Use `orche cleanup RUN_ID` or, with the installed helper, `python3 "<path to orche_helper.py>" cleanup RUN_ID` (`python` on Windows). Never run `orche cleanup` without a verified `RUN_ID`: omitting it scans all runs.
+- Reread the board and verify ≤20 lines directly. Report failures and stop.
+- **Git:** never run `git commit`, `git push`, `git merge` or fast-forward without separate explicit approval for each action. Cleanup, close and pause requests are not Git approval.

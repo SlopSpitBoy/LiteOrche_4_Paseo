@@ -1,7 +1,7 @@
 """Session guard contracts and opt-in installs in disposable homes."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -221,6 +221,15 @@ class InstallerTests(IsolatedHome):
         self.assertEqual(result, code, output.getvalue())
         return output.getvalue()
 
+    def test_codex_install_notices_are_utf8_on_cp1252_stdout(self):
+        with TextIOWrapper(BytesIO(), encoding='cp1252') as stream, redirect_stdout(stream):
+            self.assertEqual(cli.main(['hooks', 'install', '--harness', 'codex']), 0)
+            stream.flush()
+            lines = stream.buffer.getvalue().decode('utf-8').splitlines()
+        self.assertIn('codex guard hooks installed:', lines[-3])
+        self.assertIn('NOTICE: (ko) Codex에서 /hooks', lines[-2])
+        self.assertIn('NOTICE: (en) Run /hooks in Codex', lines[-1])
+
     def test_round_trip_preserves_user_hooks_even_on_update(self):
         for name in TOOLS:
             with self.subTest(name=name):
@@ -318,7 +327,12 @@ class InstallerTests(IsolatedHome):
         with patch.object(hooks, 'os', wraps=os) as platform:
             platform.name = 'nt'
             message = hooks.manage('codex', 'install')
-        self.assertIn('/hooks', message)
+        notices = message.splitlines()[-2:]
+        for lang, line in zip(('ko', 'en'), notices):
+            self.assertTrue(line.startswith(f'NOTICE: ({lang}) '))
+            for text in ('Codex', 'orche-lite', 'Paseo', 'codex', '/hooks'):
+                self.assertIn(text, line)
+        self.assertIn('run codex in a terminal and enter /hooks once', notices[-1])
         self.assertIn('approve', message)
         self.assertFalse(path.with_name('config.toml').exists())
         self.assertNotIn(b'trusted_hash', path.read_bytes())

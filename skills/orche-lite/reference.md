@@ -37,9 +37,11 @@ After setup, check `orche profiles` again immediately after saving a Pi profile 
 
 Claude Code (`claude`), Codex (`codex`) and Antigravity (`agy`) use optional pre-tool hooks to block built-in delegation. Pi (`pi`) uses a local extension that restores the guard when you resume a session. Check `orche hooks status`. Use `orche hooks install --harness NAME` to enable or update a guard and `orche hooks remove --harness NAME` to remove it. In Codex, the user must approve the hooks manually via `/hooks`. Never create or simulate approval.
 
+If no approval popup appears in the Codex desktop app or Paseo, run `codex` in a terminal and enter `/hooks` once.
+
 Only a prompt starting with `/orche-lite`, `$orche-lite` or (in Pi) `/skill:orche-lite` activates the guard for that session. Leading whitespace is fine. A mention in normal chat never activates it. `help` or `도움말` alone after the command leaves the guard unchanged. Exact `/orche-lite --off` turns it off for this session. Workers (`LITEORCHE_WORKER=1`) always block nested delegation, even after `--off`.
 
-When `orche profiles` prints `HINT: Guard hooks:`, ask once in plain language whether to prevent accidental delegation outside Orche-lite. On approval, run the suggested install command for each chosen tool. On decline, run `orche hooks skip` to silence future hints.
+For `orche profiles` and hook installation, display the matching-language `NOTICE:` line verbatim, without omission or paraphrase. On approval, run the suggested install command for each chosen tool. On decline, run `orche hooks skip` to silence future hints.
 
 ## Change settings
 
@@ -55,15 +57,15 @@ The CLI enforces recorded briefings only for explicitly saved `show` or `confirm
 
 Each step is an object with `kind`: `explore`, `debate`, `impl`, `review`, `fix`, `final_review`, `final_fix` or `check`. Use `explore` for investigation and `debate` for discussion; both take `text` and optional `provider` like `review`. Use `rounds: "none"` for no review. Adjust the count and order to the task. In each worker or reviewer `provider` display value, include the assigned light/heavy role and model in the user's language. `impl` has `items` (`[{"text": "...", "provider": "..."}]`, sub-numbered under the step); if all items use the same model it goes on the step title, and if models differ the title has no model and each item ends with its own `(`provider`)`. Other steps have `text`; `review`/`fix`/`final_review`/`final_fix` take optional `provider`, and `fix`/`final_fix` take `reuse: true` when the implementing AI continues in the same session. `check` is always the coordinator and takes no provider. Put the user's own instructions (quota, model choice, omissions, do-not-touch) first in `notes`, then quota shortage, uncommitted edits, unavailable model and substitute, same-company review, unverifiable items, and mid-task questions. Never include estimated time or cost.
 
-When the plan changes after the briefing, tell the user only the changed part in one line.
+For plan changes in `show` mode or after approval, report only the change in one line. While `confirm` approval is pending, re-render the full revised briefing with the same ID and stop again for explicit approval.
 
 ## Handoff
 
 `orche-lite` stays manual. Invoke the installed `handoff-lite` skill, not a helper subcommand.
 
-- On request (`/handoff-lite`, `$handoff-lite`, “세션 정리해줘”, “핸드오프 해”, “Wrap up this session”), hand off immediately, even mid-task, after failure, while waiting for approval, or after solo work. Snapshot by default. Only explicit close or cleanup requests authorize the manual closing procedure.
+- On request (`/handoff-lite`, `$handoff-lite`, “세션 정리해줘”, “핸드오프 해”, “Wrap up this session”), hand off immediately, even mid-task, after failure, while waiting for approval, or after solo work. Snapshot by default. Only explicit close, pause or cleanup requests authorize the manual closing procedure.
 - While work remains, long context or `HANDOFF_RECOMMENDED` means ask first between batches. If agreed, hand off immediately.
-- Automatic: only the main coordinator, once per fully completed user orchestration after all required checks and reviews pass. Use the original orchestration ID from `Active: <run_id>` on the active board, not a worker or retry ID. On resume, recover the original ID from the task record if needed; never generate a replacement for a completed request. Before the final success reply, check for the exact standalone line `Completed: <run_id>` with that ID. If present, skip the automatic snapshot. Otherwise invoke `handoff-lite` with that ID and verify the saved line. Report an unresolved ID or failed write instead of claiming a handoff. Never infer completion from a worker, batch, review, retry or CLI exit. No automatic handoff for ongoing, failed or approval-blocked work, questions, solo tasks, setup or help.
+- Automatic: only the main coordinator, once per fully completed user orchestration after all required checks and reviews pass. Use the original orchestration ID from `Active: <run_id>` on the active board, not a worker or retry ID. On resume, recover the original ID from the task record if needed; never generate a replacement for a completed request. Before the final success reply, check for the exact standalone line `Completed: <run_id>` with that ID. If present, skip the automatic snapshot. Otherwise invoke `handoff-lite` with that ID and verify the saved line. Report an unresolved ID or failed write instead of claiming a handoff. Never infer completion from a worker, batch, review, retry or CLI exit. No automatic handoff for ongoing, failed or approval-blocked work, questions, solo tasks, setup, help or `--off`.
 - Use the skill's record-only snapshot, preserving plans, notes, workers and Git state. On branches write only to the branch workbench. If the skill is unavailable or recording fails, report the gap; never claim success.
 
 ## Plan format
