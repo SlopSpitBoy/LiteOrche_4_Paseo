@@ -3,6 +3,7 @@
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO, TextIOWrapper
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -798,7 +799,7 @@ elif name == 'grok':
     print('Available models:\\n  * current (default)\\n  - other')
 ''')
         self.assertEqual(cli.scan_cli_models(self.root), {
-            'claude': ['custom'], 'codex': ['list'], 'agy': ['model-1'],
+            'claude': ['same'], 'codex': ['list'], 'agy': ['model-1'],
             'pi': [f'vendor/{i}' for i in range(40)], 'dsh': ['nested', 'legacy'],
             'gemini': 'Authentication required', 'aider': ['vendor/chat'],
             'amp': ['vendor/id'], 'grok': ['current', 'other']})
@@ -932,6 +933,31 @@ if name == 'codex': sys.exit(1)
                   'gpt-6.3-astra', 'gpt-6.10-astra', 'gpt-6.10-astra-20260101']
         self.assertEqual(cli.model_scan.latest_models(models),
                          ['claude-opus-5-5', 'claude-opus-5-5-fast', 'gpt-6.10-astra'])
+
+    def test_claude_resolved_models_preserve_latest_versions(self):
+        models = [
+            {'value': 'default', 'resolvedModel': 'claude-sonnet-5-6'},
+            {'value': 'opus', 'resolvedModel': 'claude-opus-5-6'},
+            {'value': 'sonnet', 'resolvedModel': 'claude-sonnet-5-6'},
+            {'value': 'fable', 'resolvedModel': 'claude-fable-5-2'},
+            {'value': 'haiku', 'resolvedModel': 'claude-haiku-5-5'},
+            {'value': 'claude-opus-5-5', 'resolvedModel': 'claude-opus-5-5'},
+            {'value': 'claude-sonnet-5-5', 'resolvedModel': 'claude-sonnet-5-5'},
+            {'value': 'claude-haiku-4-5-20251001', 'resolvedModel': 'claude-haiku-4-5-20251001'},
+        ]
+        reply = {'type': 'control_response', 'response': {
+            'request_id': 'm', 'response': {'models': models}}}
+        proc = SimpleNamespace(stdin=StringIO(),
+                               stdout=StringIO(json.dumps(reply) + '\n'))
+        scanned = cli.model_scan._interactive('claude', proc, '/tmp')
+        self.assertEqual(scanned, ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2',
+                                   'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5',
+                                   'claude-haiku-4-5-20251001'])
+        self.assertEqual(len(scanned), len(set(scanned)))
+        latest = cli.model_scan.latest_models(scanned)
+        self.assertEqual(sorted(latest), ['claude-fable-5-2', 'claude-haiku-5-5',
+                                          'claude-opus-5-6', 'claude-sonnet-5-6'])
+        self.assertEqual(len(latest), len(set(latest)))
 
     def test_muse_tiers_and_astra_minimum(self):
         self.onboarding()

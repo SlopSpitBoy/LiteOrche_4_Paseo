@@ -217,8 +217,17 @@ def _interactive(name, proc, cwd):
         entries = response.get('models', [])
         others = {e.get(key) for e in entries if e.get('value') != 'default'
                   for key in ('resolvedModel', 'value') if e.get(key)}
-        return [e['value'] for e in entries
-                if e.get('value') != 'default' or e.get('resolvedModel') not in others]
+        models = []
+        for entry in entries:
+            resolved = entry.get('resolvedModel')
+            value = resolved if isinstance(resolved, str) and resolved.strip() else entry.get('value')
+            if not isinstance(value, str) or not value:
+                continue
+            if entry.get('value') == 'default' and resolved in others:
+                continue
+            if value not in models:
+                models.append(value)
+        return models
     _request(proc, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
                     'params': {'protocolVersion': 1, 'clientCapabilities': {}}})
     session = _request(proc, {'jsonrpc': '2.0', 'id': 2, 'method': 'session/new',
