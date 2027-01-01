@@ -191,18 +191,19 @@ def notice(report_id, lang=None, *, brief=False):
         if brief:
             return 'NEXT: (AI) ' + ('내부 오류 제보 미리보기: ' if ko else 'Preview a bug report: ') + command
         if ko:
-            return ('\norche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
-                    f'해당 버그를 GitHub 이슈나 이메일({EMAIL})로 보고해 주시면 개발에 도움이 됩니다. '
-                    '개인정보나 민감한 정보는 자동으로 제외되며, 보내기 전에 전문을 먼저 보여드리고 게시 허락을 받습니다.\n'
-                    '혹시 이슈 보고를 할 생각이 있으신가요?\n---\n'
-                    'NEXT: (AI) 위의 "orche 내부 오류"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+            return (f'\norche 내부 오류입니다. 해당 버그를 GitHub 이슈나 이메일({EMAIL})로 보고해 주시면 개발에 도움이 됩니다.\n\n'
+                    '연결해둔 GitHub 계정이 있으시면 자동으로 양식에 맞춰 이슈보고를 할 수 있습니다.\n\n'
+                    '개인정보나 민감한 정보는 자동으로 제외되며, 보내기 전에 전문을 먼저 보여드리고 게시 허락을 받습니다.\n\n'
+                    '연결된 계정이 없으면 이메일 전송이나 GitHub 수동 게시를 위한 링크, 제목, 내용을 바로 복사할 수 있게끔 출력해드립니다.\n\n'
+                    '아직 아무것도 전송하지 않았습니다. 혹시 이슈 보고를 하시겠어요?\n---\n'
+                    'NEXT: (AI) 무슨 오류가 났는지 짧게 설명한 뒤, 위의 "orche 내부 오류"부터 질문까지를 줄바꿈 포함해 요약·생략·바꿔 말하기 없이 글자 그대로 복사해 보여주고 답을 기다리세요. '
                     f'동의하면 직접 실행: {command}')
-        return ('\nInternal orche error. Nothing has been sent.\n'
-                f'Reporting this bug via GitHub issue or email ({EMAIL}) helps development. '
-                'Personal or sensitive data is excluded automatically, and you will see the full text '
-                'for approval before anything is sent.\n'
-                'Would you like to report this issue?\n---\n'
-                'NEXT: (AI) Show only the text from "Internal orche error" through the question verbatim and wait. '
+        return (f'\nInternal orche error. Reporting this bug via GitHub issue or email ({EMAIL}) helps development.\n\n'
+                'If you have a connected GitHub account, the issue can be formatted and submitted automatically.\n\n'
+                'Personal or sensitive data is excluded automatically, and you will see the full text for approval before anything is sent.\n\n'
+                'If no account is connected, we will output a prefilled GitHub link along with the title and body ready to copy for email or manual posting.\n\n'
+                'Nothing has been sent yet. Would you like to report this issue?\n---\n'
+                'NEXT: (AI) Briefly explain what failed, then copy the text from "Internal orche error" through the question verbatim—preserving line breaks and without summarizing, omitting, or paraphrasing—and wait. '
                 f'If the user agrees, run this yourself: {command}')
     except Exception:
         return ''  # An expired or unreadable record must not hide the original error.
@@ -287,8 +288,10 @@ def _report(args, path, ko):
     if not sending:
         print('공개 저장소:' if ko else 'Public repository:', REPO)
         print('게시 계정:' if ko else 'Posting account:', login or ('확인 불가' if ko else 'unknown'))
+        print('```text')
         print('제목:' if ko else 'Title:', title)
         print('본문:' if ko else 'Body:', body, sep='\n')
+        print('```')
     if not account:
         print('GitHub에서 직접 검토하세요:' if ko else 'Review manually on GitHub:', url)
         print(f'이메일로 보내시려면 위 제목과 본문을 {EMAIL}으로 복사해 보내주세요.' if ko
@@ -298,11 +301,11 @@ def _report(args, path, ko):
         command = f"orche bug-report --send {row['id']} --hash {digest}"
         if ko:
             print(f'이대로 GitHub에 보내도 될까요? (이메일로 직접 보내시려면 위 제목과 본문을 {EMAIL}으로 복사해 보내주세요.)\n---\n'
-                  'NEXT: (AI) 위의 "공개 저장소"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+                  'NEXT: (AI) 위의 "공개 저장소"부터 질문까지만 요약·생략·바꿔 말하기 없이 글자 그대로 복사해 보여주고 답을 기다리세요. '
                   f'이 화면을 본 사용자가 보내라고 답한 뒤에만 직접 실행: {command}')
         else:
             print(f'Send this publicly to GitHub as shown? (To send by email instead, copy the title and body above to {EMAIL}.)\n---\n'
-                  'NEXT: (AI) Show only the text from "Public repository" through the question verbatim and wait. '
+                  'NEXT: (AI) Copy only the text from "Public repository" through the question verbatim—do not summarize, omit, or paraphrase—and wait. '
                   f'Run this yourself only if the user approves sending after seeing this preview: {command}')
         return 0
     if args.hash != digest:
