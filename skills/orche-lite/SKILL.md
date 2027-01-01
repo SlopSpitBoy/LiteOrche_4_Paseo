@@ -45,10 +45,7 @@ Use plain language. Keep internal flags private; useful user commands are `orche
 - For exploration use `orche ask` with `Candidates light`. For design opinions use `orche debate` with saved debate rounds, or `--rounds until-agreed` on request.
 - For implementation and review follow [Plan format](reference.md#plan-format) and the relevant command section. Use unique temporary UTF-8 briefs, plans, specs and states outside the tree. Never interpolate shell text or rewrite active plans.
 - Start `orche run PLAN STATE -d`, `orche parallel PLAN STATE -d` or `orche batch SPEC STATE -d` with the briefing flag. Preview supported plans with `-n` first for step-by-step confirmation.
-- Send this once in the user's language as two short paragraphs separated by a blank line:
-  To give the coordinator instructions mid-run, just stop the coordinator and send your prompt.
-
-  Orchestration runs in the background, so stopping the coordinator won't stop your workers at all.
+- Once per run, copy the matching-language `NOTICE:` from the start output verbatim as two paragraphs separated by a blank line, without paraphrase.
 - Keep the turn open with one `orche status --state STATE --wait 270 --wake` at a time (shorter if required). No other polling. Answer messages between calls and report each finished step in one line.
 - Steer instructions to relevant workers without widening scope or permissions. Answer questions without steering. Queued is not delivered. After interruption or answered input on a stopped run, resume with the same command and state.
 

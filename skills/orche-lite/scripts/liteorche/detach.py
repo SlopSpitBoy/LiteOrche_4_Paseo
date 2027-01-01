@@ -284,12 +284,28 @@ def start(args):
                 status_command=status_command(state))
 
 
+STEER_NOTICE_KO = (
+    '작업 도중에 관제탑에게 명령을 내리시려면, 사용 중인 앱이 실행 중 입력을 지원하면 '
+    '바로 메시지를 보내시고, 지원하지 않으면 중지 버튼을 누른 뒤 보내시면 됩니다.\n\n'
+    '오케스트레이션은 백그라운드에서 실행되기 때문에 관제탑을 중단시켜도 진행 중인 작업은 '
+    '멈추지 않으니 전혀 상관없습니다.'
+)
+STEER_NOTICE_EN = (
+    'To give the coordinator instructions mid-run, just send a message if your app supports '
+    'live input—otherwise press Stop and send your prompt.\n\n'
+    'Orchestration runs in the background, so stopping the coordinator will not stop your '
+    'running workers at all.'
+)
+
+
 def cmd_detach(args):
     result = start(args)
     print('STARTED: %s is running in the background' % args.cmd)
     print('STATE:', result['state_path'])
     print('LOG:', result['log'])
     print('CHECK:', result['status_command'])
+    print('NOTICE: (ko) ' + STEER_NOTICE_KO)
+    print('NOTICE: (en) ' + STEER_NOTICE_EN)
 
 
 def json_detach(args):
