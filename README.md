@@ -50,7 +50,7 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    ```
    Or copy `skills/orche-lite/` and `skills/handoff-lite/` from the [latest ZIP](https://github.com/SlopSpitBoy/Orche-lite/releases/latest) into `~/.agents/skills/` (Claude Code: also symlink into `~/.claude/skills/`). Optional packaged CLI from a repo checkout: `pip install .` (`orche` / `liteorche`).
 
-2. **Finish setup in chat** using the [first-time prompt above](#orche-lite). On first setup or a full restart, reply `Start` or `시작` to the welcome screen. The wizard checks each answer, remembers progress and returns one screen at a time. It scans built-in and extra terminal tools (`dsh`, `grok`, `opencode`, `copilot`, `aider`, `kimi`, `goose`, `qwen`, `amp`, `cline`, `vibe`), offers optional Pi steering after model selection if Pi is detected and the extension is missing and not declined, and prepares five project documents and a history directory. Choose permissions, parallel work, repeat settings and six model pools: coordinator, light and heavy workers, light and heavy reviewers, and simple explorer. The wizard scans once, suggests up to two model makers per role, and offers other models under View all. Existing worker and reviewer pools seed both tiers. The coordinator assigns implementation by difficulty and review independently by risk, preferring a different model maker for review. Your AI checks the result.
+2. **Finish setup in chat** using the [first-time prompt above](#orche-lite). On first setup or a full restart, reply `Start` or `시작` to the welcome screen. The wizard checks each answer, remembers progress and returns one screen at a time. It scans built-in and extra terminal tools (`dsh`, `grok`, `opencode`, `copilot`, `aider`, `kimi`, `goose`, `qwen`, `amp`, `cline`, `vibe`), offers optional Pi steering after model selection if Pi is detected and the extension is missing and not declined, and prepares five project documents and a history directory. Choose permissions, parallel work, repeat settings, briefing mode (`show`, `confirm` or `off`) and six model pools: coordinator, light and heavy workers, light and heavy reviewers, and simple explorer. The wizard scans once, suggests up to two model makers per role, and offers other models under View all. Existing worker and reviewer pools seed both tiers. The coordinator assigns implementation by difficulty and review independently by risk, preferring a different model maker for review. Your AI checks the result.
 
    **Full access (`bypass`) is recommended to avoid blocked work and Codex sandbox errors. Workers can delete files or change your system without confirmation.** Choose `auto` or `ask` for tighter controls where supported.
 
@@ -65,7 +65,7 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    *(Windows PowerShell: use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python`.)*
 
    - **Desktop app note (Codex):** Invoke skills with `$orche-lite`. Because the default Codex workspace sandbox blocks writes to `~/.liteorche` and external CLI config directories, grant write access or use Full Access when coordinating external CLIs.
-   - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review always stay read-only. `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
+   - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review enforce read-only mode where supported (`agy` is best effort; `gemini` is blocked). `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
 
 <details>
 <summary>Customizing profiles &amp; optional external usage probes</summary>
@@ -93,15 +93,15 @@ To cap spend, set `settings.budget` in the same file (user-global only):
   "claude": {"5h": {"usd": 5}, "7d": {"tokens": 2000000}}}}}}
 ```
 
-Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget is based on the local ledger, so it is not an exact cap. `run` and `run-parallel` stop before starting the next step.
+Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget is based on the local ledger, so it is not an exact cap. A reached budget blocks `ask`, `debate`, `run-batch`, `run` and `run-parallel` (including checks before reviews and fixes).
 
 </details>
 
 ## Usage
 
-Invoke the skill and say what you want in plain language. Your coordinator writes the steps in `workflow/PLAN.md` if there is no plan yet.
+Invoke the skill and say what you want in plain language. Your coordinator writes the steps in `workflow/PLAN.md` (or `workflow/branches/<slug>/PLAN.md` on a branch) if there is no plan yet. With `Briefing: confirm`, it shows a pre-task summary and waits once for approval before running.
 
-- **Plain request (default — runs end-to-end without pausing between steps):**
+- **Plain request (default — after any initial briefing, runs end-to-end without pausing between steps):**
   ```
   /orche-lite Fix the empty-input crash in the parser and have another model review it.
   ```
@@ -138,7 +138,7 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
 - Approve Codex hooks yourself in `/hooks`. If no approval popup appears in the Codex desktop app or Paseo, run `codex` in a terminal and enter `/hooks` once.
 - `profiles` — list merged profiles. For coordinators in Pi or with a saved Pi profile and Pi detected, hints flag missing or outdated Pi steering. Your AI asks once per session about installation after work or immediately after saving a Pi profile. Declining stops future prompts. Your AI updates outdated copies without asking and never overwrites local edits. Workers receive no hints.
 - `usage [--since-hours N]` — summarize the local token/cost ledger, built-in Codex, Claude, Antigravity and Grok quota, and user-global `usage_probes`
-- `run` / `run-parallel` / `run-batch` — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches (`--dry-run`, `--detach`)
+- `run` / `run-parallel` (`--dry-run`, `--detach`) and `run-batch` (`--detach`) — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches
 - `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers and their short model names in another terminal (`--once`)
 - `merge` / `clean` — approval-gated worktree integration and cleanup (`--approve`, `--commit`, `--force`, `--step`)
 - `approve` / `steer` — answer permission requests or redirect a running worker without restarting (implementation, fix, review and child workers; `ask`, `debate`, `run-batch`). Tools without resume get the instruction as a follow-up after finishing; `--replace` stops the worker and restarts from its files. Undelivered instructions hold later steps and are reported
@@ -165,7 +165,7 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
   }]
 }
 ```
-The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review with fix and re-review up to `fix_cycles` times (saved setting, default 2; a plan's `fix_cycles` overrides it with any positive integer or `until-pass`), and prints a `STATS:` summary per step. A plan's `max_usage` stops before a step once that quota percentage is used. `steer --state STATE --message-file FILE` redirects an active worker without widening `allow` or permissions. A queued follow-up is delivered when the current work finishes, or `--replace` restarts a non-resumable worker from its changed files; an undelivered instruction stops later steps until resolved.
+The engine runs `verify_cmd` itself, rechecks `allow`, runs optional cross-review with fix and re-review up to `fix_cycles` times (saved setting, default 2; a plan's `fix_cycles` overrides it with any positive integer or `until-pass`), and prints a `STATS:` summary per step. A plan's `max_usage` (or quota/budget limit) stops before any step, review or fix once that limit is reached. `steer --state STATE --message-file FILE` redirects an active worker without widening `allow` or permissions. A queued follow-up is delivered when the current work finishes, or `--replace` restarts a non-resumable worker from its changed files; an undelivered instruction stops later steps until resolved.
 
 ### Parallel plans and integration
 
@@ -207,13 +207,15 @@ from pathlib import Path
 
 H = Path.home() / ".agents/skills/orche-lite/scripts/orche_helper.py"
 out = Path(tempfile.mkdtemp())  # outside the worktree
+brief_id = "<recorded-brief-id>"  # render a briefing first when show/confirm is saved
 questions = ["Which file parses user input?", "Which tests cover input parsing?"]
 helper = [sys.executable, str(H)]
 for question in questions:
     lookup = "ask-" + uuid.uuid4().hex[:8]
     print(lookup, out)
-    proc = subprocess.run(helper + ["ask", "--run-id", lookup, "--provider", "codex",
-                          "--cwd", ".", "--question", question, "--json"], stdout=subprocess.PIPE)
+    proc = subprocess.run(helper + ["ask", "--run-id", lookup, "--brief-id", brief_id,
+                          "--provider", "codex", "--cwd", ".", "--question", question,
+                          "--json"], stdout=subprocess.PIPE)
     (out / f"{lookup}.json").write_bytes(proc.stdout)
     data = json.loads(proc.stdout) if proc.stdout.strip() else {}
     res = data.get("result") or {}
@@ -309,7 +311,7 @@ Add any headless CLI under `providers` in user-global `~/.liteorche/profiles.jso
 }
 ```
 
-For `dsh`, replace the example path with the absolute path to a patch file, not a model name. Follow [Setup](skills/orche-lite/reference.md#setup) to set `agent-default-model` → `config.model` and verify the patch.
+For `dsh`, replace the example path with the absolute path to a patch file, not a model name. Follow [Generic providers](skills/orche-lite/reference.md#agy-gemini-generic-providers) to set `agent-default-model` → `config.model` and verify the patch.
 
 </details>
 

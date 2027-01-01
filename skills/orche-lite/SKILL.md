@@ -19,13 +19,14 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 - Run `orche profiles` once at entry. On `Setup missing`, `Permissions unset` or `Setup pending`, pause work and run `orche setup`. Follow [Setup](reference.md#setup).
 - For the next answer, submit only the user's actual text once via `orche setup --answer TEXT`. Never pick a screen or answer for them. Use `--lang ko` or `--lang en` if clear.
 - Setup alone needs no plan. For requested [settings changes](reference.md#change-settings), use the matching setup mode; restart only on explicit request. Never substitute `init` or `set`.
+- On `UNRESOLVED:`, hide the block, follow [Setup](reference.md#setup) proposal rules once, then output the resulting screen verbatim and STOP. Never confirm for the user.
 - **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. For guard hooks, copy the matching-language `NOTICE:` line verbatim without omission or paraphrase. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
 - After setup completion resume a paused task on the next user turn with fresh settings. Handle Pi wake hints per [Pi steering](reference.md#pi-steering) and optional guard HINTs per [Guard hooks](reference.md#guard-hooks).
 
 ### 1. Settings & usage
 
 - Read `Permissions:`, `Parallel:`, `Briefing:`, `Fix cycles:`, `Debate rounds:` and all six role `Candidates` from that output. Never guess defaults or read credentials. Reuse permissions silently unless the user requests a change or full restart.
-- Run `orche usage`. Follow [Usage limits](reference.md#usage-limits): used = 100 − remaining. Block at 90% used (weekly 95% if reset within 24 h). `--max-usage` requires fresh data and replaces the limit up to 90; above 90, the normal 90%/95% limits still apply. Without it, missing data alone does not block.
+- Run `orche usage`. Follow [Usage limits](reference.md#usage-limits): used = 100 − remaining. Block at 90% used (weekly 95% if reset within 24 h). `--max-usage` requires fresh data and replaces the limit up to 90; above 90, the normal 90%/95% limits still apply (pass `--max-usage` to `ask`/`debate`/`batch`, or set plan `max_usage` for `run`/`parallel`). Without it, missing data alone does not block.
 - Read root `workflow/DEAD_ENDS.md` if present. Read the active `PLAN.md` and `BOARD.md` under `workflow/` or, on a branch, `workflow/branches/<branch with / replaced by ->/`. Never edit root workflow files on a branch.
 - Check `git status --short`. Get approval before touching already-edited targets. Keep each tree's base SHA through fixes. Only the coordinator updates the board (≤20 lines) and investigation notes.
 - Select candidates and parallel mode below before briefing. Explicit user choices take priority. If direct work would save tokens, explain in one line and ask before switching to solo work.
@@ -77,7 +78,7 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 
 ## Worker brief
 
-Use the user's language. Let the engine add step IDs. Include only relevant permanent constraints.
+Use the user's language. Let the engine add step IDs (except `batch`). Include only relevant permanent constraints.
 
 ```text
 Goal and invariants: <outcome, behavior to preserve>.

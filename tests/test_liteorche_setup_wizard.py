@@ -257,6 +257,123 @@ class ChatSetupTests(unittest.TestCase):
         self.answer('1번')
         self.assertEqual(self.doc()['settings'], dict(fix_cycles=2, debate_rounds=2))
 
+    def propose(self, text, code=0):
+        return self.call('setup', '--propose', text, code=code)
+
+    def test_mixed_exact_and_proposed_model_numbers(self):
+        self.catalog['claude'].append('claude-sonnet-5-6')
+        self.catalog['gemini'] = ['gemini-4-neon-high']
+        self.tools.add('gemini')
+        raw = '1,3,클로드 5.6소넷까지'
+        for reply in ('1, 3, claude-sonnet-5-6', '1，3、claude:claude-sonnet-5-6', raw):
+            self.existing()
+            self.start('4-1')
+            values = self.state()['values']
+            expected = [values[0], values[2], 'claude:claude-sonnet-5-6']
+            output = self.answer(reply)
+            if reply == raw:
+                self.assertTrue(output.startswith('UNRESOLVED: "클로드 5.6소넷까지"'))
+                self.assertIn(expected[-1], output)
+                self.assertEqual(self.state()['unresolved']['picks'], expected[:2])
+                screen = self.propose(expected[-1] + ', ' + expected[0])
+                bullets = ''.join('- `' + p.replace(':', ': ') + '`\n' for p in expected)
+                self.assertEqual(screen, '입력: ' + raw + '\n' + bullets + '1. 이대로 선택\n2. 다시 선택\n')
+                self.assertNotIn('roles', self.doc())
+                self.assertEqual(self.state()['roles'], {})
+                self.propose(expected[0], code=2)
+                for invalid in ('opus', '1,2', 'yes', 'retry'):
+                    self.assertEqual(self.answer(invalid), screen)
+                self.answer('1')
+            self.assertEqual([p['provider'] + ':' + p['model'] for p in self.doc()['roles']['planner']], expected)
+
+    def test_proposal_restore_and_carried_picks(self):
+        self.existing()
+        root = self.start('4-1', 'en')
+        for raw in ('?', 'opus？', '99', '0', '99，0', '', 'retry', 'back', '3,opus'):
+            self.assertEqual(self.answer(raw), root)
+            self.assertNotIn('unresolved', self.state())
+        groups = self.answer('1,3')
+        self.assertEqual(self.answer('1,opus'), groups)
+        tool = self.answer('1')
+        self.answer('something else')
+        self.assertTrue(self.state()['unresolved']['view'].startswith('tool:'))
+        self.assertIn('1. Use these\n2. Choose again', self.propose('claude:sonnet'))
+        self.assertEqual(self.answer('2'), tool)
+        manual = self.answer('2,' + str(len(self.state()['values']) + 1))
+        self.assertEqual(self.answer('1,opus'), manual)
+        for back in ('뒤로', 'back'):
+            self.answer('`something`\nelse' + 'x' * 250)
+            pending = self.state()['unresolved']
+            self.assertEqual(pending['view'], 'manual')
+            self.assertEqual(pending['picks'], self.state()['picks'] + self.state()['manual'])
+            self.assertEqual(len(pending['raw']), 200)
+            self.assertTrue(pending['raw'].isprintable())
+            self.assertIn(r'Input: \`something\` else', self.propose('claude:haiku'))
+            self.assertEqual(self.answer(back), manual)
+
+    def test_one_shot_proposal_gate(self):
+        self.existing()
+        self.start('3')
+        self.answer('something')
+        self.propose('claude:opus', code=2)
+        self.call('setup', 'cancel')
+        root = self.start('4-1', 'en')
+        fallback = 'I could not match that model. Reply with numbers or `tool: model`.\n' + root
+        self.propose('claude:opus', code=2)
+        for invalid in ('', 'opus', 'claude:invented', 'claude:opus, codex:fake'):
+            self.answer('something')
+            self.assertEqual(self.propose(invalid), fallback)
+            self.assertNotIn('unresolved', self.state())
+            self.propose('claude:opus', code=2)
+        self.answer('something')
+        self.assertEqual(self.call('setup'), fallback)
+        self.propose('claude:opus', code=2)
+        self.answer('something')
+        self.answer('99')
+        self.propose('claude:opus', code=2)
+
+    def test_stale_proposals_and_deferred_role_save(self):
+        self.existing()
+        self.start('change-4')
+        self.answer('1,2')
+        for key, stale in (('step', '4-2'), ('view', 'manual')):
+            self.answer('pick the top model')
+            state = self.state()
+            state['unresolved'][key] = stale
+            self.pending.write_text(json.dumps(state), encoding='utf-8')
+            self.propose('claude:opus', code=2)
+            self.assertNotIn('unresolved', self.state())
+        self.answer('pick the top model')
+        self.propose('claude:opus')
+        self.answer('1')
+        self.assertEqual(self.state()['queue'][0], '4-2')
+        self.assertEqual(self.state()['roles']['planner'], [dict(provider='claude', model='opus')])
+        self.assertNotIn('roles', self.doc())
+        self.assertNotIn('confirm_proposal', self.state())
+
+    def test_proposal_exclusions_and_duplicate_tools(self):
+        self.existing()
+        self.catalog.update(dsh=['deepseek-v4-flash'], omp=['opus'], other=['opus', 'codex-auto-review'])
+        root = self.start('4-4')
+        for pair in ('dsh:deepseek-v4-flash', 'omp:opus', 'other:codex-auto-review'):
+            self.assertNotIn(pair, self.answer('another model'))
+            self.assertTrue(self.propose(pair).endswith(root))
+            self.assertNotIn('confirm_proposal', self.state())
+        self.answer('opus')
+        output = self.propose('claude:opus')
+        self.assertIn('`claude: opus`, `other: opus`', output)
+        self.assertTrue(output.endswith(root))
+        self.answer('please pick opus with Claude')
+        self.assertIn('1. 이대로 선택', self.propose('claude:opus'))
+
+    def test_generic_proposal_requires_literal_id(self):
+        self.existing(providers={'custom': {'command': ['custom-cli'], 'write_args': [], 'format': 'text'}})
+        root = self.start('4-1')
+        self.answer('choose model-12')
+        self.assertTrue(self.propose('custom:model-1').endswith(root))
+        self.answer('choose model-12')
+        self.assertIn('- `custom: model-12`', self.propose('custom:model-12'))
+
     def test_manual_exact_names_multiple_and_generic(self):
         self.existing(providers={'custom': {'command': ['custom-cli'], 'write_args': [], 'format': 'text'}})
         self.tools.add('custom-cli')
@@ -265,7 +382,12 @@ class ChatSetupTests(unittest.TestCase):
                        'claude의 opus 말고 다른 걸로 해줘', 'claude의 opus랑 codex의 gpt로 해줘',
                        'Use anything except opus from claude', 'claude:설명해줘', 'custom의 abc로 해줘',
                        'claude-sonnet-4-5', 'claude:bad name', 'claude:opus,', 'claude:opus, bad:x'):
-            self.assertEqual(self.answer(answer), text, answer)
+            output = self.answer(answer)
+            if output.startswith('UNRESOLVED:'):
+                self.assertTrue(self.call('setup').endswith(text))
+            else:
+                self.assertEqual(output, text, answer)
+            self.assertEqual(self.state()['roles'], {})
         prompt = self.answer(str(len(self.state()['values']) + 2))
         self.assertIn('**직접 입력**', prompt)
         self.assertNotEqual(prompt, text)
@@ -325,7 +447,8 @@ class ChatSetupTests(unittest.TestCase):
         self.assertNotIn('전체 보기', text)
         self.assertIn('1. **직접 입력**', text)
         prompt = self.answer('1')
-        self.assertEqual(self.answer('dsh:deepseek-v4-flash'), prompt)
+        self.assertIn('Candidates: []', self.answer('dsh:deepseek-v4-flash'))
+        self.assertTrue(self.propose('dsh:deepseek-v4-flash').endswith(prompt))
 
     def test_extra_cli_only_first_setup(self):
         self.tools = {'opencode'}

@@ -55,6 +55,12 @@ class CliTests(unittest.TestCase):
         self.error = err.getvalue()
         return out.getvalue()
 
+    def test_setup_proposal_requires_pending_reply_and_excludes_answer(self):
+        self.invoke('setup', '--propose', 'claude:opus', code=2)
+        self.assertIn('No matching unresolved', self.error)
+        self.invoke('setup', '--answer', '1', '--propose', 'claude:opus', code=2)
+        self.assertIn('not allowed with argument', self.error)
+
     def test_status_overview_and_positional_state(self):
         self.assertEqual(self.invoke('status'), 'STATUS: idle (no active or recent runs)\n')
         detach = cli.detach
