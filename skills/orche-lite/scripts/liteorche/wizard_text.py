@@ -75,6 +75,27 @@ How much should other AIs be allowed to do when you give them work?
 With some tools, `auto` and `ask` behave the same or do not apply.
 
 Reply with a number (1, 2, 3).'''),
+    '1-2': ('''**[설정 마법사 1-2/6 — 작업 마무리 방식]**
+
+모든 검증과 교차 리뷰가 통과했을 때, 결과를 어디까지 자동으로 마무리할지 고릅니다.
+*(어떤 방식을 골라도 온라인 `git push`와 복구 불가한 강제 덮어쓰기·초기화는 자동으로 실행하지 않으며, 직접 지시하실 때만 진행합니다.)*
+
+1. `local`: 온라인 `git push`를 제외한 로컬 마무리(작업 폴더 반영·로컬 커밋·충돌 없는 로컬 브랜치 병합·임시 폴더 및 완료 브랜치 정리)까지 전부 자동으로 마칩니다.
+2. `commit`: 병렬 작업 결과를 반영·정리하고, 이번 작업에서 바꾼 파일만 자동 로컬 `git commit`합니다. 브랜치 병합·푸시는 확인합니다.
+3. `merge` (추천): 병렬 작업 결과를 내 작업 폴더에 자동 반영하고 임시 폴더를 정리합니다. 커밋·브랜치 병합·푸시는 확인합니다.
+4. `ask`: 병렬 결과 반영 전에도 미리보기를 보여주고, 커밋·병합·정리 모두 매번 확인합니다.
+
+번호(1, 2, 3, 4)로 답해 주세요.''', '''**[Setup wizard 1-2/6 — Finish mode]**
+
+Choose how much to do automatically once all checks and cross-reviews pass.
+*(In every mode, `git push` and irreversible overwrites or resets require your explicit instructions. They never run automatically.)*
+
+1. `local`: Automatically apply results to your working folder, commit locally, merge local branches when there are no conflicts, and clean up temporary folders and completed branches. Never push automatically.
+2. `commit`: Apply parallel results, clean up temporary folders, and automatically run `git commit` locally only for files changed by this task. Ask before merging branches or pushing.
+3. `merge` (recommended): Automatically apply parallel results to your working folder and clean up temporary folders. Ask before committing, merging branches, or pushing.
+4. `ask`: Show a preview and ask before applying parallel results. Ask every time before committing, merging, or cleaning up.
+
+Reply with a number (1, 2, 3, 4).'''),
     '2': ('''**2/6 동시 작업**
 
 여러 AI가 동시에 일하게 할까요?
@@ -255,7 +276,8 @@ Reply with a number (1, 2, 3).'''),
 3. 반복 횟수
 4. 에이전트 프로필 재설정
 5. 작업 전 브리핑
-6. 처음부터 다시 설정
+6. 작업 마무리 방식
+7. 처음부터 다시 설정
 
 번호로 답해 주세요.''', '''**Change settings**
 
@@ -266,7 +288,8 @@ What would you like to change?
 3. Repeat counts
 4. Reset agent profiles
 5. Pre-task briefing
-6. Start setup over
+6. Finish mode
+7. Start setup over
 
 Reply with a number.'''),
     'change-4': ('''**[에이전트 프로필 재설정]**
@@ -434,7 +457,7 @@ def render_screen(step, lang, single=False):
     lines = text.split('\n')
     lines[0] = re.sub(r' \([1-6]/6\)(?=\])', '', lines[0])
     lines[0] = re.sub(r'^\*\*(\d+/\d+) ', '**', lines[0])
-    lines[0] = re.sub(r'^(\*\*\[(?:설정 마법사|Setup wizard)) \d+/\d+ — ', r'\1 — ', lines[0])
+    lines[0] = re.sub(r'^(\*\*\[(?:설정 마법사|Setup wizard)) \d+(?:-\d+)?/\d+ — ', r'\1 — ', lines[0])
     text = '\n'.join(lines)
     for lead in _SINGLE_LEAD[lang]:
         marker = '\n\n' + lead
@@ -448,13 +471,13 @@ def render_screen(step, lang, single=False):
 CHANGE_LABELS = {
     'ko': {
         'permissions': '작업 권한', 'parallel': '동시 작업', 'repeat': '반복 횟수',
-        'briefing': '작업 전 브리핑',
+        'briefing': '작업 전 브리핑', 'finish': '작업 마무리 방식',
         'planner': '관제탑', 'standard': '라이트 워커', 'heavy_worker': '헤비 워커',
         'review': '라이트 리뷰어', 'heavy_review': '헤비 리뷰어', 'light': '단순 탐색기',
     },
     'en': {
         'permissions': 'Permissions', 'parallel': 'Parallel work', 'repeat': 'Repeat counts',
-        'briefing': 'Pre-task briefing',
+        'briefing': 'Pre-task briefing', 'finish': 'Finish mode',
         'planner': 'Coordinator', 'standard': 'Light worker', 'heavy_worker': 'Heavy worker',
         'review': 'Light reviewer', 'heavy_review': 'Heavy reviewer',
         'light': 'Simple explorer',
@@ -468,6 +491,7 @@ BRIEFING = {
         'task': '**작업:** {value}\n\n',
         'parallel': '**병렬 작업:** {value}\n\n',
         'rounds': '**리뷰·수정 횟수:** {value}\n\n',
+        'finish': '**마무리:** {value}\n\n',
         'steps': '**단계**\n\n',
         'notes': '\n\n**특이사항**\n{lines}',
         'outro': '\n\n*상황에 따라 저장된 프로필 범위 안에서 일부 조정될 수 있습니다.*',
@@ -487,6 +511,7 @@ BRIEFING = {
         'task': '**Task:** {value}\n\n',
         'parallel': '**Parallel work:** {value}\n\n',
         'rounds': '**Review and fix rounds:** {value}\n\n',
+        'finish': '**Finish:** {value}\n\n',
         'steps': '**Steps**\n\n',
         'notes': '\n\n**Notes**\n{lines}',
         'outro': '\n\n*Details may adjust within your saved profiles if conditions change.*',
@@ -537,7 +562,7 @@ def render_briefing(data, lang, mode='show'):
     words = BRIEFING[lang]
     if not isinstance(data, dict):
         raise ValueError('briefing input must be a JSON object')
-    allowed = {'task', 'parallel', 'rounds', 'steps', 'notes'}
+    allowed = {'task', 'parallel', 'rounds', 'finish', 'steps', 'notes'}
     extra = set(data) - allowed
     if extra:
         raise ValueError('Unknown briefing keys: ' + ', '.join(sorted(extra)))
@@ -621,6 +646,8 @@ def render_briefing(data, lang, mode='show'):
     text += words['task'].format(value=_briefing_text(data['task'], 'task'))
     text += words['parallel'].format(value=_briefing_text(data['parallel'], 'parallel'))
     text += words['rounds'].format(value=_briefing_rounds(data['rounds'], words['rounds_values']))
+    if 'finish' in data:
+        text += words['finish'].format(value=_briefing_text(data['finish'], 'finish'))
     text += words['steps'] + '\n'.join(lines)
     if notes:
         text += words['notes'].format(lines='\n'.join('- ' + note for note in notes))

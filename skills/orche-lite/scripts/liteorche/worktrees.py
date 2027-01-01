@@ -352,6 +352,15 @@ def preview_next(action):
             'the preview to the user before approving.')
 
 
+def _merge_untracked(root, current):
+    touches_workflow = any(name.partition('/')[0].casefold() == 'workflow'
+                           for snapshot in current['worktrees'].values()
+                           for name in snapshot['changed_files'])
+    names = _text(root, 'ls-files', '--others', '--exclude-standard', '-z')
+    return [name for name in names.split('\0')
+            if name and (touches_workflow or not name.startswith('workflow/'))]
+
+
 def _preview(root, state, action, targets, approve, save, *, force=False, current=None):
     key = action + '_preview_sha256'
     message = f'{action} preview missing or stale. {preview_next(action)}'
@@ -363,7 +372,8 @@ def _preview(root, state, action, targets, approve, save, *, force=False, curren
     try:
         if action == 'merge':
             details.append([_text(root, 'rev-parse', 'HEAD'), _text(root, 'rev-parse', '--abbrev-ref', 'HEAD'),
-                            _text(root, 'status', '--porcelain', '-uall'), current['has_conflicts']])
+                            _text(root, 'status', '--porcelain', '-uno'), _merge_untracked(root, current),
+                            current['has_conflicts']])
         for item in targets:
             sid, path = item['step_id'], Path(item['path'])
             _check_target(root, item)
@@ -444,9 +454,9 @@ def merge_worktrees(repo_root: Path, state: dict, *, approve: bool = False, comm
         if not approve:
             return result
         dirty = (_git(repo_root, 'diff', '--quiet', '--', allowed=(0, 1)).returncode
-                 or _text(repo_root, 'ls-files', '--others', '--exclude-standard', '-z'))
+                 or _merge_untracked(repo_root, current))
         if not state.get('merged_steps'):
-            dirty = dirty or _text(repo_root, 'status', '--porcelain', '-uall')
+            dirty = dirty or _text(repo_root, 'status', '--porcelain', '-uno')
         if drift or conflicts or dirty:
             message = 'Drift, conflicts or dirty main worktree; predict and approve again'
             staged = (not state.get('merged_steps')

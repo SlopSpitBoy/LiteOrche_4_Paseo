@@ -178,6 +178,7 @@ class ChatSetupTests(unittest.TestCase):
             self.call(*command, code=2)
         self.assertEqual(self.answer('시작'), self.screen('1'))
         self.assertEqual(self.answer('9'), self.screen('1'))
+        self.assertEqual(self.answer('3'), self.screen('1-2'))
         self.assertEqual(self.answer('3'), self.screen('2'))
         self.assertEqual(self.answer('4'), self.screen('3'))
         text = self.answer('기본값')
@@ -195,9 +196,35 @@ class ChatSetupTests(unittest.TestCase):
         self.assertFalse(self.pending.exists())
         self.assertTrue(Path('workflow/history').is_dir())
         self.assertEqual(set(self.doc()['roles']), set(profiles.ROLE_NAMES))
-        self.assertEqual(self.doc()['settings'], dict(parallel='off', briefing='confirm', fix_cycles=2, debate_rounds=2))
+        self.assertEqual(self.doc()['settings'], dict(finish='merge', parallel='off', briefing='confirm',
+                                                     fix_cycles=2, debate_rounds=2))
         self.assertEqual(self.doc()['permissions'], 'ask')
         self.scan.assert_called_once()
+
+    def test_finish_standalone_and_change(self):
+        self.existing()
+        screen = self.start('1-2')
+        self.assertTrue(screen.startswith('**[설정 마법사 — 작업 마무리 방식]**'))
+        self.assertEqual(self.answer('5'), screen)
+        self.assertIn('작업 마무리 방식: `commit`', self.answer('2'))
+        self.assertEqual(self.doc()['settings']['finish'], 'commit')
+        self.assertIn('6. Finish mode', self.start('change', 'en'))
+        self.assertTrue(self.answer('6').startswith('**[Setup wizard — Finish mode]**'))
+        self.assertIn('Finish mode: `local`', self.answer('1'))
+        self.assertEqual(self.doc()['settings']['finish'], 'local')
+        self.assertEqual(self.call('wizard', '1-2', '--single', '--lang', 'ko'), screen)
+
+    def test_resume_before_finish_was_added(self):
+        self.start()
+        self.answer('Start')
+        pending = self.state()
+        pending['queue'].remove('1-2')
+        self.pending.write_text(json.dumps(pending), encoding='utf-8')
+        self.assertEqual(self.answer('3'), self.screen('2'))
+        for reply in ('1', '1', *(['1'] * 6), '2', '1'):
+            self.answer(reply)
+        self.assertNotIn('finish', self.doc()['settings'])
+        self.assertEqual(profiles.load_setting('finish'), 'ask')
 
     def test_explicit_restarts_always_include_permissions(self):
         self.existing()
@@ -212,12 +239,13 @@ class ChatSetupTests(unittest.TestCase):
             '[spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)\n\n'
             '**Type "Start" when you\'re ready.**\n'))
         self.assertEqual(self.answer('Start'), self.screen('1', 'en'))
-        self.assertEqual(self.answer('1'), self.screen('2', 'en'))
+        self.assertEqual(self.answer('1'), self.screen('1-2', 'en'))
+        self.assertEqual(self.answer('4'), self.screen('2', 'en'))
         self.assertEqual(self.start(lang='ko'), self.screen('2', 'en'))
         self.start('cancel')
         self.assertEqual(self.doc()['permissions'], 'ask')
         self.start('change')
-        self.assertEqual(self.answer('6'), (
+        self.assertEqual(self.answer('7'), (
             '**Orche-lite**에 오신 것을 환영합니다.\n'
             '지금 대화 중인 AI가 관제탑이 되어 여러 AI에게 작업을 분배·검토하는 경량 오케스트레이션 스킬입니다.\n\n'
             '- **토큰 절약:** 규칙 작업은 Python 엔진이 처리하고, AI는 판단·구현에만 집중합니다.\n'
@@ -458,7 +486,7 @@ class ChatSetupTests(unittest.TestCase):
         self.tools = {'opencode'}
         self.catalog = {'opencode': ['opus', 'sonnet', 'haiku']}
         self.start()
-        for reply in ('Start', '2', '3', '1', '1', *(['1'] * 6)):
+        for reply in ('Start', '2', '3', '4', '1', '1', *(['1'] * 6)):
             text = self.answer(reply)
         self.assertEqual(text, self.screen('5/6'))
         self.assertEqual(self.answer('1'), self.screen('done'))
@@ -481,7 +509,7 @@ class ChatSetupTests(unittest.TestCase):
 
     def test_failed_first_save_does_not_bypass_welcome(self):
         self.start()
-        for reply in ('Start', '3', '1', '1', *(['1'] * 6)):
+        for reply in ('Start', '3', '4', '1', '1', *(['1'] * 6)):
             self.answer(reply)
         self.answer('2')
         self.tools.clear()
@@ -527,7 +555,7 @@ class ChatSetupTests(unittest.TestCase):
 
     def test_guard_partial_failure_after_save(self):
         self.start(lang='en')
-        for reply in ('Start', '3', '1', '1', *(['1'] * 6), '1'):
+        for reply in ('Start', '3', '4', '1', '1', *(['1'] * 6), '1'):
             self.answer(reply)
         cli.hooks.target('claude').parent.touch()
         result = self.answer('1')
@@ -573,7 +601,7 @@ class ChatSetupTests(unittest.TestCase):
     def test_workflow_retry_preserves_pi_notice_without_saving_again(self):
         self.tools.add('pi')
         self.start()
-        for reply in ('Start', '3', '1', '1', *(['1'] * 6), '1'):
+        for reply in ('Start', '3', '4', '1', '1', *(['1'] * 6), '1'):
             self.answer(reply)
         self.answer('1')
         with patch.object(cli, 'prepare_workflow', side_effect=PermissionError('not writable')):

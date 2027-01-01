@@ -15,13 +15,14 @@ from .wizard_text import CODEX_APPROVAL, GUARD_RESULTS, guard_screen, manual_pro
 
 ROLES = {f'4-{i}': role for i, role in enumerate(profiles.ROLE_NAMES, 1)}
 OPTIONS = {'1': ('permissions', ('bypass', 'auto', 'ask')),
+           '1-2': ('finish', profiles.FINISH_CHOICES),
            '2': ('parallel', ('auto', 'prefer', 'ask', 'off')),
            '5/6': ('briefing', ('show', 'confirm', 'off')),
            '4-7': ('wake', ('install', 'skip')),
            '4-8': ('guard', ('install', 'skip'))}
-CHANGES = ('1', '2', '3', 'change-4', '5/6', 'welcome')
+CHANGES = ('1', '2', '3', 'change-4', '5/6', '1-2', 'welcome')
 MODES = ('auto', 'restart', 'cancel', 'help', 'change', 'change-worker', 'change-reviewer',
-         'change-4', '1', '2', '3', *ROLES, '4-7', '4-8', '5/6')
+         'change-4', '1', '1-2', '2', '3', *ROLES, '4-7', '4-8', '5/6')
 PENDING = 'setup-pending.json'
 
 
@@ -315,7 +316,7 @@ def _advance(state, answer):
             return
         state['full'] = True
         queue[:] = (['0'] if len(_tools()) <= 1 else []) + ['1']
-        queue.extend(['2', '3', *ROLES, 'pi', 'hooks', '5/6'])
+        queue.extend(['1-2', '2', '3', *ROLES, 'pi', 'hooks', '5/6'])
         return
     if step == '0':
         if answer not in ('1', '2'):

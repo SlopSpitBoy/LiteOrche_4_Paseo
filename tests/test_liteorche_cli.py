@@ -239,10 +239,9 @@ class CliTests(unittest.TestCase):
                 expected = screen + '\n'
                 if step in cli._TIERS:
                     value = choices[int(step[-1]) - 1]
-                    rec = ' (추천)' if lang == 'ko' else ' (recommended)'
                     lines = []
                     if value:
-                        lines.append(f'1. `claude: {value}`' + rec)
+                        lines.append(f'1. `claude: {value}`')
                     number = 2 if value else 1
                     lines.append(f'{number}. **' + ('전체 보기**' if lang == 'ko' else 'View all**'))
                     expected = expected.format(models='\n'.join(lines), n=number + 1)
@@ -269,7 +268,8 @@ class CliTests(unittest.TestCase):
             '3. 반복 횟수\n'
             '4. 에이전트 프로필 재설정\n'
             '5. 작업 전 브리핑\n'
-            '6. 처음부터 다시 설정\n\n'
+            '6. 작업 마무리 방식\n'
+            '7. 처음부터 다시 설정\n\n'
             '번호로 답해 주세요.\n')
         self.assertEqual(
             self.invoke('wizard', 'change-4', '--lang', 'ko'),
@@ -489,7 +489,15 @@ class CliTests(unittest.TestCase):
         self.assertTrue(output.endswith('\n\n*Details may adjust within your saved profiles if conditions change.*\n'))
         self.assertIn('**Review and fix rounds:** Until it passes\n\n', output)
         self.assertIn('1. **Implementation** (`pi: gpt-6.3-astra`)\n   - 1.1 작업\n', output)
-        for bad in ({}, {'task': 't'}, {**content, 'notes': ['x'] * 6},
+        for lang, label, steps in [('ko', '마무리', '단계'), ('en', 'Finish', 'Steps')]:
+            args = ('wizard', 'briefing', '--lang', lang, '--input', self.file)
+            self.file.write_text(json.dumps(content), encoding='utf-8')
+            legacy = self.invoke(*args)
+            self.assertNotIn(f'**{label}:**', legacy)
+            self.file.write_text(json.dumps(dict(content, finish='apply only')), encoding='utf-8')
+            heading = f'**{steps}**'
+            self.assertEqual(self.invoke(*args), legacy.replace(heading, f'**{label}:** apply only\n\n{heading}'))
+        for bad in ({}, {'task': 't'}, {**content, 'finish': 1}, {**content, 'notes': ['x'] * 6},
                     {**content, 'steps': [{'kind': 'other', 'text': 'x'}]},
                     {**content, 'steps': [{'kind': 'check', 'text': 'x', 'provider': 'p'}]},
                     {**content, 'rounds': 0}):
@@ -538,7 +546,7 @@ class CliTests(unittest.TestCase):
         config = self.onboarding()
         cli.atomic_write_json(config, {'permissions': 'auto', 'settings': {
             'briefing': 'show', 'fix_cycles': 'until-pass', 'debate_rounds': 5}})
-        self.assertIn('Permissions: auto\nFix cycles: until-pass\nDebate rounds: 5\n', self.invoke('profiles'))
+        self.assertIn('Permissions: auto\nFinish: ask\nFix cycles: until-pass\nDebate rounds: 5\n', self.invoke('profiles'))
         pending = config.parent / 'setup-pending.json'
         cli.atomic_write_json(pending, {})
         dispatch = self.mock(cli, 'invoke', return_value=0)
@@ -565,6 +573,17 @@ class CliTests(unittest.TestCase):
             self.assertIn('wizard briefing', self.error)
         result = json.loads(self.invoke(*self.run_args, '-d', '--json', code=2))
         self.assertIn('NEXT:', result['error']['message'])
+
+    def test_finish_setting_and_profiles(self):
+        config = self.onboarding()
+        self.invoke('init', '--permissions', 'ask')
+        self.assertIn('Permissions: ask\nFinish: ask\n', self.invoke('profiles'))
+        for mode in ('local', 'commit', 'merge', 'ask'):
+            cli.atomic_write_json(config, {'permissions': 'ask', 'settings': {'finish': mode}})
+            self.assertIn(f'Permissions: ask\nFinish: {mode}\n', self.invoke('profiles'))
+        cli.atomic_write_json(config, {'settings': {'finish': 'push'}})
+        self.invoke('profiles', code=2)
+        self.assertIn('settings.finish', self.error)
 
     def test_briefing_setting_init_set_and_profiles(self):
         config = self.onboarding()
@@ -922,7 +941,7 @@ if name == 'codex': sys.exit(1)
             '*(안내: 고른 모델들은 고정 순위가 아닌 **후보 목록**으로 등록되며, 추론 레벨과 모델은 '
             '작업 난이도와 남은 한도를 보고 관제탑이 알아서 배정합니다. 매번 프롬프트로 직접 지정해 '
             '주면 그게 최우선순위입니다. 예: "이번에는 사용량 조절해서 Claude Sonnet 위주로 해 줘")*\n\n'
-            '1. `agy: gemini-4-neon` (추천)\n'
+            '1. `agy: gemini-4-neon`\n'
             '2. `agy: gemini-4-carbon`\n'
             '3. `agy: claude-opus-5-5`\n'
             '4. `codex: gpt-6.3-astra`\n'
@@ -934,8 +953,8 @@ if name == 'codex': sys.exit(1)
             self.assertIn(f'`agy: {model}`', full)
         for old in ('gpt-6.2-astra', 'gpt-6-astra', 'gpt-5.6-luna', 'gemini-4-neon-high'):
             self.assertNotIn(old, output)
-        self.assertNotIn('(추천)', self.invoke('wizard', '4-2', '--lang', 'ko').split('1. ')[0])
-        self.assertIn('1. `codex: gpt-6.3-astra` (추천)\n', self.invoke('wizard', '4-2', '--lang', 'ko'))
+        self.assertNotIn('(추천)', self.invoke('wizard', '4-2', '--lang', 'ko'))
+        self.assertIn('1. `codex: gpt-6.3-astra`\n', self.invoke('wizard', '4-2', '--lang', 'ko'))
         self.invoke('wizard', '4-2', '--model', 'codex:gpt-6.2-astra', code=2)
         self.assertIn('Unknown --model TOOL:MODEL', self.error)
 
@@ -1012,16 +1031,16 @@ if name == 'codex': sys.exit(1)
             self.assertIn('deepseek-v4-pro', full)
             self.assertNotIn('deepseek-v4.1-flash', full)
 
-    def test_recommendations_limit_by_maker_not_tool_and_never_fable(self):
+    def test_model_wizard_omits_recommended_badges(self):
         self.mock(cli, 'scan_cli_models', return_value={
             'claude': ['fable', 'opus'], 'agy': ['gemini-4-neon', 'gemini-4-carbon'],
             'pi': ['openai/gpt-6.3-astra', 'other/muse-wonder']})
         text = self.invoke('wizard', '4-5', '--lang', 'ko', '--worker', 'pi:vendor/claude-sonnet-5')
-        self.assertEqual(text.count('(추천)'), 2)
+        self.assertNotIn('(추천)', text)
         self.assertIn('`claude: opus`\n', text)
-        self.assertIn('`agy: gemini-4-neon` (추천)', text)
+        self.assertIn('`agy: gemini-4-neon`\n', text)
         self.assertIn('`agy: gemini-4-carbon`\n', text)
-        self.assertIn('`pi: openai/gpt-6.3-astra` (추천)', text)
+        self.assertIn('`pi: openai/gpt-6.3-astra`\n', text)
         text = self.invoke('wizard', '4-3', '--lang', 'en', '--model', 'claude:fable')
         self.assertIn('`claude: fable`\n', text)
         self.assertNotIn('(recommended)', text)
@@ -1177,7 +1196,7 @@ if name == 'codex': sys.exit(1)
         self.assertEqual(output.count('HINT:'), 2)
         self.assertEqual(output.splitlines()[-1], guard_hint)
         self.assertTrue(output.startswith(cli.profiles.format_profiles_table(doc['profiles'])
-                                          + '\nPermissions: bypass\nFix cycles: 2\nDebate rounds: 2'
+                                          + '\nPermissions: bypass\nFinish: ask\nFix cycles: 2\nDebate rounds: 2'
                                           + '\nParallel: prefer\nBriefing: show\nHINT: Pi wake missing'))
 
     def test_add_cli_flat_collision_and_missing_config(self):
@@ -1339,7 +1358,7 @@ if name == 'codex': sys.exit(1)
         doc = {'profiles': {'reader': candidate}, 'permissions': 'ask'}
         expected = ('NAME    PROVIDER  MODEL                       DEFAULT  DESCRIPTION\n'
                     'reader  pi        anthropic/claude-haiku-5-5\n'
-                    'Permissions: ask\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n')
+                    'Permissions: ask\nFinish: ask\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n')
         cli.atomic_write_json(config, doc)
         self.assertEqual(self.invoke('profiles'), expected)
         doc['roles'] = {'light': [candidate]}
@@ -1353,7 +1372,7 @@ if name == 'codex': sys.exit(1)
         load = self.mock(cli.profiles, 'load_profiles', return_value=[])
         table = self.mock(cli.profiles, 'format_profiles_table', return_value='table')
         self.assertEqual(self.invoke('profiles'),
-                         'table\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n'
+                         'table\nFinish: ask\nFix cycles: 2\nDebate rounds: 2\nParallel: auto\nBriefing: show\n'
                          'Setup missing. Run `orche setup`.\n')
         load.assert_called_once_with(project_dir=Path.cwd())
         table.assert_called_once_with([])

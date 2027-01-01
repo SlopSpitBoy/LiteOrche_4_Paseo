@@ -26,7 +26,7 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
 - **Protect your main AI's context & quota:** Fresh workers read only their step and listed files, returning short summaries (helper output capped at 3 KB) while keeping raw logs outside the worktree.
 - **Cross-family code review:** Implement with one provider/model and review with another under a single coordinator.
 - **Independent verification & scope checks:** The engine runs `verify_cmd` itself and checks changed paths against `allow`. In parallel worktrees, a failed verification keeps that step out of `merge`.
-- **Autonomous by default, safe on irreversible actions:** Runs implement → verify → cross-review → fix (`fix_cycles`, default 2) end-to-end without nagging (`--confirm` pauses per step). Commits, pushes, merges, and worktree deletion always require explicit approval.
+- **Autonomous by default, safe on irreversible actions:** Runs implement → verify → cross-review → fix (`fix_cycles`, default 2) end-to-end without nagging (`--confirm` pauses per step). Your `Finish:` setting controls local Git actions. Pushes, forced conflict overwrites, irreversible resets, releases, publishing and version bumps always require explicit instructions.
 - **Zero MCP overhead:** A single Python helper launches and supervises provider CLIs directly only when invoked.
 
 ## Provider Support
@@ -65,6 +65,7 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    *(Windows PowerShell: use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python`.)*
 
    - **Desktop app note (Codex):** Invoke skills with `$orche-lite`. Because the default Codex workspace sandbox blocks writes to `~/.liteorche` and external CLI config directories, grant write access or use Full Access when coordinating external CLIs.
+   - **Finish** (`orche setup 1-2`): `ask` waits for approval. `merge` automatically previews and applies clean, conflict-free parallel changes and cleans up finished worktrees. `commit` also commits only task changes after verification and review pass. `local` also merges a conflict-free local branch and removes the finished branch.
    - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review enforce read-only mode where supported (`agy` is best effort; `gemini` is blocked). `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
 
 <details>

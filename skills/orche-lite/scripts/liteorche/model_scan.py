@@ -142,23 +142,6 @@ def shortlist(groups, tier):
                                        for k, v in native)]
 
 
-def recommendations(choices, preferred, workers):
-    excluded = {maker(value.partition(':')[2]) for value in workers}
-    marked, makers = set(), set()
-    for value in preferred or choices:
-        if value not in choices:
-            continue
-        model = value.partition(':')[2]
-        company = maker(model)
-        if not company or company in makers or company in excluded or family(model) == 'fable':
-            continue
-        marked.add(value)
-        makers.add(company)
-        if len(marked) == 2:
-            break
-    return marked
-
-
 def _reason(text, fallback):
     if re.search(r'authentication required|not signed in|not authenticated|missing api key|'
                  r'please (?:log|sign) in|unauthorized', text, re.I):

@@ -411,6 +411,8 @@ def change_result(lang, settings, roles, permissions, pi_installed):
         items.append(f"{labels['permissions']}: `{permissions}`")
     if 'parallel' in settings:
         items.append(f"{labels['parallel']}: `{settings['parallel']}`")
+    if 'finish' in settings:
+        items.append(f"{labels['finish']}: `{settings['finish']}`")
     if 'briefing' in settings:
         items.append(f"{labels['briefing']}: `{settings['briefing']}`")
     if 'fix_cycles' in settings or 'debate_rounds' in settings:
@@ -495,17 +497,7 @@ def model_screen(args, lang, text, catalog, interactive=False):
     workers = args.worker or []
     if workers and (not review or any(':' not in value for value in workers)):
         raise ValueError('--worker TOOL:MODEL is only valid for review roles')
-    if review and not workers:
-        roles = profiles.load_roles()
-        workers = [f"{c['provider']}:{c['model']}" for role in ('standard', 'heavy_worker')
-                   for c in roles.get(role, [])]
-    marks = model_scan.recommendations(eligible, preferred, workers)
-    lines = []
-    for number, value in enumerate(choices, 1):
-        line = f"{number}. `{value.replace(':', ': ', 1)}`"
-        if value in marks:
-            line += ' (추천)' if ko else ' (recommended)'
-        lines.append(line)
+    lines = [f"{number}. `{value.replace(':', ': ', 1)}`" for number, value in enumerate(choices, 1)]
     if not args.tool:
         lines.append(f'{len(lines)+1}. **' + ('전체 보기**' if ko else 'View all**'))
     return text.format(models='\n'.join(lines), n=len(choices) + (1 if args.tool else 2)), choices
@@ -562,7 +554,7 @@ def cmd_wizard(args):
         raise ValueError('--mode and --brief-id are only valid for step briefing')
     if args.input is not None:
         raise ValueError('--input is only valid for step briefing')
-    single_steps = ('1', '2', '3', *_TIERS, '4-7', '5/6')
+    single_steps = ('1', '1-2', '2', '3', *_TIERS, '4-7', '5/6')
     if args.single and args.step not in single_steps:
         raise ValueError('--single is only valid for steps ' + ', '.join(single_steps))
     if args.pi_installed and args.step not in ('done', 'help', 'changed'):
@@ -808,6 +800,7 @@ def cmd_profiles(args):
     permissions = profiles.load_permissions()
     if permissions:
         print('Permissions:', permissions)
+    print('Finish:', profiles.load_setting('finish'))
     print('Fix cycles:', profiles.load_setting('fix_cycles'))
     print('Debate rounds:', profiles.load_setting('debate_rounds'))
     print('Parallel:', profiles.load_setting('parallel'))

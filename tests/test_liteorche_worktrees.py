@@ -1700,6 +1700,45 @@ class ParallelRunTests(WorktreeTestBase):
 
 
 class CliMergeCleanTests(WorktreeTestBase):
+    def test_merge_preview_ignores_only_unrelated_root_workflow(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'},
+                                                       's2': {'WorkFlow/new.md': 'two'}})
+        folder = repo / 'workflow'
+        folder.mkdir()
+        (folder / 'old.md').touch()
+        path = self.root / 'state'
+        path.write_text(json.dumps(state))
+        args = ['merge', '--state', str(path), '--step', 's1']
+        self.assertEqual(self._capture(cli.main, args)[0], 0)
+        (folder / 'old.md').unlink()
+        (folder / 'new.md').touch()
+        code, _, err = self._capture(cli.main, args + ['--approve'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual((repo / 'a.txt').read_text(), 'one')
+        self.assertTrue((folder / 'new.md').exists())
+        args[-1] = 's2'
+        self.assertEqual(self._capture(cli.main, args)[0], 0)
+        code, _, err = self._capture(cli.main, args + ['--approve'])
+        self.assertEqual(code, 2, err)
+        self.assertIn('dirty', err)
+
+    def test_workflow_exemption_keeps_other_dirty_checks(self):
+        repo = self._git_repo()
+        state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}})
+        (repo / 'workflow').mkdir()
+        (repo / 'workflow/notes.md').touch()
+        for name in ('workflow-other.md', 'nested/workflow/notes.md', 'other.txt'):
+            target = repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('dirty')
+            with self.assertRaisesRegex(wt.WorktreeError, 'dirty'):
+                wt.merge_worktrees(repo, state, approve=True, home=self.home)
+            target.unlink()
+        self._git(repo, 'add', 'other.txt')
+        with self.assertRaises(wt.WorktreeError):
+            wt.merge_worktrees(repo, state, approve=True, home=self.home)
+
     def test_approval_requires_current_preview(self):
         repo = self._git_repo()
         state = self._predicted(repo, self._head(repo), {'s1': {'a.txt': 'one'}})

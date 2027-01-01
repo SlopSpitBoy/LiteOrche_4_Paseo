@@ -449,12 +449,17 @@ def check_permissions_writable(doc):
 REPEAT_MODES = {'fix_cycles': 'until-pass', 'debate_rounds': 'until-agreed'}
 PARALLEL_CHOICES = ('auto', 'prefer', 'ask', 'off')
 BRIEFING_CHOICES = ('show', 'confirm', 'off')
+FINISH_CHOICES = ('local', 'commit', 'merge', 'ask')
 
 
 def validate_setting(name, value):
     if name == 'parallel':
         if value not in PARALLEL_CHOICES:
             raise ProfileError('settings.parallel must be one of: ' + ', '.join(PARALLEL_CHOICES))
+        return value
+    if name == 'finish':
+        if value not in FINISH_CHOICES:
+            raise ProfileError('settings.finish must be one of: ' + ', '.join(FINISH_CHOICES))
         return value
     if name == 'briefing':
         if value not in BRIEFING_CHOICES:
@@ -507,7 +512,7 @@ def saved_briefing(home=None):
 
 def load_setting(name, home=None):
     settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
-    default = {'parallel': 'auto', 'briefing': 'show'}.get(name, 2)
+    default = {'parallel': 'auto', 'briefing': 'show', 'finish': 'ask'}.get(name, 2)
     return validate_setting(name, settings.get(name, default))
 
 
