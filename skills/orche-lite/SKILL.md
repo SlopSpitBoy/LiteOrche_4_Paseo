@@ -13,7 +13,7 @@ argument-hint: "[--confirm] [--max-usage <pct>] [--timeout <sec>] [step or task]
 Follow in order for every task. Help alone: show only `orche wizard help` in the user's language and stop. Exact `/orche-lite --off` disables the optional guard hook for this session and stops without setup. Help and manual handoff also need no setup; handoff applies anytime.
 Use plain language. Keep internal flags private; useful user commands are `orche watch`, `orche usage` and `orche doctor`. Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Windows: `python`). Read the relevant [reference.md](reference.md) section before each unfamiliar operation.
 
-Show an internal error’s [report block](reference.md#short-cli-forms) verbatim, ask whether to report it on GitHub and STOP. Send only after explicit approval of the full preview and posting account. `Finish:` and `bypass` never approve sending.
+On internal errors, show only the [report](reference.md#short-cli-forms) through its question and STOP. If the user agrees, run `NEXT:` yourself; repeat for the preview. Never send without approval of that preview; `Finish:` and `bypass` don't count.
 
 ### 0. Setup
 

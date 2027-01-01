@@ -188,16 +188,19 @@ def notice(report_id, lang=None, *, brief=False):
             return '이미 제보한 orche 내부 오류입니다.' if ko else 'This internal orche error was already reported.'
         command = f'orche bug-report {report_id}'
         if brief:
-            return ('내부 오류 제보 미리보기: ' if ko else 'Preview a bug report: ') + command
+            return 'NEXT: (AI) ' + ('내부 오류 제보 미리보기: ' if ko else 'Preview a bug report: ') + command
         title, body = _issue(row)
         if ko:
             return ('\norche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
                     f'제목: {title}\n본문:\n{body}\n'
-                    f'NEXT: 이 내용을 사용자에게 그대로 보여주고 GitHub에 제보할지 물어보세요. 원하면 실행: {command}')
-        return ('\nInternal orche error. Nothing has been sent yet.\n'
+                    'GitHub에 제보할까요? 올리기 전에 최종 내용을 먼저 보여드릴게요.\n---\n'
+                    'NEXT: (AI) 위의 "orche 내부 오류"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+                    f'동의하면 직접 실행: {command}')
+        return ('\nInternal orche error. Nothing has been sent.\n'
                 f'Title: {title}\nBody:\n{body}\n'
-                'NEXT: Show this to the user verbatim and ask whether to report it on GitHub. '
-                f'If yes, run: {command}')
+                'Report this on GitHub? You will see the final version before anything is posted.\n---\n'
+                'NEXT: (AI) Show only the text from "Internal orche error" through the question verbatim and wait. '
+                f'If the user agrees, run this yourself: {command}')
     except Exception:
         return ''  # An expired or unreadable record must not hide the original error.
 
@@ -281,14 +284,21 @@ def _report(args, path, ko):
     if not sending:
         print('공개 저장소:' if ko else 'Public repository:', REPO)
         print('게시 계정:' if ko else 'Posting account:', login or ('확인 불가' if ko else 'unknown'))
-        print('ID:', row['id'])
         print('제목:' if ko else 'Title:', title)
         print('본문:' if ko else 'Body:', body, sep='\n')
-        print('해시:' if ko else 'Hash:', digest)
     if not account:
         print('GitHub에서 직접 검토하세요:' if ko else 'Review manually on GitHub:', url)
         return 1 if sending else 0
     if not sending:
+        command = f"orche bug-report --send {row['id']} --hash {digest}"
+        if ko:
+            print('이 계정으로 위 내용을 GitHub에 공개할까요?\n---\n'
+                  'NEXT: (AI) 위의 "공개 저장소"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+                  f'이 화면을 본 사용자가 올리라고 답한 뒤에만 직접 실행: {command}')
+        else:
+            print('Post this publicly on GitHub using this account?\n---\n'
+                  'NEXT: (AI) Show only the text from "Public repository" through the question verbatim and wait. '
+                  f'Run this yourself only if the user approves posting after seeing this preview: {command}')
         return 0
     if args.hash != digest:
         print('미리보기와 다릅니다. 다시 확인하세요.' if ko else 'Preview mismatch. Preview again.')

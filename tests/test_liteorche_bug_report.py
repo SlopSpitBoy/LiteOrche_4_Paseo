@@ -94,12 +94,15 @@ class BugReportTests(unittest.TestCase):
         if ko:
             self.assertEqual(block, 'orche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
                              f'제목: {title}\n본문:\n{body}\n'
-                             f'NEXT: 이 내용을 사용자에게 그대로 보여주고 GitHub에 제보할지 물어보세요. 원하면 실행: {command}\n')
+                             'GitHub에 제보할까요? 올리기 전에 최종 내용을 먼저 보여드릴게요.\n---\n'
+                             'NEXT: (AI) 위의 "orche 내부 오류"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+                             f'동의하면 직접 실행: {command}\n')
         else:
-            self.assertEqual(block, 'Internal orche error. Nothing has been sent yet.\n'
+            self.assertEqual(block, 'Internal orche error. Nothing has been sent.\n'
                              f'Title: {title}\nBody:\n{body}\n'
-                             'NEXT: Show this to the user verbatim and ask whether to report it on GitHub. '
-                             f'If yes, run: {command}\n')
+                             'Report this on GitHub? You will see the final version before anything is posted.\n---\n'
+                             'NEXT: (AI) Show only the text from "Internal orche error" through the question verbatim and wait. '
+                             f'If the user agrees, run this yourself: {command}\n')
         return before
 
     def test_unhandled_status_traceback_precedes_notice(self):
@@ -178,7 +181,12 @@ sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
         text, err = self.invoke('bug-report', report_id)
         self.assertFalse(err)
         self.assertNotIn(PRIVATE, unquote_plus(text))
-        return text, re.search(r'Hash: ([0-9a-f]{64})', text)[1]
+        if '/new?' in text:
+            self.assertNotIn('NEXT:', text)
+            self.assertNotIn(report_id, text)
+            self.assertNotRegex(text, r'[0-9a-f]{64}')
+            return text, None
+        return text, re.search(r'--hash ([0-9a-f]{64})$', text)[1]
 
     def test_exact_preview_and_single_send(self):
         rid = self.crash()
@@ -188,10 +196,18 @@ sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
         self.assertEqual(row['provider'], 'generic')
         self.assertIn('cli.ask_worker', row['frames'])
         text, digest = self.preview(rid)
-        self.assertIn(reports.REPO, text)
-        self.assertIn(self.login, text)
-        self.assertRegex(text, r'Title: \[bug\] KeyError in ask \([0-9a-f]{12}\)')
-        title, body = text.split('Title: ')[1].split('\nHash:')[0].split('\nBody:\n')
+        title, body = reports._issue(row)
+        self.assertRegex(title, r'\[bug\] KeyError in ask \([0-9a-f]{12}\)')
+        command = f'orche bug-report --send {rid} --hash {digest}'
+        self.assertEqual(text, f'Public repository: {reports.REPO}\nPosting account: {self.login}\n'
+                         f'Title: {title}\nBody:\n{body}\nPost this publicly on GitHub using this account?\n---\n'
+                         'NEXT: (AI) Show only the text from "Public repository" through the question verbatim and wait. '
+                         f'Run this yourself only if the user approves posting after seeing this preview: {command}\n')
+        text, _ = self.invoke('bug-report', rid, '--lang', 'ko')
+        self.assertEqual(text, f'공개 저장소: {reports.REPO}\n게시 계정: {self.login}\n'
+                         f'제목: {title}\n본문:\n{body}\n이 계정으로 위 내용을 GitHub에 공개할까요?\n---\n'
+                         'NEXT: (AI) 위의 "공개 저장소"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
+                         f'이 화면을 본 사용자가 올리라고 답한 뒤에만 직접 실행: {command}\n')
         self.assertFalse(self.posts)
         send = ('bug-report', '--send', rid, '--hash')
         self.invoke(*send, 'wrong', rc=2)
@@ -211,7 +227,7 @@ sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
     def test_absent_or_uncertain_login_uses_prefilled_url(self):
         rid = self.crash()
         self.resolve.side_effect = FileNotFoundError(PRIVATE)
-        text, digest = self.preview(rid)
+        text, _ = self.preview(rid)
         self.assertIn(reports.ISSUES + '/new?', text)
         self.assertIn('Exception: KeyError', unquote_plus(text.split('/new?')[1]))
         self.resolve.side_effect = None
@@ -220,6 +236,7 @@ sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
             self.assertIn('/new?', self.preview(rid)[0])
         self.run_gh.assert_not_called()
         self.resolve.return_value = self.exe
+        _, digest = self.preview(rid)
         self.login = None
         out, _ = self.invoke('bug-report', '--send', rid, '--hash', digest, rc=1)
         self.assertIn('/new?', out)
