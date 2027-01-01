@@ -450,6 +450,7 @@ REPEAT_MODES = {'fix_cycles': 'until-pass', 'debate_rounds': 'until-agreed'}
 PARALLEL_CHOICES = ('auto', 'prefer', 'ask', 'off')
 BRIEFING_CHOICES = ('show', 'confirm', 'off')
 FINISH_CHOICES = ('local', 'commit', 'merge', 'ask')
+LANGUAGE_CHOICES = ('ko', 'en')
 
 
 def validate_setting(name, value):
@@ -465,6 +466,10 @@ def validate_setting(name, value):
         if value not in BRIEFING_CHOICES:
             raise ProfileError('settings.briefing must be one of: ' + ', '.join(BRIEFING_CHOICES))
         return value
+    if name == 'language':
+        if value not in LANGUAGE_CHOICES:
+            raise ProfileError('settings.language must be one of: ' + ', '.join(LANGUAGE_CHOICES))
+        return value
     mode = REPEAT_MODES[name]
     if value != mode and (type(value) is not int or value < 1):
         raise ProfileError(f'{name} must be a positive integer or {mode}')
@@ -476,6 +481,15 @@ def _settings(doc):
     if not isinstance(settings, dict):
         raise ProfileError('settings must be a JSON object')
     return settings
+
+
+def saved_language(home=None):
+    """Return the global screen language; an unreadable file or bad value means none."""
+    try:
+        value = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME)).get('language')
+    except (OSError, ProfileError):
+        return None
+    return value if value in LANGUAGE_CHOICES else None
 
 
 def load_budget(home=None):

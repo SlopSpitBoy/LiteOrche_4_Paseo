@@ -659,8 +659,12 @@ def format_status(result):
         lines.append(engine.FAILED_NEXT)
     if result['log']:
         lines.append('LOG: ' + result['log'])
+    if result.get('wake'):
+        lines.append('wake: unavailable')
     if result.get('report_id'):
-        lines.append(bug_report.hint(result['report_id']))
+        notice = bug_report.notice(result['report_id'])
+        if notice:
+            lines.append(notice)
     return '\n'.join(lines)  # never cut: each request line already points to its full text
 
 
@@ -701,7 +705,9 @@ def format_overview(data):
             lines.append(line('STATUS: ' + run['status'], run['command'] or '-',
                               f'{done}/{len(steps)}', run['state_path']))
             if run.get('report_id'):
-                lines.append(bug_report.hint(run['report_id']))
+                notice = bug_report.notice(run['report_id'], brief=True)
+                if notice:
+                    lines[-1] += ' | ' + notice
     if data['workers']:
         lines.append('WORKERS (active/waiting/recent):')
         for worker in data['workers']:
@@ -719,8 +725,6 @@ def cmd_status(args):
         print('STATUS: running | still running\nNEXT: ' + WOKE)
         return
     print(format_status(result))
-    if result.get('wake'):
-        print('wake: unavailable')
 
 
 def json_status(args):

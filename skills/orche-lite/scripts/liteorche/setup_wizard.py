@@ -376,7 +376,8 @@ def _finish(state):
             raise ValueError('Unavailable selected CLI: ' + ', '.join(sorted(selected - available)))
         if state['full']:
             roster = {name: {'provider': name} for name in profiles.AUTH_HINTS if name in available}
-    installed = cli.save_choices(settings, roles, permission, wake, initial_profiles=roster)
+    installed = cli.save_choices({**settings, 'language': state['lang']}, roles, permission, wake,
+                                 initial_profiles=roster)
     cli.ensure_orche_command()
     if 'guard' in state:
         skip = state['guard'] == 'skip'

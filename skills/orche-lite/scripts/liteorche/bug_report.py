@@ -127,13 +127,13 @@ def _recent(path):
     return [row for row in rows if _valid(row)]
 
 
-def hint(report_id, lang=None):
-    from .cli import _wizard_language
-    prefix = '내부 오류 제보 미리보기' if (lang or _wizard_language()) == 'ko' else 'Preview a bug report'
-    return f'{prefix}: orche bug-report {report_id}'
+def _sent(rows, row):
+    # The issue title includes the fingerprint of the complete public body.
+    title = _issue(row)[0]
+    return next((r for r in rows if r['state'] == 'sent' and _issue(r)[0] == title), None)
 
 
-def record(exc, args, stderr=None):
+def record(exc, args):
     """Best effort only. Never change the exception or the command's result."""
     try:
         if args.cmd not in COMMANDS:
@@ -150,9 +150,11 @@ def record(exc, args, stderr=None):
             return None
         path = runtime.runtime_root() / 'crashes' / 'recent.json'
         with acquire_lock(path.with_suffix('.lock'), blocking=True):
-            atomic_write_json(path, [row] + _recent(path)[:2])
-        if stderr is not None:
-            print(hint(row['id'], getattr(args, 'lang', None)), file=stderr)
+            rows = _recent(path)
+            sent = _sent(rows, row)
+            if sent:
+                return sent['id']
+            atomic_write_json(path, [row] + rows[:2])
         return row['id']
     except Exception:
         return None
@@ -166,6 +168,62 @@ def _issue(row):
     body += '\nCommand: {command}\nProvider: {provider}\nException: {error}\nCall path: '.format(**row) + stack
     fingerprint = hashlib.sha256(body.encode()).hexdigest()[:12]
     return f"[bug] {row['error']} in {row['command']} ({fingerprint})", body
+
+
+def _unknown_send(ko):
+    return ('전송 결과를 확인할 수 없습니다. 재시도하지 말고 이슈 목록을 확인하세요.' if ko else
+            'Send result unknown. Do not retry. Check the issue list:')
+
+
+def notice(report_id, lang=None, *, brief=False):
+    """Render only the validated local record, without looking up an account."""
+    from .cli import _wizard_language
+    try:
+        rows = _recent(runtime.runtime_root() / 'crashes' / 'recent.json')
+        row = next(r for r in rows if r['id'] == report_id)
+        ko = (lang or _wizard_language()) == 'ko'
+        if row['state'] == 'unknown':
+            return _unknown_send(ko) + ' ' + ISSUES
+        if _sent(rows, row):
+            return '이미 제보한 orche 내부 오류입니다.' if ko else 'This internal orche error was already reported.'
+        command = f'orche bug-report {report_id}'
+        if brief:
+            return ('내부 오류 제보 미리보기: ' if ko else 'Preview a bug report: ') + command
+        title, body = _issue(row)
+        if ko:
+            return ('\norche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
+                    f'제목: {title}\n본문:\n{body}\n'
+                    f'NEXT: 이 내용을 사용자에게 그대로 보여주고 GitHub에 제보할지 물어보세요. 원하면 실행: {command}')
+        return ('\nInternal orche error. Nothing has been sent yet.\n'
+                f'Title: {title}\nBody:\n{body}\n'
+                'NEXT: Show this to the user verbatim and ask whether to report it on GitHub. '
+                f'If yes, run: {command}')
+    except Exception:
+        return ''  # An expired or unreadable record must not hide the original error.
+
+
+def show(report_id, lang, unhandled):
+    def emit():
+        try:
+            text = notice(report_id, lang)
+            if text:
+                print(text, file=sys.stderr)
+        except Exception:
+            pass
+
+    if unhandled is None:
+        emit()
+        return
+    # Let Python print the original traceback, including frames above main().
+    previous = sys.excepthook
+
+    def after_traceback(kind, value, tb):
+        sys.excepthook = previous
+        previous(kind, value, tb)
+        if value is unhandled:
+            emit()
+
+    sys.excepthook = after_traceback
 
 
 def _gh(exe, env, *args, body=None):
@@ -210,8 +268,7 @@ def _report(args, path, ko):
     if not row:
         print(body, url, sep='\n')
         return 2 if sending else 0
-    unknown = ('전송 결과를 확인할 수 없습니다. 재시도하지 말고 이슈 목록을 확인하세요.' if ko else
-               'Send result unknown. Do not retry. Check the issue list:')
+    unknown = _unknown_send(ko)
     if row['state'] != 'new':
         sent = '이미 전송했습니다.' if ko else 'Already sent.'
         print(sent if row['state'] == 'sent' else unknown, ISSUES)

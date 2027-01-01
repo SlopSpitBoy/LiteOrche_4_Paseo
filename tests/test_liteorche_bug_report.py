@@ -82,6 +82,83 @@ class BugReportTests(unittest.TestCase):
         self.assertEqual(code, rc, err.getvalue())
         return out.getvalue(), err.getvalue()
 
+    def assert_notice(self, text, *, ko=False):
+        row = self.rows()[0]
+        title, body = reports._issue(row)
+        command = 'orche bug-report ' + row['id']
+        self.assertEqual(text.count('orche bug-report'), 1)
+        before, separator, block = text.rpartition('\n\n')
+        self.assertTrue(separator, text)
+        self.assertNotIn(PRIVATE, block)
+        self.assertNotIn(self.login, block)
+        if ko:
+            self.assertEqual(block, 'orche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
+                             f'제목: {title}\n본문:\n{body}\n'
+                             f'NEXT: 이 내용을 사용자에게 그대로 보여주고 GitHub에 제보할지 물어보세요. 원하면 실행: {command}\n')
+        else:
+            self.assertEqual(block, 'Internal orche error. Nothing has been sent yet.\n'
+                             f'Title: {title}\nBody:\n{body}\n'
+                             'NEXT: Show this to the user verbatim and ask whether to report it on GitHub. '
+                             f'If yes, run: {command}\n')
+        return before
+
+    def test_unhandled_status_traceback_precedes_notice(self):
+        script = '''
+import sys
+from liteorche import cli, detach, bug_report
+cli._wizard_language = lambda: 'ko'
+bug_report.resolve_safe_executable = lambda *a, **kw: print('unexpected gh lookup')
+def fail(*args, **kwargs):
+    raise AttributeError('PRIVATE_MARKER')
+detach.watch = fail
+sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
+'''
+        with subprocess.Popen([sys.executable, '-c', script], cwd=SCRIPTS, encoding='utf-8',
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(out, '')
+        trace = self.assert_notice(err, ko=True)
+        self.assertTrue(trace.startswith('Traceback (most recent call last):'), trace)
+        self.assertIn('in <module>', trace)
+        self.assertTrue(trace.endswith('AttributeError: ' + PRIVATE), trace)
+
+    def test_handled_errors_and_sent_fingerprint(self):
+        with patch.object(api, 'ask', self.wrapped_failure):
+            out, err = self.invoke('ask', 'codex', PRIVATE, rc=7)
+        self.assertEqual(out, '')
+        self.assertEqual(self.assert_notice(err), 'ask: original')
+        self.resolve.assert_not_called()
+        rid = self.rows()[0]['id']
+        _, digest = self.preview(rid)
+        self.invoke('bug-report', '--send', rid, '--hash', digest)
+        self.resolve.reset_mock()
+        self.run_gh.reset_mock()
+        with patch.object(api, 'ask', side_effect=KeyError(PRIVATE)):
+            _, err = self.invoke('ask', 'codex', PRIVATE, rc=2)
+        self.assertEqual(self.assert_notice(err), 'ask: ' + repr(PRIVATE))
+        before = self.rows()
+        with patch.object(api, 'ask', self.wrapped_failure):
+            _, err = self.invoke('ask', 'codex', PRIVATE, rc=7)
+        self.assertEqual(err, 'ask: original\nThis internal orche error was already reported.\n')
+        self.assertEqual(self.rows(), before)
+        self.resolve.assert_not_called()
+        self.run_gh.assert_not_called()
+
+    def test_json_system_exit_message_excludes_notice(self):
+        def fail(args):
+            try:
+                raise TypeError(PRIVATE)
+            except TypeError:
+                print('run: original', file=sys.stderr)
+                raise SystemExit(2)
+        with patch.object(cli, 'json_run', fail):
+            out, err = self.invoke('run', 'plan', str(self.root / 'state'), '-n', '--json', rc=2)
+        self.assertEqual(json.loads(out), dict(schema_version=1, ok=False, command='run', exit_code=2,
+                                              result=None, error=dict(code='invalid_request', message='run: original')))
+        self.assertEqual(self.assert_notice(err), 'run: original')
+        self.resolve.assert_not_called()
+
     def crash(self):
         # Spoof a real module and filename, but not a shipped function.
         namespace = {'__name__': 'liteorche.cli'}
@@ -94,8 +171,7 @@ class BugReportTests(unittest.TestCase):
                                    '--run-id', PRIVATE + '_argument', '--json', rc=2)
         self.assertEqual(json.loads(out)['error'], {'code': 'invalid_request',
                                                    'message': repr(PRIVATE + '_message')})
-        self.assertIn('ask: ' + repr(PRIVATE + '_message'), err)
-        self.assertEqual(err.count('orche bug-report'), 1)
+        self.assertEqual(self.assert_notice(err), 'ask: ' + repr(PRIVATE + '_message'))
         return re.search('orche bug-report ([a-f0-9]{12})', err)[1]
 
     def preview(self, report_id):
@@ -197,8 +273,7 @@ class BugReportTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as raised:
                     cli.main([cmd, 'plan', str(self.root / 'state'), '-n'])
             self.assertEqual(raised.exception.code, 7)
-            self.assertIn(cmd + ': original\n', err.getvalue())
-            self.assertIn('orche bug-report', err.getvalue())
+            self.assertEqual(self.assert_notice(err.getvalue()), cmd + ': original')
             self.assertEqual(self.rows()[0]['error'], 'AttributeError')
         loop = api.LiteOrcheError(PRIVATE)
         loop.__cause__ = loop
@@ -228,8 +303,8 @@ class BugReportTests(unittest.TestCase):
         row, = self.rows()
         self.assertEqual((row['command'], row['error']), (command, error))
         self.assertNotIn(PRIVATE, self.records.read_text(encoding='utf-8'))
-        self.assertEqual(text.count('orche bug-report'), 1)
-        self.assertIn('orche bug-report ' + row['id'], text)
+        self.assert_notice(text)
+        self.resolve.assert_not_called()
 
     def test_run_step_failure_and_resume(self):
         plan, state = self.step_plan([KeyError(PRIVATE + '_message')])
@@ -281,8 +356,17 @@ class BugReportTests(unittest.TestCase):
             self.assertEqual(detach.child([json.dumps(job)]), 7)
         rid = self.rows()[0]['id']
         text, _ = self.invoke('status', str(state))
-        self.assertIn('orche bug-report ' + rid, text)
+        self.assertTrue(self.assert_notice(text).endswith('LOG: ' + job['log']))
+        result = dict(detach.snapshot(state), wake='unavailable')
+        with patch.object(detach, 'watch', return_value=result):
+            text, _ = self.invoke('status', str(state), '--wake')
+        self.assertTrue(self.assert_notice(text).endswith('wake: unavailable'))
+        with patch.object(detach, 'overview', return_value=dict(runs=[result], workers=[])):
+            overview, _ = self.invoke('status')
+        self.assertEqual(len(overview.splitlines()), 2)
+        self.assertTrue(overview.endswith('orche bug-report ' + rid + '\n'))
         self.assertNotIn(rid, self.invoke('status', str(state), '--json')[0])
+        self.resolve.assert_not_called()
         with patch.object(api, 'run', side_effect=IndexError(PRIVATE)), \
                 redirect_stdout(Stream()), redirect_stderr(Stream()):
             self.assertEqual(detach.child([json.dumps(job)]), 1)
@@ -309,6 +393,17 @@ class BugReportTests(unittest.TestCase):
                 _, err = self.invoke('inspect', 'w', '--json', rc=2)
             self.assertNotIn('bug-report', err)
         self.assertFalse(self.records.exists())
+
+    def test_print_failure_preserves_error(self):
+        class BrokenStream(StringIO):
+            def write(self, text):
+                if 'NEXT:' in text:
+                    raise OSError(PRIVATE)
+                return super().write(text)
+
+        with patch.object(api, 'ask', side_effect=KeyError('original')), redirect_stderr(BrokenStream()) as err:
+            self.assertEqual(cli.main(['ask', 'codex', 'prompt']), 2)
+        self.assertEqual(err.getvalue(), "ask: 'original'\n")
 
     def test_record_failure_preserves_error(self):
         with patch.object(reports, 'atomic_write_json', side_effect=OSError(PRIVATE)), \

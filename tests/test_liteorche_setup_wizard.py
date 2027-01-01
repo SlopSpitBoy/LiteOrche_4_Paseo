@@ -72,6 +72,22 @@ class ChatSetupTests(unittest.TestCase):
     def screen(self, step, lang='ko', single=False):
         return render_screen(step, lang, single) + '\n'
 
+    def test_completed_setup_saves_the_conversation_language(self):
+        self.existing()
+        self.start('2', 'ko')
+        with patch.object(cli, '_system_language', return_value='en'):
+            self.answer('1')  # The pending language wins over the screen language.
+            self.assertEqual(self.doc()['settings']['language'], 'ko')
+            self.assertEqual(cli._wizard_language(), 'ko')
+            self.start('2', 'en')
+            self.assertEqual(self.doc()['settings']['language'], 'ko')  # Not saved until it completes.
+            self.answer('1')
+            self.assertEqual(self.doc()['settings']['language'], 'en')
+            self.call('set', '--parallel', 'off')
+            self.assertEqual(self.doc()['settings']['language'], 'en')
+            self.call('set', '--parallel', 'auto', '--lang', 'ko')
+            self.assertEqual(self.doc()['settings']['language'], 'ko')
+
     def test_readable_exists_does_not_trust_exists(self):
         self.assertFalse(cli.readable_exists(self.config))
         self.existing()
@@ -168,6 +184,35 @@ class ChatSetupTests(unittest.TestCase):
         self.scan.assert_called_with(only=['claude'])
         self.assertEqual(self.state()['queue'][0], '4-1')
 
+    def test_followup_briefing_exact_screens(self):
+        source = self.root / 'briefing.json'
+        content = dict(followup=True, task='CSV', parallel='no', finish='local',
+                       rounds={'max': 2, 'once': False}, steps=[
+                           dict(kind='impl', items=[dict(text='read', provider='a'),
+                                                    dict(text='write', provider='a')]),
+                           dict(kind='review', text='review', provider='b'),
+                           dict(kind='fix', text='fix', reuse=True),
+                           dict(kind='check', text='verify')])
+        for lang, summary, note, question in (
+                ('ko', '**추가 작업:** CSV\n\n'
+                       '**담당:** 구현 `a` → 리뷰 `b` (수정 최대 2번)\n\n'
+                       '**끝나면:** local', '**참고:** UTF-8; LF', '진행할까요?'),
+                ('en', '**Additional work:** CSV\n\n'
+                       '**Assigned to:** Implementation `a` → Review `b` (up to 2 fixes)\n\n'
+                       '**Finish:** local', '**Note:** UTF-8; LF', 'Proceed?')):
+            for mode in ('show', 'confirm'):
+                self.existing(settings={'briefing': mode})
+                for extra in ({}, {'notes': ['UTF-8', 'LF']}):
+                    with self.subTest(lang=lang, mode=mode, notes=bool(extra)):
+                        source.write_text(json.dumps(dict(content, **extra)), encoding='utf-8')
+                        expected = summary
+                        if extra:
+                            expected += '\n\n' + note
+                        if mode == 'confirm':
+                            expected += '\n\n' + question
+                        self.assertEqual(self.call('wizard', 'briefing', '--lang', lang,
+                                                   '--input', str(source)), expected + '\n')
+
     def test_full_chat_gates_and_exact_screens(self):
         self.assertEqual(self.start(), self.screen('welcome'))
         self.assertEqual(self.answer('1'), '')
@@ -197,7 +242,7 @@ class ChatSetupTests(unittest.TestCase):
         self.assertTrue(Path('workflow/history').is_dir())
         self.assertEqual(set(self.doc()['roles']), set(profiles.ROLE_NAMES))
         self.assertEqual(self.doc()['settings'], dict(finish='merge', parallel='off', briefing='confirm',
-                                                     fix_cycles=2, debate_rounds=2))
+                                                     fix_cycles=2, debate_rounds=2, language='ko'))
         self.assertEqual(self.doc()['permissions'], 'ask')
         self.scan.assert_called_once()
 
@@ -287,7 +332,7 @@ class ChatSetupTests(unittest.TestCase):
                                  ('until-pass, until-agreed', ('until-pass', 'until-agreed'))]:
             self.assertEqual(wizard._counts(answer), expected, answer)
         self.answer('1번')
-        self.assertEqual(self.doc()['settings'], dict(fix_cycles=2, debate_rounds=2))
+        self.assertEqual(self.doc()['settings'], dict(fix_cycles=2, debate_rounds=2, language='ko'))
 
     def propose(self, text, code=0):
         return self.call('setup', '--propose', text, code=code)

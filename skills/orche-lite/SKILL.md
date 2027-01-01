@@ -13,7 +13,7 @@ argument-hint: "[--confirm] [--max-usage <pct>] [--timeout <sec>] [step or task]
 Follow in order for every task. Help alone: show only `orche wizard help` in the user's language and stop. Exact `/orche-lite --off` disables the optional guard hook for this session and stops without setup. Help and manual handoff also need no setup; handoff applies anytime.
 Use plain language. Keep internal flags private; useful user commands are `orche watch`, `orche usage` and `orche doctor`. Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Windows: `python`). Read the relevant [reference.md](reference.md) section before each unfamiliar operation.
 
-When an internal error suggests `orche bug-report ID`, run that preview, show it verbatim and STOP. Only after explicit approval of that exact public issue may you run `orche bug-report --send ID --hash H` once. Neither `Finish:` nor `bypass` approves sending. Never retry an uncertain send.
+Show an internal error’s [report block](reference.md#short-cli-forms) verbatim, ask whether to report it on GitHub and STOP. Send only after explicit approval of the full preview and posting account. `Finish:` and `bypass` never approve sending.
 
 ### 0. Setup
 
@@ -34,15 +34,13 @@ When an internal error suggests `orche bug-report ID`, run that preview, show it
 
 ### 2. Pre-task briefing
 
-- Select candidates and parallel mode below, respecting user choices. If solo work saves tokens, explain and ask before switching. Follow [Pre-task briefing](reference.md#pre-task-briefing) once per request before **any** worker, including `ask`, `debate`, `run`, `parallel`, `batch` and `launch`.
-- For `Briefing: show` or `confirm`, choose a fresh ID and run `orche wizard briefing --brief-id ID --input FILE --lang ko` (or `en`). Include parallel choice and reason, rounds, `finish` (what happens automatically and what needs approval), actual roles and models.
-- `show`: output exact stdout and proceed immediately. `confirm`: output exact stdout and **STOP** until explicit approval. If the user requests changes, re-render the full revised briefing with the same ID and **STOP** again. Recording an ID is not approval.
-- `off` or an explicit user request to skip this briefing: pass `--brief-id skip`. Never infer a skip from urgency or autonomy.
+- Select candidates and parallel mode below, respecting user choices. If solo work saves tokens, explain and ask before switching. Follow [Pre-task briefing](reference.md#pre-task-briefing) before **any** worker. Show the briefing verbatim. For `confirm`, **STOP** until explicit approval. For `show`, proceed immediately. Unless briefing is `off`, skip only at the user's explicit request.
+- Give a short briefing for added work. Use `--planned` only for listed next steps. Automatic fixes, re-reviews and resumes never ask again.
 
 ### 3. Dispatch
 
 - **Autonomous by default only after step 2 passes.** Continue through verification, review, fixes and handoff without routine pauses. `--confirm` requests separate step-by-step confirmation. Respect all approval boundaries below.
-- Delegate only via `orche`. Pass `--brief-id ID` (or the authorized skip) to every execution command for this request. Follow `NEXT:` within these rules.
+- Delegate only via `orche`. Pass the applicable `--brief-id ID` (or the authorized skip) to each execution command. Follow `NEXT:` within these rules.
 - Use the first `orche run-id` as the stable orchestration ID. Save `Active: <run_id>` on the active board before implementation. Keep it across batches, retries and resumes; never recycle it for new work.
 - For exploration use `orche ask` with `Candidates light`. For design opinions use `orche debate` with saved debate rounds, or `--rounds until-agreed` on request.
 - For implementation and review follow [Plan format](reference.md#plan-format) and the relevant command section. Use unique temporary UTF-8 briefs, plans, specs and states outside the tree. Never interpolate shell text or rewrite active plans.

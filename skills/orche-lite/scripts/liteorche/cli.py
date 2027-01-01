@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import datetime
+import functools
 import hashlib
 import json
 import locale
@@ -135,12 +136,46 @@ def cmd_models(args):
 
 
 def _wizard_language():
-    if sys.platform == 'win32':
-        import ctypes
-        language = locale.windows_locale.get(ctypes.windll.kernel32.GetUserDefaultLCID(), '')
-    else:
-        language = locale.getlocale()[0] or ''
-    return 'ko' if language.lower().split('_')[0] == 'ko' else 'en'
+    """Screen language without --lang: saved setting, then OS display language, then English."""
+    return profiles.saved_language() or _system_language()
+
+
+def _system_language():
+    language = ''
+    if sys.platform == 'darwin':
+        language = _macos_language()
+    elif sys.platform == 'win32':
+        try:
+            import ctypes
+            language = locale.windows_locale.get(ctypes.windll.kernel32.GetUserDefaultUILanguage(), '')
+        except (AttributeError, OSError):
+            pass
+    language = language or _locale_language()
+    return 'ko' if re.split(r'[-_.@]', language.lower())[0] == 'ko' else 'en'
+
+
+@functools.lru_cache(maxsize=None)  # Once per process, failures included.
+def _macos_language():
+    try:
+        result = subprocess.run(['/usr/bin/defaults', 'read', '-g', 'AppleLanguages'],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    match = re.match(rb'\s*\(\s*"?([A-Za-z]{2,3})\b', result.stdout)
+    return match[1].decode() if match and result.returncode == 0 else ''
+
+
+def _locale_language():
+    """The message language gettext would pick from the environment."""
+    current = next((value for name in ('LC_ALL', 'LC_MESSAGES', 'LANG')
+                    if (value := os.environ.get(name))), 'C')
+    if current.split('.')[0] in ('C', 'POSIX'):
+        return ''
+    wanted = [item for item in os.environ.get('LANGUAGE', '').split(':') if item]
+    if not wanted:
+        return current
+    return next((item for item in wanted
+                 if re.split(r'[_.@]', item)[0] in ('ko', 'en', 'C', 'POSIX')), '')
 
 
 WRAPPER_MARKER = 'orche-lite orche wrapper'
@@ -386,7 +421,8 @@ def cmd_set(args):
         roles[role] = candidates
     if not (settings or roles or args.permissions):
         raise ValueError('No changes given')
-    installed = save_choices(settings, roles, args.permissions, args.pi_wake)
+    installed = save_choices({**settings, 'language': args.lang} if args.lang else settings,
+                             roles, args.permissions, args.pi_wake)
     text = change_result(lang, settings, roles, args.permissions, installed)
     _emit_screen(text, args.output)
 
@@ -1654,20 +1690,40 @@ def _pre_dispatch(args):
     mode = profiles.saved_briefing()
     if mode not in ('show', 'confirm') or args.brief_id == 'skip':
         return
-    if args.brief_id:
-        row = _briefings(home / 'briefings.json').get(args.brief_id, {})
-        if (row.get('cwd') == os.path.normcase(os.getcwd()) and row.get('digest')
-                and row.get('mode') in (mode, 'confirm')):
-            return
     wait = ' and wait for user approval' if mode == 'confirm' else ''
+    if args.brief_id:
+        path = home / 'briefings.json'
+        with acquire_lock(path.with_suffix('.lock'), blocking=True):
+            records = _briefings(path)
+            row = records.get(args.brief_id, {})
+            if (row.get('cwd') == os.path.normcase(os.getcwd()) and row.get('digest')
+                    and row.get('mode') in (mode, 'confirm')):
+                if args.cmd not in detach.COMMANDS:
+                    return
+                if row.get('used') and not args.planned:
+                    if row['mode'] == 'confirm':
+                        wait = ' and wait for user approval'
+                    raise ValueError(
+                        'Briefing already used. NEXT: Render a short follow-up briefing with a fresh ID '
+                        '(`orche wizard briefing --brief-id <NEW_ID> --input FILE`, "followup": true), '
+                        f'show stdout verbatim{wait}, then run with `--brief-id <NEW_ID>`. '
+                        'Use --planned only if this work was listed in the approved briefing.')
+                # Reserve before launching, without holding the lock while workers run.
+                previous = row.get('used')
+                row['used'] = secrets.token_hex(12)
+                atomic_write_json(path, records)
+                if not previous:
+                    return path, row['used']
+                return
     raise ValueError('NEXT: Run `orche wizard briefing --brief-id <ID> --input FILE`, '
                      f'show stdout verbatim{wait}, then re-run with `--brief-id <ID>`. '
                      'Use `--brief-id skip` only if the user explicitly asked to skip.')
 
 
 def _dispatch(args):
+    claim = None
     try:
-        _pre_dispatch(args)
+        claim = _pre_dispatch(args)
         as_json = getattr(args, 'json', False)
         func = args.json_func if as_json else args.func
         if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
@@ -1677,9 +1733,18 @@ def _dispatch(args):
                 func = detach.owned(func)
         return invoke(args, func)
     except (Exception, SystemExit) as exc:
-        # A SystemExit's JSON message is built from the recorder, not the hint.
-        stderr = sys.stderr
-        bug_report.record(exc, args, stderr.stream if isinstance(stderr, _Recorder) else stderr)
+        # Foreground commands also use SystemExit on success. Only undo a rejected
+        # start, never a running job, a later launch or a re-rendered briefing.
+        if (claim and (not isinstance(exc, SystemExit) or exc.code)
+                and not (args.state and args.state.is_file())):
+            path, token = claim
+            with acquire_lock(path.with_suffix('.lock'), blocking=True):
+                records = _briefings(path)
+                row = records.get(args.brief_id, {})
+                if row.get('used') == token:
+                    del row['used']
+                    atomic_write_json(path, records)
+        args._report_id = bug_report.record(exc, args)
         raise
 
 
@@ -1940,6 +2005,9 @@ def main(argv=None):
     p_rp.add_argument('-d', '--detach', action='store_true', help=DETACH_HELP)
     p_rp.set_defaults(func=engine.cmd_run_parallel)
     add_json(p_rp, json_run_parallel)
+    for execution in (p_run, p_rp, batch):
+        execution.add_argument('--planned', action='store_true',
+                               help='Start a next step already listed in the approved briefing')
     for execution in (p_ask, p_debate, p_run, p_rp, batch, launch):
         execution.add_argument('--brief-id', metavar='ID')
 
@@ -1973,9 +2041,10 @@ def main(argv=None):
             raise
         emit_json(command, 2, error=error_info(exc.error_code, message))
         return 2
-    if getattr(args, 'json', False):
-        return run_json(args.cmd, lambda: _dispatch(args))
+    unhandled = None
     try:
+        if getattr(args, 'json', False):
+            return run_json(args.cmd, lambda: _dispatch(args))
         if (args.cmd == 'set' or (args.cmd == 'init' and not args.dry_run)
                 or (args.cmd == 'wizard' and args.step not in ('help', 'briefing'))):
             if readable_exists(profiles.default_home() / setup_wizard.PENDING):
@@ -2007,3 +2076,10 @@ def main(argv=None):
         prefix = '' if isinstance(exc, GitError) else f'{args.cmd}: '
         print(f'{prefix}{exc}', file=sys.stderr)
         return classify(exc)[0]
+    except Exception as exc:
+        unhandled = exc
+        raise
+    finally:
+        # Outside run_json's recorder, after all handled error messages.
+        if getattr(args, '_report_id', None):
+            bug_report.show(args._report_id, getattr(args, 'lang', None), unhandled)

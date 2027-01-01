@@ -557,12 +557,46 @@ def _briefing_rounds(value, words):
     raise ValueError('briefing rounds must be {"max": N, "once": bool}, "until-pass" or "none"')
 
 
+def _followup(data, words, notes, ko, confirm):
+    roles = {}
+    for step in data['steps']:
+        kind = step['kind']
+        if kind in ('fix', 'final_fix', 'check'):
+            continue
+        providers = roles.setdefault(kind, [])
+        for source in (step, *step.get('items', [])):
+            provider = source.get('provider')
+            if provider and provider not in providers:
+                providers.append(provider)
+    assignments = ' → '.join(words['labels'][kind] + ''.join(f' `{p}`' for p in providers)
+                             for kind, providers in roles.items()) or '—'
+    if isinstance(data['rounds'], dict):
+        n = data['rounds']['max']
+        rounds = f'수정 최대 {n}번' if ko else f'up to {n} ' + ('fix' if n == 1 else 'fixes')
+    elif data['rounds'] == 'until-pass':
+        rounds = '통과할 때까지 수정' if ko else 'fix until it passes'
+    else:
+        rounds = words['rounds_values']['none'].lower()
+    task, team, finish, note = (('추가 작업', '담당', '끝나면', '참고') if ko else
+                                ('Additional work', 'Assigned to', 'Finish', 'Note'))
+    lines = [f"**{task}:** {data['task']}", f'**{team}:** {assignments} ({rounds})',
+             f"**{finish}:** {data['finish']}"]
+    if notes:
+        lines.append(f'**{note}:** ' + '; '.join(notes))
+    if confirm:
+        lines.append('진행할까요?' if ko else 'Proceed?')
+    return '\n\n'.join(' '.join(line.splitlines()) for line in lines)
+
+
 def render_briefing(data, lang, mode='show'):
     """Build the fixed pre-task briefing screen from content passed as JSON."""
     words = BRIEFING[lang]
     if not isinstance(data, dict):
         raise ValueError('briefing input must be a JSON object')
-    allowed = {'task', 'parallel', 'rounds', 'finish', 'steps', 'notes'}
+    allowed = {'task', 'parallel', 'rounds', 'finish', 'steps', 'notes', 'followup'}
+    followup = data.get('followup', False)
+    if type(followup) is not bool:
+        raise ValueError('briefing followup must be true/false')
     extra = set(data) - allowed
     if extra:
         raise ValueError('Unknown briefing keys: ' + ', '.join(sorted(extra)))
@@ -646,8 +680,10 @@ def render_briefing(data, lang, mode='show'):
     text += words['task'].format(value=_briefing_text(data['task'], 'task'))
     text += words['parallel'].format(value=_briefing_text(data['parallel'], 'parallel'))
     text += words['rounds'].format(value=_briefing_rounds(data['rounds'], words['rounds_values']))
-    if 'finish' in data:
-        text += words['finish'].format(value=_briefing_text(data['finish'], 'finish'))
+    if 'finish' in data or followup:
+        text += words['finish'].format(value=_briefing_text(data.get('finish'), 'finish'))
+    if followup:
+        return _followup(data, words, notes, lang == 'ko', mode == 'confirm')
     text += words['steps'] + '\n'.join(lines)
     if notes:
         text += words['notes'].format(lines='\n'.join('- ' + note for note in notes))

@@ -100,9 +100,9 @@ Windows are `5h`, `24h` and `7d`; `tokens` counts input plus output. The budget 
 
 ## Usage
 
-Invoke the skill and say what you want in plain language. Your coordinator writes the steps in `workflow/PLAN.md` (or `workflow/branches/<slug>/PLAN.md` on a branch) if there is no plan yet. With `Briefing: confirm`, it shows a pre-task summary and waits once for approval before running.
+Invoke the skill and say what you want in plain language. Your coordinator writes the steps in `workflow/PLAN.md` (or `workflow/branches/<slug>/PLAN.md` on a branch) if there is no plan yet. With `Briefing: confirm`, you approve the [initial plan](skills/orche-lite/reference.md#pre-task-briefing) and get a short approval request for added work, not for listed steps, automatic fixes, re-reviews or resumes.
 
-- **Plain request (default — after any initial briefing, runs end-to-end without pausing between steps):**
+- **Plain request (default — no pauses between planned steps):**
   ```
   /orche-lite Fix the empty-input crash in the parser and have another model review it.
   ```
@@ -142,7 +142,7 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
 - `usage [--since-hours N] [--lang ko|en]` — summarize the local token/cost ledger, built-in Codex, Claude, Antigravity and Grok quota, and user-global `usage_probes` (a terminal shows bars of the amount left; piped output stays plain text)
 - `run` / `run-parallel` (`--dry-run`, `--detach`) and `run-batch` (`--detach`) — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches
 - `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers and their short model names in another terminal (`--once`)
-- `bug-report [ID] [--lang ko|en]` — preview a public GitHub issue for one of the last three internal errors. Nothing posts automatically. Check the account and full issue before explicitly approving `bug-report --send ID --hash H` once. Neither `Finish:` nor `bypass` counts as approval. Without a verified GitHub CLI account, review the prefilled link instead.
+- `bug-report ID` — [preview an internal error report](skills/orche-lite/reference.md#short-cli-forms) and the GitHub account that would post it. Nothing is sent without your approval of that preview.
 - `merge` / `clean` — approval-gated worktree integration and cleanup (`--approve`, `--commit`, `--force`, `--step`)
 - `approve` / `steer` — answer permission requests or redirect a running worker without restarting (implementation, fix, review and child workers; `ask`, `debate`, `run-batch`). Tools without resume get the instruction as a follow-up after finishing; `--replace` stops the worker and restarts from its files. Undelivered instructions hold later steps and are reported
 - `ask` / `debate` — read-only investigation (1 worker) or anonymous debate (2–3 workers, `debate_rounds`, default 2)
@@ -189,7 +189,7 @@ Each step runs in its own Git worktree with optional `setup_cmd` and `verify_cmd
 ### Batch reference &amp; permissions
 
 - `run-batch --run-id ID --spec SPEC --state STATE` runs 1–3 independent steps (`allow` lists exact editable paths). Exit codes: `0` pass, `1` fail/input, `2` invalid, `3` out-of-scope edit, `4` missing change, `5` unexpected commit, `124` timeout.
-- `watch` refreshes every 2s (read-only; each task shows status, time, short model name, phase, title and a plain-language line about what it is doing; failed or canceled tasks stay 30 minutes and finished ones 5; under 70 columns the layout stacks; `-a` includes hidden workers and their IDs; `--once` for one snapshot; `--lang ko|en` overrides the system language).
+- `watch` refreshes every 2s (read-only; each task shows status, time, short model name, phase, title and a plain-language line about what it is doing; failed or canceled tasks stay 30 minutes and finished ones 5; under 70 columns the layout stacks; `-a` includes hidden workers and their IDs; `--once` for one snapshot; `--lang ko|en` overrides the language saved by setup, else the OS display language).
 - `approve ID --attempt-id A --request-id R --decision allow|deny` answers `live_permission` or `retry_with_approval` (Codex retry also accepts `--sandbox read-only|workspace-write`).
 - Add `--json` to `status`, `steer`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, or `cancel` for a single JSON envelope (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) with secret redaction.
 

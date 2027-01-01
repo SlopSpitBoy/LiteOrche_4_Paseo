@@ -1,15 +1,19 @@
 """Exercise the standalone CLI without launching providers or Git."""
 
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO, TextIOWrapper
+from threading import Barrier
 from types import SimpleNamespace
+import ctypes
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -494,6 +498,8 @@ class CliTests(unittest.TestCase):
             self.file.write_text(json.dumps(content), encoding='utf-8')
             legacy = self.invoke(*args)
             self.assertNotIn(f'**{label}:**', legacy)
+            self.file.write_text(json.dumps(dict(content, followup=False)), encoding='utf-8')
+            self.assertEqual(self.invoke(*args), legacy)
             self.file.write_text(json.dumps(dict(content, finish='apply only')), encoding='utf-8')
             heading = f'**{steps}**'
             self.assertEqual(self.invoke(*args), legacy.replace(heading, f'**{label}:** apply only\n\n{heading}'))
@@ -541,6 +547,103 @@ class CliTests(unittest.TestCase):
         self.invoke('debate', 'a,b', 'q', '--brief-id', 'plan')
         os.chdir(config.parent)
         self.invoke(*ask, '--brief-id', 'plan', code=2)
+
+    def prepare_briefing(self, mode='show'):
+        config = self.onboarding()
+        cli.atomic_write_json(config, {'settings': {'briefing': mode}})
+        self.briefings = config.parent / 'briefings.json'
+        source = self.root / 'briefing.json'
+        cli.atomic_write_json(source, dict(task='t', parallel='no', rounds='none',
+                                           steps=[dict(kind='check', text='verify')]))
+        self.wizard = ['wizard', 'briefing', '--input', source, '--brief-id', 'plan']
+        self.invoke(*self.wizard)
+
+    def briefing_records(self):
+        return json.loads(self.briefings.read_text(encoding='utf-8'))
+
+    def test_new_starts_require_followup_unless_planned_or_rendered_again(self):
+        self.prepare_briefing()
+        commands = [self.run_args, ['parallel', self.file, self.state], self.batch_args]
+        for mode in ('show', 'confirm'):
+            cli.atomic_write_json(self.briefings.with_name('profiles.json'), {'settings': {'briefing': mode}})
+            for command in commands:
+                with self.subTest(mode=mode, command=command[0]):
+                    self.invoke(*self.wizard)
+                    self.assertNotIn('used', self.briefing_records()['plan'])
+                    args = [*command, '--brief-id', 'plan']
+                    with patch.object(cli, 'invoke', side_effect=SystemExit(0)) as start:
+                        self.invoke(*args)
+                        self.assertTrue(self.briefing_records()['plan']['used'])
+                        self.invoke(*args, code=2)
+                        self.assertIn('NEXT: Render a short follow-up briefing', self.error)
+                        self.assertIn('"followup": true', self.error)
+                        self.assertIn('--planned', self.error)
+                        self.assertEqual('wait for user approval' in self.error, mode == 'confirm')
+                        self.invoke(*args, '--planned')
+                        self.invoke(*args, code=2)
+                        self.assertEqual(start.call_count, 2)
+
+    def test_exempt_commands_leave_fresh_and_used_briefings_unchanged(self):
+        self.prepare_briefing('confirm')
+        resume = self.root / 'resume.json'
+        cli.atomic_write_json(resume, {})
+        commands = [('run', self.file, resume), (*self.run_args, '-n'),
+                    ('ask', 'p', 'q'), ('debate', 'a,b', 'q')]
+        self.mock(cli, 'invoke', return_value=0)
+        for used in (False, True):
+            before = self.briefing_records()
+            self.assertEqual(bool(before['plan'].get('used')), used)
+            for command in commands:
+                with self.subTest(command=command[0], used=used):
+                    self.invoke(*command, '--brief-id', 'plan')
+                    self.assertEqual(self.briefing_records(), before)
+            self.invoke(*self.run_args, '--brief-id', 'skip')
+            self.assertEqual(self.briefing_records(), before)
+            if not used:
+                self.invoke(*self.run_args, '--brief-id', 'plan')
+
+    def test_rejected_plan_does_not_use_briefing(self):
+        self.prepare_briefing()
+        cli.atomic_write_json(self.file, {'cwd': str(self.root), 'steps': []})
+        spawn = self.mock(cli.detach, 'detached_popen')
+        for flags in ((), ('--detach',)):
+            with self.subTest(flags=flags):
+                self.invoke(*self.run_args, '--brief-id', 'plan', *flags, code=2)
+                self.assertIn('plan requires non-empty steps[]', self.error)
+                self.assertNotIn('used', self.briefing_records()['plan'])
+        spawn.assert_not_called()
+
+    def test_legacy_briefing_allows_one_detached_start(self):
+        config = self.onboarding()
+        cli.atomic_write_json(config, {'settings': {'briefing': 'show'}})
+        self.briefings = config.parent / 'briefings.json'
+        cli.atomic_write_json(self.briefings, {'plan': dict(cwd=os.path.normcase(os.getcwd()),
+                              mode='show', created_at=time.time(), digest='legacy')})
+        start = self.mock(cli.detach, 'cmd_detach', return_value=0)
+        self.invoke(*self.run_args, '--brief-id', 'plan', '-d')
+        self.assertTrue(self.briefing_records()['plan']['used'])
+        self.invoke(*self.batch_args, '--brief-id', 'plan', '-d', code=2)
+        self.assertIn('NEXT: Render a short follow-up briefing', self.error)
+        start.assert_called_once()
+
+    def test_simultaneous_starts_share_one_first_use(self):
+        self.prepare_briefing()
+        ready = Barrier(2, timeout=10)
+
+        def start(state):
+            args = Namespace(cmd='run', state=state, brief_id='plan', planned=False,
+                             detach=False, func=lambda _: 'started')
+            ready.wait()
+            try:
+                return cli._dispatch(args)
+            except ValueError as exc:
+                self.assertIn('NEXT: Render a short follow-up briefing', str(exc))
+                return 'blocked'
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(start, (self.state, self.root / 'other.json')))
+        self.assertCountEqual(results, ['started', 'blocked'])
+        self.assertTrue(self.briefing_records()['plan']['used'])
 
     def test_pre_dispatch_pending_and_exemptions(self):
         config = self.onboarding()
@@ -624,7 +727,7 @@ class CliTests(unittest.TestCase):
         saved = json.loads(config.read_text(encoding='utf-8'))
         self.assertEqual(saved['permissions'], 'auto')
         self.assertEqual(saved['profiles'], {'claude': {'provider': 'claude', 'model': 'opus'}})
-        self.assertEqual(saved['settings'], {'parallel': 'off', 'budget': {'providers': {}}})
+        self.assertEqual(saved['settings'], {'parallel': 'off', 'budget': {'providers': {}}, 'language': 'ko'})
         self.assertEqual(saved['roles'], {
             'planner': [{'provider': 'claude', 'model': 'opus'}],
             'heavy_review': [{'provider': 'codex', 'model': 'old'}],
@@ -1913,3 +2016,89 @@ if name == 'codex': sys.exit(1)
         self.assertEqual(out.strip(), 'ARCHIVED: 1 SKIPPED_NON_IDLE: w_busy(COMPLETED)')
         self.assertFalse((done_busy.worker_dir / 'archived.json').exists())
         self.assertTrue((done_free.worker_dir / 'archived.json').exists())
+
+
+class ScreenLanguageTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        env = patch.dict(os.environ, {'LITEORCHE_HOME': str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
+            os.environ.pop(name, None)
+        cli._macos_language.cache_clear()
+        self.addCleanup(cli._macos_language.cache_clear)
+
+    def detect(self, platform, **env):
+        with patch.object(cli.sys, 'platform', platform), patch.dict(os.environ, env):
+            return cli._wizard_language()
+
+    def defaults(self, output=b'', code=0, **kwargs):
+        cli._macos_language.cache_clear()
+        kwargs.setdefault('return_value', subprocess.CompletedProcess([], code, output, b''))
+        return patch.object(cli.subprocess, 'run', **kwargs)
+
+    def test_macos_first_language_is_read_once(self):
+        with self.defaults(b'(\n    "ko-KR",\n    "en-US"\n)\n') as run:
+            self.assertEqual(self.detect('darwin', LANG='C.UTF-8'), 'ko')
+            self.assertEqual(self.detect('darwin', LANG='en_US.UTF-8'), 'ko')
+        run.assert_called_once()
+        self.assertEqual(run.call_args[0][0], ['/usr/bin/defaults', 'read', '-g', 'AppleLanguages'])
+        self.assertLessEqual(run.call_args[1]['timeout'], 2)
+        self.assertFalse(run.call_args[1].get('shell'))
+        with self.defaults(b'(\n    en,\n    ko\n)\n'):
+            self.assertEqual(self.detect('darwin', LANG='ko_KR.UTF-8'), 'en')
+
+    def test_macos_failures_fall_back_to_the_locale(self):
+        failures = (dict(side_effect=OSError), dict(side_effect=subprocess.TimeoutExpired('defaults', 1)),
+                    dict(code=1, output=b'(ko)'), dict(output=b'(\n)\n'))
+        for failure in failures:
+            with self.subTest(failure=failure), self.defaults(**failure) as run:
+                self.assertEqual(self.detect('darwin', LANG='ko_KR.UTF-8'), 'ko')
+                self.assertEqual(self.detect('darwin', LANG='C.UTF-8'), 'en')
+                run.assert_called_once()
+
+    def test_windows_uses_the_display_language(self):
+        windll = Mock()
+        with patch.object(ctypes, 'windll', windll, create=True):
+            for langid, language in ((0x0412, 'ko'), (0x0409, 'en'), (0x0411, 'en')):
+                windll.kernel32.GetUserDefaultUILanguage.return_value = langid
+                self.assertEqual(self.detect('win32', LANG='ko_KR'), language)
+            windll.kernel32.GetUserDefaultUILanguage.side_effect = OSError
+            self.assertEqual(self.detect('win32', LANG='ko_KR'), 'ko')
+            self.assertEqual(self.detect('win32'), 'en')
+        windll.kernel32.GetUserDefaultLCID.assert_not_called()
+
+    def test_linux_follows_gettext(self):
+        cases = (({}, 'en'), ({'LANG': 'ko_KR.UTF-8'}, 'ko'),
+                 ({'LANG': 'ko_KR', 'LC_MESSAGES': 'en_US'}, 'en'),
+                 ({'LC_MESSAGES': 'ko_KR', 'LC_ALL': 'en_US'}, 'en'),
+                 ({'LANG': 'en_US', 'LC_ALL': 'ko_KR'}, 'ko'),
+                 ({'LANG': 'en_US', 'LANGUAGE': 'ko'}, 'ko'),
+                 ({'LANG': 'en_US', 'LANGUAGE': 'fr:ko:en'}, 'ko'),
+                 ({'LANG': 'ko_KR', 'LANGUAGE': 'en_US:ko'}, 'en'),
+                 ({'LANG': 'ko_KR', 'LANGUAGE': 'fr'}, 'en'),
+                 ({'LANG': 'C.UTF-8', 'LANGUAGE': 'ko'}, 'en'),
+                 ({'LC_ALL': 'C', 'LANG': 'ko_KR', 'LANGUAGE': 'ko'}, 'en'))
+        for env, language in cases:
+            with self.subTest(env=env):
+                self.assertEqual(self.detect('linux', **env), language)
+
+    def test_lang_then_saved_then_system(self):
+        config = self.home / cli.profiles.GLOBAL_FILENAME
+        with patch.object(cli, '_system_language', return_value='en'), \
+                patch.object(cli, 'watch', return_value=0) as watch:
+            for stored, args, language in (('ko', [], 'ko'), ('ko', ['--lang', 'en'], 'en'),
+                                           (None, [], 'en'), (None, ['--lang', 'ko'], 'ko')):
+                config.write_text(json.dumps({'settings': {'language': stored} if stored else {}}),
+                                  encoding='utf-8')
+                self.assertEqual(cli.main(['watch', '--once', *args]), 0)
+                self.assertEqual(watch.call_args[1]['lang'], language)
+            for bad in ('{"settings": {"language": "fr"}}', '{"settings": {"language": ["ko"]}}',
+                        '{"settings": 1}', '{broken'):
+                config.write_text(bad, encoding='utf-8')
+                self.assertEqual(cli._wizard_language(), 'en')
+        with self.assertRaises(cli.profiles.ProfileSecurityError):
+            cli.profiles.validate_local_config({'settings': {'language': 'ko'}})
