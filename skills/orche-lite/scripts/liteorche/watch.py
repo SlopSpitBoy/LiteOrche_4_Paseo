@@ -184,19 +184,19 @@ def _mac_start_time(pid):
     return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).replace(tzinfo=None)
 
 
-def _start_changed(pid, saved):
+def _start_changed(pid, saved, *, unknown=False):
     """Whether the PID now belongs to another process. Never launches one."""
     if sys.platform == 'darwin':
         current = _mac_start_time(pid)
         try:
             saved = datetime.datetime.strptime(_text(saved), '%a %b %d %H:%M:%S %Y')
         except ValueError:
-            return False
+            return unknown
     elif sys.platform.startswith('linux') or os.name == 'nt':
         current = process_start_time(pid)
     else:
-        return False
-    return current is not None and current != saved
+        return unknown
+    return unknown if current is None else current != saved
 
 
 def _supervisor_dead(state):
@@ -232,7 +232,9 @@ def _tool_of(data):
     return _describe_tool(data.get('tool_name'), data.get('tool_input'))
 
 
-def _action(worker_dir, state, label, ids=None):
+def _action(worker_dir, state, label, ids=None, *, verifying=False):
+    if verifying:
+        return 'verify'
     status = state.get('status')
     if status == rt.WAITING_INPUT and ids is None:
         return 'needs input'
@@ -279,13 +281,26 @@ def _retried(worker_dir, attempt):
         return False
 
 
-def _worker(worker_dir):
+def _verifying(worker_dir, attempt, now):
+    marker = _load(worker_dir / 'verifying.json')
+    if not attempt or marker.get('attempt_id') != attempt:
+        return False
+    expires = _time(marker.get('expires_at'))
+    pid, saved = marker.get('pid'), marker.get('process_start_time')
+    return (expires is not None and expires > now and type(pid) is int and 0 < pid < 2 ** 31
+            and bool(saved) and _pid_alive(pid) and not _start_changed(pid, saved, unknown=True))
+
+
+def _worker(worker_dir, now):
     state = _load(worker_dir / 'state.json')
     status = _text(state.get('status'))
     if not status:
         return None
     attempt = _text(state.get('attempt_id'))
-    if status in _ACTIVE and _supervisor_dead(state):
+    verifying = _verifying(worker_dir, attempt, now)
+    if verifying:
+        label = 'running'
+    elif status in _ACTIVE and _supervisor_dead(state):
         label = 'stale'
     elif status == rt.RETRY_WITH_APPROVAL and _retried(worker_dir, attempt):
         label = 'done'  # The approval was already given.
@@ -295,7 +310,7 @@ def _worker(worker_dir):
         label = {rt.COMPLETED: 'done'}.get(status, status.lower())
     if label not in _ORDER:
         return None
-    return dict(dir=worker_dir, state=state, label=label, attempt=attempt,
+    return dict(dir=worker_dir, state=state, label=label, attempt=attempt, verifying=verifying,
                 archived=(worker_dir / 'archived.json').exists(),
                 started=_time(state.get('started_at')),
                 ended=_time(state.get('ended_at')) or _time(state.get('updated_at')))
@@ -349,7 +364,7 @@ def collect(root, watch_started, now, *, show_all=False):
             directories = list((run / 'workers').iterdir())
         except OSError:
             continue
-        workers = [worker for worker in map(_worker, directories) if worker]
+        workers = [worker for directory in directories if (worker := _worker(directory, now))]
         active = [w for w in workers if show_all or not w['archived'] or w['label'] in ('starting', 'running')]
         live = any(w['label'] in ('starting', 'running')
                    or (w['label'] == 'waiting' and not _waiting_expired(w, now))
@@ -402,12 +417,13 @@ def collect(root, watch_started, now, *, show_all=False):
             # Redact the whole path first: a secret may contain a separator.
             target = re.split(r'[\\/]', redact(allow[0], secrets).rstrip('\\/'))[-1]
             more = len(allow) - 1
-        phase = _text(spec.get('phase'))
+        phase = 'verify' if row['verifying'] else _text(spec.get('phase'))
         nested = re.fullmatch(r'(child|worker|fix|review) [0-5]/[1-5]', phase)
         fields = dict(title=_text(spec.get('step_title')) or _text(spec.get('title')) or '-',
-                      phase=phase if nested or phase in ('impl', 'fix', 'review', 'ask', 'debate') else '-',
+                      phase=phase if nested or phase in ('impl', 'fix', 'review', 'ask', 'debate', 'verify') else '-',
                       model=_short_model(model), branch=_branch(_text(spec.get('cwd'))), target=target,
-                      action=_action(row['dir'], row['state'], row['label'], row if nested else None))
+                      action=_action(row['dir'], row['state'], row['label'], row if nested else None,
+                                     verifying=row['verifying']))
         if show_all:
             fields['worker'] = row['dir'].name
         left = None
@@ -430,13 +446,13 @@ _WORDS = {
         'waiting': '대기', 'running': '진행', 'failed': '실패', 'done': '완료',
         'cancelled': '취소', 'stopped': '중단',
         'impl': '구현', 'review': '리뷰', 'fix': '수정', 'ask': '질문', 'debate': '토론',
-        'child': '지휘', 'worker': '작업',
+        'child': '지휘', 'worker': '작업', 'verify': '검증',
         'permission': '허락을 기다리는 중', 'input': '답변을 기다리는 중',
         'allow': {'read': '파일 읽기 허락을 기다리는 중', 'edit': '파일 수정 허락을 기다리는 중',
                   'run command': '명령 실행 허락을 기다리는 중', 'search': '검색 허락을 기다리는 중'},
         'allow_other': '%s 사용 허락을 기다리는 중',
         'doing': {'read': '파일 읽는 중', 'edit': '파일 수정 중', 'run command': '명령 실행 중',
-                  'search': '검색 중', 'tool': '도구 사용 중'},
+                  'search': '검색 중', 'tool': '도구 사용 중', 'verify': '검증 명령 실행 중'},
         'doing_other': '%s 사용 중', 'working': '작업 중', 'starting': '시작하는 중',
         'ended': {'failed': '오류로 멈춤', 'stopped': '실행이 끊김', 'cancelled': '취소됨',
                   'done': '작업 완료'},
@@ -449,7 +465,7 @@ _WORDS = {
         'waiting': 'WAITING', 'running': 'RUNNING', 'failed': 'FAILED', 'done': 'DONE',
         'cancelled': 'CANCELED', 'stopped': 'STOPPED',
         'impl': 'impl', 'review': 'review', 'fix': 'fix', 'ask': 'ask', 'debate': 'debate',
-        'child': 'lead', 'worker': 'worker',
+        'child': 'lead', 'worker': 'worker', 'verify': 'verify',
         'permission': 'Waiting for your OK', 'input': 'Waiting for your answer',
         'allow': {'read': 'Waiting for your OK to read a file',
                   'edit': 'Waiting for your OK to edit a file',
@@ -457,7 +473,7 @@ _WORDS = {
                   'search': 'Waiting for your OK to search'},
         'allow_other': 'Waiting for your OK to use %s',
         'doing': {'read': 'Reading files', 'edit': 'Editing files', 'run command': 'Running a command',
-                  'search': 'Searching', 'tool': 'Using a tool'},
+                  'search': 'Searching', 'tool': 'Using a tool', 'verify': 'Running verification'},
         'doing_other': 'Using %s', 'working': 'Working', 'starting': 'Starting',
         'ended': {'failed': 'Stopped by an error', 'stopped': 'The run was cut off',
                   'cancelled': 'Canceled', 'done': 'Finished'},

@@ -1661,6 +1661,39 @@ if name == 'codex': sys.exit(1)
         log, = self.root.glob('orche-output-*.log')
         self.assertEqual(log.read_bytes(), text.encode())
 
+    def test_watch_verification_overrides_old_completion_only_for_live_attempt(self):
+        import datetime
+        from liteorche import watch
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        worker = self.root / 'runs/run/workers/worker'
+        worker.mkdir(parents=True)
+        old = now - datetime.timedelta(seconds=watch.KEEP_SECONDS + 1)
+        state = dict(status='COMPLETED', attempt_id='a1', updated_at=old.isoformat())
+        (worker / 'state.json').write_text(json.dumps(state))
+        marker = dict(pid=os.getpid(), process_start_time=watch.process_start_time(os.getpid()),
+                      attempt_id='a1', started_at=old.isoformat(),
+                      expires_at=(now + datetime.timedelta(seconds=1)).isoformat())
+        path = worker / 'verifying.json'
+        path.write_text(json.dumps(marker))
+        with patch.object(watch, '_tail_events', side_effect=AssertionError('old tool call')):
+            row, = watch.collect(self.root, now, now)
+        self.assertEqual((row['label'], row['phase']), ('running', 'verify'))
+        for lang, phase, action in [('ko', '(검증)', '검증 명령 실행 중'),
+                                    ('en', '(verify)', 'Running verification')]:
+            for columns in (40, 69, 70, 120):
+                lines = watch.render([row], columns, lang=lang, refresh=True)
+                for token in ('●', phase, action):
+                    self.assertIn(token, '\n'.join(lines))
+                self.assertTrue(all(watch._width(line) < columns for line in lines))
+        self.assertFalse(watch.collect(self.root, now, now + datetime.timedelta(seconds=1)))
+        with patch.object(watch, '_pid_alive', return_value=False):
+            self.assertFalse(watch.collect(self.root, now, now))
+        for change in (dict(attempt_id='other'), dict(process_start_time='other'),
+                       dict(process_start_time=None)):
+            path.write_text(json.dumps(dict(marker, **change)))
+            self.assertFalse(watch.collect(self.root, now, now))
+
     def test_watch_short_model(self):
         from liteorche import watch
         for raw, expected in [('anthropic/claude-sonnet-5-6', '5.6 sonnet'),

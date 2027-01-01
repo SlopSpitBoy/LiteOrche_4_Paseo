@@ -146,7 +146,7 @@ For the re-review, reuse the reviewer if eligible (see Worker reuse), else pass 
 - `run-parallel --plan PLAN --state STATE --dry-run` uses one Git worktree per step.
 - Each step requires `allow` (exact editable paths; `[]` = no edits).
 - Use it for work that does not share files; if steps touch the same files or depend on each other, use sequential `run`.
-- A failed `verify_cmd` keeps the step out of `merge`.
+- In sequential runs and reviewed parallel steps (except children), an ordinary first `verify_cmd` failure after implementation triggers one repair and recheck, reusing the session when safe. A failed step stays out of `merge`.
 - Per step, `review: true` with `review_provider` (required) reviews in that step's worktree and fixes up to `fix_cycles` times. Only a passed review can be merged; a failure does not stop other steps.
 - With any reviewed step, a step holds its `max_parallel` slot through its last review, and step `verify_cmd` runs one at a time.
 - Top-level `merge_verify_cmd` (string or argv list) runs in the target repository during `merge --approve`, after changes are applied and before any commit. Its time limit is the run's `--timeout`, else 540 seconds. On failure the changes stay uncommitted: fix, then rerun the command there by hand before committing.

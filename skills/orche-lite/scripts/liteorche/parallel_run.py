@@ -553,7 +553,7 @@ class ParallelRun:
         if self.process_env is not None:
             env = merge_env(self.process_env, env)
         cwd = row.get("worktree_path") or wt_info.get("path", "")
-        rc, output = orch.run_verify(step["verify_cmd"], cwd, step['timeout'], env=env)
+        rc, output = orch.verify_worker(self, row, step, cwd, env)
         return self._finish_verify(step, row, rc, output, cwd)
 
     def _finish_verify(self, step, row, rc, output, cwd=''):
@@ -1342,6 +1342,8 @@ class _WorktreeStep(orch.Run):
         if phase == 'child':
             row.update(child_waiting=False, child_worker_id='', status='RUNNING')
         elif phase == 'impl':
+            if row.get('verify_fix_used'):
+                raise orch.RunError(f'{self.sid} verification repair cancelled; refusing to relaunch')
             if not self.parent._check_launch(self.step):
                 row.update(status='limit', error='')
                 self.save()
@@ -1357,7 +1359,7 @@ class _WorktreeStep(orch.Run):
         row.pop('retry_worker')
         return True
 
-    def verify_step(self, step, row):
+    def verify_step(self, step, row, *, allow_repair=False):
         phase = 'impl' if row['phase'] == 'impl' else f'fix-{self._cycle(row)}'
         if row.get('verify_done_phase') == phase:
             self._check_content(row.get('verify_sha256'))
@@ -1366,6 +1368,7 @@ class _WorktreeStep(orch.Run):
             row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
         expected = row['verify_pending_sha256']
         if step['verify_cmd'] is not None:
+            first_verify = row.get('verify_rc') is None and not row.get('verify_interrupted')
             row.update(status='VERIFY_PENDING', verify_rc=None, verify_output='')
             self.save()
             with self.parent._verify_lock:
@@ -1375,9 +1378,8 @@ class _WorktreeStep(orch.Run):
                 row.update(status='VERIFYING', verify_started=phase)
                 self.save()
                 try:
-                    rc, output = orch.run_verify(step['verify_cmd'], self.cwd, step['timeout'],
-                                                 env=self._child_env(step['env']),
-                                                 runner=self.parent._run_command)
+                    rc, output = orch.verify_worker(self, row, step, self.cwd, self._child_env(step['env']),
+                                                    runner=self.parent._run_command)
                 except KeyboardInterrupt:
                     # The stopped command may have rewritten files. Pin them for retry only.
                     row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
@@ -1386,8 +1388,15 @@ class _WorktreeStep(orch.Run):
                 if rc in (0, 124):
                     row['verify_pending_sha256'] = self.parent._worktree_fingerprint(self.cwd)
                 output = self.parent._redact_verify_text(step, output)
+                retry = (allow_repair and first_verify and step['review'] and not self.parent._interrupted.is_set()
+                         and self._queue_verify_fix(step, row, rc, output))
                 row.update(status='RUNNING', verify_started=False, verify_rc=rc, verify_output=output)
+                if retry:
+                    self.save()
+                    return
                 if rc:
+                    if phase == 'impl' and row.get('verify_fix_used'):
+                        row['status'] = 'FAILED'
                     raise orch.RunError(f'{self.sid} verify_cmd failed (rc {rc}): {output[:200]}',
                                         code=124 if rc == 124 else 1)
         else:
@@ -1411,6 +1420,8 @@ class _WorktreeStep(orch.Run):
             self.cwd = Path(info['path'])
             step['env'] = parent._setup_step(wt, info, step, row, self.save)
             if row['status'] in ('VERIFY_PENDING', 'VERIFYING'):
+                if row.get('verify_started'):
+                    row['verify_interrupted'] = True
                 row.update(status='RUNNING', verify_started=False)
             if row.get('retry_worker') and not self._resume_cancelled(row):
                 return 0

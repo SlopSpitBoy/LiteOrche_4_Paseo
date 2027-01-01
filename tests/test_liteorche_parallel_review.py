@@ -169,6 +169,59 @@ class ParallelReviewTests(WorktreeTestBase):
         self.assertEqual((self.root / 'fixme.log').read_text().splitlines(),
                          ['fixme', 'fixme-rev1', 'fixme-fix1', 'fixme-rev2'])
 
+    def test_verify_repair_limit_resume_and_review(self):
+        plan = dict(cwd=str(self.repo), steps=[self.step('ok')])
+        secret = 'private-check-token'
+
+        def verify(cmd, cwd, timeout, env, *, runner):
+            path = Path(cwd) / 'step-ok.txt'
+            self.assertEqual(path.read_text(), 'ok')
+            if len((self.root / 'ok.log').read_text().splitlines()) == 1:
+                path.write_text('verifier edit')
+                return 2, 'diagnostic ' + secret
+            return 0, ''
+
+        with patch.dict(os.environ, TEST_API_TOKEN=secret), \
+                patch.object(orch.usage, 'check_budget', side_effect=[('', []), ('limit', []), ('', []), ('', [])]), \
+                patch.object(orch, 'run_verify', side_effect=verify) as check:
+            self.assertEqual(api.run_parallel(plan, self.state)['status'], 'limit')
+            row = self.saved()['steps']['ok']
+            self.assertNotIn(secret, row['verify_fix_pending'])
+            self.assertIn('diagnostic', row['verify_fix_pending'])
+            self.assertFalse(row.get('verify_fix_used'))
+            self.assertEqual(api.run_parallel(plan, self.state)['status'], 'completed')
+            self.assertEqual(check.call_count, 2)
+        row = self.saved()['steps']['ok']
+        self.assertTrue(row['verify_fix_used'])
+        self.assertNotIn('verify_fix_pending', row)
+        self.assertEqual(row['review_status'], 'pass')
+        self.assertEqual((self.root / 'ok.log').read_text().splitlines(), ['ok', 'ok', 'ok-rev1'])
+
+    def test_verify_repair_once_and_excluded_codes(self):
+        codes = {'again': 1, 'missing': 127, 'signal': -15, 'cancel': 130, 'timeout': 124, 'plain': 1}
+        steps = [self.step(s) for s in codes if s != 'plain']
+        steps.append(self._pstep('plain', verify_cmd=['check']))
+        plan = self._plan(steps, self.repo)
+
+        def verify(cmd, cwd, timeout, env, *, runner):
+            return codes[env['LITEORCHE_STEP_ID']], 'bad'
+
+        with patch.object(orch, 'run_verify', side_effect=verify):
+            self.run_plan(plan)
+        rows = self.saved()['steps']
+        self.assertEqual(rows['again']['status'], 'FAILED')
+        for sid in codes:
+            self.assertEqual((self.root / (sid + '.log')).read_text().splitlines(),
+                             [sid] * (2 if sid == 'again' else 1))
+
+    def test_unreviewed_parallel_verification_does_not_repair(self):
+        plan = self._plan([self._pstep('plain', verify_cmd=['check'])], self.repo)
+        with patch.object(orch, 'run_verify', return_value=(1, 'bad')) as verify:
+            code, _ = self.run_plan(plan)
+        self.assertEqual(code, 1)
+        verify.assert_called_once()
+        self.assertEqual((self.root / 'plain.log').read_text().splitlines(), ['plain'])
+
     def test_sequential_phase_limits(self):
         self.check_phase_limits(api.run)
 

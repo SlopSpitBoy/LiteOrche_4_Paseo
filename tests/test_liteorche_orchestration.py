@@ -1512,10 +1512,14 @@ class RunAndBatchTests(OrchestrationTestBase):
             with self.assertRaises(KeyboardInterrupt):
                 run.execute(out=self._out)
             resumed = orch.Run(run.plan_path, run.state_path)
-            self.assertEqual(resumed.state['steps']['s1']['status'], 'FAILED')
+            self.assertTrue(resumed.state['steps']['s1']['verify_fix_pending'])
             code, out, err = self._capture(resumed.execute, out=self._out)
             self.assertEqual(code, 1, out + err)
-            verify.assert_called_once()
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(len(self.flow_log.read_text().splitlines()), 2)
+            self.assertEqual(resumed.state['steps']['s1']['status'], 'FAILED')
+            self._capture(orch.Run(run.plan_path, run.state_path).execute, out=self._out)
+            self.assertEqual(verify.call_count, 2)
 
     def test_resume_after_second_fix_verify_timeout(self):
         (self.home / 'profiles.json').write_text(json.dumps({'settings': {'fix_cycles': 'until-pass'}}))
@@ -1756,6 +1760,53 @@ class RunAndBatchTests(OrchestrationTestBase):
         self.assertIsNone(rev2[0]['resume'])
         self.launcher.wait_idle()
 
+    def test_verify_repair_limit_resume_reuses_session_with_redacted_tail(self):
+        repo = self._git_repo()
+        log = self.root / 'launches.jsonl'
+        FakeAdapter.script = str(self._review_flow_script(log))
+        plan = self._plan([self._step('s1', allow=['a.txt'], verify_cmd=['check'])], repo)
+        state = self.root / 'state.json'
+        secret = 'private-check-token'
+        output = 'discard-me' + 'x' * 5000 + '\nfailed assertion ' + secret
+        with patch.dict(os.environ, TEST_API_TOKEN=secret), \
+                patch.object(orch.usage, 'check_budget', side_effect=[('', []), ('limit', []), ('', [])]), \
+                patch.object(orch, 'run_verify', side_effect=[(3, output), (0, '')]) as verify:
+            self.assertEqual(cli.api.run(plan, state)['status'], 'limit')
+            row = json.loads(state.read_text())['steps']['s1']
+            self.assertNotIn(secret, row['verify_fix_pending'])
+            self.assertFalse(row.get('verify_fix_used'))
+            self.assertEqual(cli.api.run(plan, state)['status'], 'completed')
+            self.assertEqual(verify.call_count, 2)
+        first, repair = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual((first['tag'], repair['tag'], repair['resume']), ('s1', 's1', 'sess-impl'))
+        self.assertIn('rc 3', repair['prompt'])
+        self.assertIn('failed assertion', repair['prompt'])
+        self.assertNotIn(secret, repair['prompt'])
+        self.assertNotIn('discard-me', repair['prompt'])
+
+    def test_verify_repair_excludes_infrastructure_and_child(self):
+        run = self._two_fix_run()
+        for rc in (124, 127, 130, -15):
+            with self.subTest(rc=rc), patch.object(orch, 'run_verify', return_value=(rc, 'error')):
+                row = dict(phase='impl', status='RUNNING')
+                with self.assertRaises(orch.RunError):
+                    run.verify_step(run.steps[0], row)
+                self.assertNotIn('verify_fix_pending', row)
+        self.assertFalse(run._queue_verify_fix({'child': True}, {'phase': 'impl'}, 1, 'bad'))
+
+    def test_failed_verifier_cannot_expand_repair_scope(self):
+        run = self._two_fix_run()
+
+        def fail(*args, **kwargs):
+            (Path(run.cwd) / 'outside.txt').write_text('unexpected')
+            return 1, 'bad'
+
+        with patch.object(orch, 'run_verify', side_effect=fail):
+            code, out, _ = self._capture(run.execute, out=self._out)
+        self.assertNotEqual(code, 0)
+        self.assertIn('file check failed', out)
+        self.assertEqual(len(self.flow_log.read_text().splitlines()), 1)
+
     def test_run_verify_cmd_failure_marks_step_failed(self):
         repo = self._git_repo()
         script = self._script('''
@@ -1780,6 +1831,8 @@ class RunAndBatchTests(OrchestrationTestBase):
         row = state['steps']['s1']
         self.assertEqual(row['status'], 'FAILED')
         self.assertEqual(row['verify_rc'], 3)
+        self.assertTrue(row['verify_fix_used'])
+        self.assertEqual([a['phase'] for a in row['attempts']], ['impl', 'impl'])
         self.assertFalse(state['finished'])
         self.assertEqual(state['stop_reason'], 'failed')
         self.launcher.wait_idle()

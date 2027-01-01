@@ -103,6 +103,36 @@ class ChildTests(WorktreeTestBase):
         code, _, _ = self._capture(run.execute)
         return code, run
 
+    def test_child_verification_marker_lifetime(self):
+        def check(*args, **kwargs):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            rows = watch.collect(self.home, now, now)
+            active, = [r for r in rows if r['phase'] == 'verify']
+            marker = watch._load(active['dir'] / 'verifying.json')
+            self.assertEqual(marker['pid'], os.getpid())
+            self.assertLessEqual(watch._time(marker['started_at']), now)
+            self.assertGreater(watch._time(marker['expires_at']), now)
+            return 0, 'checked'
+
+        self.run_verify.side_effect = check
+        self.assertEqual(self.execute()[0], 0)
+        self.assertTrue(self.run_verify.called)
+        self.assertFalse(list(self.home.rglob('verifying.json')))
+
+    def test_marker_io_errors_do_not_affect_verification(self):
+        from unittest.mock import Mock
+        run = Mock(run_id='run')
+        run._rt_kwargs.return_value = {}
+        row = dict(worker_id='worker', attempt_id='a1')
+        step = dict(verify_cmd=['check'], timeout=10)
+        with patch.object(orch, 'lookup', return_value=Mock(worker_dir=self.root)):
+            for obj, method in [(orch, 'atomic_write_json'), (Path, 'unlink')]:
+                with patch.object(obj, method, side_effect=PermissionError) as failure:
+                    result = orch.verify_worker(run, row, step, self.repo, {})
+                    self.assertEqual(result, (0, 'checked'))
+                    failure.assert_called_once()
+        self.assertEqual(self.run_verify.call_count, 2)
+
     def test_two_rounds_with_scoped_workers_and_final_fix(self):
         self.replies['main'] = [batch('a.txt', 'b.txt'), batch(), DONE]
         self.fail.add('main-rev1')
