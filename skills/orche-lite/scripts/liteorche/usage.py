@@ -638,11 +638,13 @@ def _read_tail_lines(path, max_bytes=CODEX_TAIL_BYTES):
     return lines
 
 
-def read_codex_local_quota(codex_home=None, now=None):
+def read_codex_local_quota(codex_home=None, now=None, *, estimate_reset=False):
     """Read recent Codex 5h/weekly rate limits from local session logs.
 
     Reads only Codex rollout JSONL telemetry (never auth/credential files).
     Skips expired windows and silently returns ``[]`` if unavailable.
+    ``estimate_reset`` reports an expired window as 100% left instead. That is a
+    guess for the ``usage`` screen only; quota checks must never pass it.
     """
     if codex_home is not None:
         base = Path(codex_home)
@@ -707,8 +709,11 @@ def read_codex_local_quota(codex_home=None, now=None):
                         entries.append(_probe_error('codex-local', 'invalid response', provider='codex'))
                         continue
                     if resets_at <= now_ts:
-                        continue
-                    reset_iso = reset.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if not estimate_reset:
+                            continue
+                        used = 0
+                    else:
+                        reset_iso = reset.strftime("%Y-%m-%dT%H:%M:%SZ")
                 remaining = round(max(0.0, min(100.0, 100.0 - float(used))), 1)
                 entries.append(
                     {

@@ -2697,6 +2697,7 @@ class Run:
             self.save()
 
     def execute(self, notify_agent=None, *, out=None, emit=None):
+        self._step_cause = None
         if self.state.get("stop_reason") in ("checkpoint", "timeout", "needs_input", "limit"):
             self.state["notified"] = False
         if self.state.get('stop_reason') == 'limit':
@@ -2793,6 +2794,8 @@ class Run:
                     archive_quietly(row["review_agent_id"], **self._rt_kwargs())
                 raise
             except (OSError, ValueError, KeyError, TypeError) as exc:
+                from . import bug_report
+                bug_report.remember_step_failure(self, exc)
                 detail = str(exc)
                 self.failure_detail = detail
                 self.full_errors[sid] = detail

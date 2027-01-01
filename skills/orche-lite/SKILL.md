@@ -13,6 +13,8 @@ argument-hint: "[--confirm] [--max-usage <pct>] [--timeout <sec>] [step or task]
 Follow in order for every task. Help alone: show only `orche wizard help` in the user's language and stop. Exact `/orche-lite --off` disables the optional guard hook for this session and stops without setup. Help and manual handoff also need no setup; handoff applies anytime.
 Use plain language. Keep internal flags private; useful user commands are `orche watch`, `orche usage` and `orche doctor`. Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Windows: `python`). Read the relevant [reference.md](reference.md) section before each unfamiliar operation.
 
+When an internal error suggests `orche bug-report ID`, run that preview, show it verbatim and STOP. Only after explicit approval of that exact public issue may you run `orche bug-report --send ID --hash H` once. Neither `Finish:` nor `bypass` approves sending. Never retry an uncertain send.
+
 ### 0. Setup
 
 - Run `orche profiles` once at entry. On `Setup missing`, `Permissions unset` or `Setup pending`, pause work and run `orche setup`. Follow [Setup](reference.md#setup).

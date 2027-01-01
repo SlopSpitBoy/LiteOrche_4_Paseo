@@ -21,6 +21,8 @@ from .supervisor import process_start_time
 
 REFRESH_SECONDS = 2
 KEEP_SECONDS = 300
+FAILED_KEEP_SECONDS = 1800
+NARROW_COLUMNS = 70
 WAITING_EXPIRE_SECONDS = 1800
 _STATE_BYTES = 4 * 1024 * 1024
 _TAIL_BYTES = 64 * 1024
@@ -65,11 +67,15 @@ def _columns(char):
     return 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
 
 
+def _width(text):
+    return sum(map(_columns, text))
+
+
 def _fit(text, width, pad=False):
     text = _clean(text)
-    used = sum(map(_columns, text))
+    used = _width(text)
     if used > width:
-        mark = '..' if width > 2 else ''
+        mark = '…' if width > 1 else ''
         used, kept = len(mark), []
         for char in text:
             if used + _columns(char) > width:
@@ -78,6 +84,30 @@ def _fit(text, width, pad=False):
             used += _columns(char)
         text = ''.join(kept) + mark
     return text + ' ' * max(0, width - used) if pad else text
+
+
+# One column each, so replacing them never changes a fitted line's width.
+_ASCII = {'●': '*', '✗': 'x', '✓': 'v', '·': '-', '…': '~', '├': '|', '└': '`', '█': '#', '░': '.'}
+
+
+def _symbols(stream):
+    """``str.translate`` table for the symbols this stream cannot print."""
+    table = {}
+    for symbol, plain in _ASCII.items():
+        try:
+            symbol.encode(getattr(stream, 'encoding', None) or 'utf-8')
+        except (UnicodeError, LookupError):
+            table[ord(symbol)] = plain
+    return table
+
+
+def _use_color(stream):
+    return bool(stream.isatty() and not os.environ.get('NO_COLOR') and _enable_ansi())
+
+
+def _paint(text, color):
+    code = {'dim': 2, 'red': 31, 'green': 32, 'yellow': 33, 'blue': 34}[color]
+    return '\x1b[%dm%s\x1b[0m' % (code, text)
 
 
 def _load(path):
@@ -330,15 +360,17 @@ def collect(root, watch_started, now, *, show_all=False):
             label, ended = worker['label'], worker['ended']
             age = (now - ended).total_seconds() if ended else None
             if not show_all:
-                if worker['archived'] and label not in ('starting', 'running'):
+                # ask and debate archive a worker as soon as it succeeds.
+                if worker['archived'] and label not in ('starting', 'running', 'done'):
                     continue
                 if label == 'done' and (age is None or age > KEEP_SECONDS):
+                    continue
+                if (label in ('failed', 'crashed', 'cancelled')
+                        and (age is None or age > FAILED_KEEP_SECONDS)):
                     continue
                 if label == 'stale' and (old_run or (age is not None and age > KEEP_SECONDS)):
                     continue
                 if _waiting_expired(worker, now):
-                    continue
-                if label in ('failed', 'crashed', 'cancelled') and old_run:
                     continue
             rows.append(worker)
     rows.sort(key=lambda w: (_ORDER.index(w['label']),
@@ -365,60 +397,222 @@ def collect(root, watch_started, now, *, show_all=False):
         if row['started'] and end:
             elapsed = '%02d:%02d' % divmod(max(0, int((end - row['started']).total_seconds())), 60)
         allow = spec.get('allow')
-        target = '-'
+        target, more = '', 0
         if isinstance(allow, list) and allow and _text(allow[0]):
-            target = allow[0] + (' +%d' % (len(allow) - 1) if len(allow) > 1 else '')
+            # Redact the whole path first: a secret may contain a separator.
+            target = re.split(r'[\\/]', redact(allow[0], secrets).rstrip('\\/'))[-1]
+            more = len(allow) - 1
         phase = _text(spec.get('phase'))
         nested = re.fullmatch(r'(child|worker|fix|review) [0-5]/[1-5]', phase)
         fields = dict(title=_text(spec.get('step_title')) or _text(spec.get('title')) or '-',
-                      phase=phase if nested or phase in ('impl', 'fix', 'review') else '-',
+                      phase=phase if nested or phase in ('impl', 'fix', 'review', 'ask', 'debate') else '-',
                       model=_short_model(model), branch=_branch(_text(spec.get('cwd'))), target=target,
                       action=_action(row['dir'], row['state'], row['label'], row if nested else None))
         if show_all:
             fields['worker'] = row['dir'].name
+        left = None
+        keep = {'done': KEEP_SECONDS, 'failed': FAILED_KEEP_SECONDS,
+                'crashed': FAILED_KEEP_SECONDS, 'cancelled': FAILED_KEEP_SECONDS}.get(row['label'])
+        if not show_all and keep and row['ended']:
+            left = max(1, -int(-(keep - (now - row['ended']).total_seconds()) // 60))
         row.update(name=name, step=_text(spec.get('step_id')) or '-', elapsed=elapsed,
-                   **redact(fields, secrets))
+                   more=more, minutes_left=left, **redact(fields, secrets))
     return rows
 
 
-def render(rows, width, height=None):
-    counts = [sum(r['label'] in labels for r in rows)
-              for labels in (('starting', 'running'), ('waiting',), ('done',))]
-    lines = ['Orche-lite watch  %s  running %d, waiting %d, done %d'
-             % ((datetime.datetime.now().strftime('%H:%M:%S'),) + tuple(counts))]
+_STATUS = {'waiting': 'waiting', 'starting': 'running', 'running': 'running', 'stale': 'stopped',
+           'failed': 'failed', 'crashed': 'failed', 'cancelled': 'cancelled', 'done': 'done'}
+_MARKS = {'waiting': ('!', 'yellow'), 'running': ('●', 'blue'), 'failed': ('✗', 'red'),
+          'done': ('✓', 'green'), 'cancelled': ('-', 'yellow'), 'stopped': ('-', 'red')}
+_WORDS = {
+    'ko': {
+        'title': 'Orche-lite 작업 현황', 'refresh': '%d초마다 새로고침',
+        'waiting': '대기', 'running': '진행', 'failed': '실패', 'done': '완료',
+        'cancelled': '취소', 'stopped': '중단',
+        'impl': '구현', 'review': '리뷰', 'fix': '수정', 'ask': '질문', 'debate': '토론',
+        'child': '지휘', 'worker': '작업',
+        'permission': '허락을 기다리는 중', 'input': '답변을 기다리는 중',
+        'allow': {'read': '파일 읽기 허락을 기다리는 중', 'edit': '파일 수정 허락을 기다리는 중',
+                  'run command': '명령 실행 허락을 기다리는 중', 'search': '검색 허락을 기다리는 중'},
+        'allow_other': '%s 사용 허락을 기다리는 중',
+        'doing': {'read': '파일 읽는 중', 'edit': '파일 수정 중', 'run command': '명령 실행 중',
+                  'search': '검색 중', 'tool': '도구 사용 중'},
+        'doing_other': '%s 사용 중', 'working': '작업 중', 'starting': '시작하는 중',
+        'ended': {'failed': '오류로 멈춤', 'stopped': '실행이 끊김', 'cancelled': '취소됨',
+                  'done': '작업 완료'},
+        'more_files': '%s 외 %d개', 'left': '%d분 뒤 사라짐', 'more_rows': '… %d개 더',
+        'empty': '표시할 작업이 없습니다', 'footer': '보기 전용 · Ctrl+C로 종료',
+        'too_small': ('창이 작아 ID를 숨겼습니다', 'orche watch --once'),
+    },
+    'en': {
+        'title': 'Orche-lite status', 'refresh': 'refreshes every %ds',
+        'waiting': 'WAITING', 'running': 'RUNNING', 'failed': 'FAILED', 'done': 'DONE',
+        'cancelled': 'CANCELED', 'stopped': 'STOPPED',
+        'impl': 'impl', 'review': 'review', 'fix': 'fix', 'ask': 'ask', 'debate': 'debate',
+        'child': 'lead', 'worker': 'worker',
+        'permission': 'Waiting for your OK', 'input': 'Waiting for your answer',
+        'allow': {'read': 'Waiting for your OK to read a file',
+                  'edit': 'Waiting for your OK to edit a file',
+                  'run command': 'Waiting for your OK to run a command',
+                  'search': 'Waiting for your OK to search'},
+        'allow_other': 'Waiting for your OK to use %s',
+        'doing': {'read': 'Reading files', 'edit': 'Editing files', 'run command': 'Running a command',
+                  'search': 'Searching', 'tool': 'Using a tool'},
+        'doing_other': 'Using %s', 'working': 'Working', 'starting': 'Starting',
+        'ended': {'failed': 'Stopped by an error', 'stopped': 'The run was cut off',
+                  'cancelled': 'Canceled', 'done': 'Finished'},
+        'more_files': '%s +%d more', 'left': 'gone in %dm', 'more_rows': '… %d more',
+        'empty': 'No tasks to show', 'footer': 'View only · Ctrl+C to exit',
+        'too_small': ('Too small to show IDs', 'orche watch --once'),
+    },
+}
 
-    details = any('worker' in r for r in rows)
-    available = width - 13 - (18 if details else 0)
-    phase_width = 10 if any(len(r['phase']) > 6 for r in rows) else 6
-    sizes = (max(8, min(32, available // 4)), phase_width, 12, max(6, min(24, available // 5)), 9, 7)
-    if details:
-        sizes += (17,)
 
-    def row(title, phase, model, branch, status, elapsed, worker, action):
-        cells = (title, phase, model, branch, status, elapsed, worker)
-        return ' '.join([_fit(c, n, True) for c, n in zip(cells, sizes)] + [_clean(action)])
+def _phase(phase, words):
+    name, _, count = phase.partition(' ')
+    if name not in words:
+        return ''
+    return '(%s%s)' % (words[name], ' ' + count if count else '')
 
-    lines.append(row('TASK TITLE', 'PHASE', 'MODEL', 'BRANCH/WORKTREE', 'STATUS', 'TIME', 'WORKER', 'TARGET/ACTION'))
-    shown = rows
-    if height:
-        space = height - 3
-        for index, item in enumerate(rows):
-            space -= 4 if item.get('request_id') else 1
-            if space < 0 or (space == 0 and index + 1 < len(rows)):
-                shown = rows[:index]
-                break
-    for r in shown:
-        action = r['target'] + (' / ' + r['action'] if r['action'] else '')
-        lines.append(row(r['title'], r['phase'], r.get('model', '-'), r['branch'], r['label'], r['elapsed'],
-                         r.get('worker', ''), action))
+
+def _situation(row, words):
+    """One plain-language line: what the worker is doing or waiting for."""
+    status, action = _STATUS[row['label']], row['action']
+    kind, _, base = action.partition(': ')
+    if status == 'waiting':
+        if action == 'needs input':
+            text = words['input']
+        elif kind == 'needs permission' and base:
+            tool, _, base = base.partition(': ')
+            text = words['allow'].get(tool) or (
+                words['allow_other'] % tool if tool != 'tool' else words['permission'])
+        else:
+            text = words['permission']
+    elif status == 'running':
+        if kind:
+            text = words['doing'].get(kind) or words['doing_other'] % kind
+        else:
+            text = words['starting' if row['label'] == 'starting' else 'working']
+    else:
+        text, base = words['ended'][status], ''
+    parts = [text]
+    if status in ('waiting', 'running'):
+        if row['target']:
+            parts.append(words['more_files'] % (row['target'], row['more']) if row['more']
+                         else row['target'])
+        elif base:
+            parts.append(base)
+    if row['minutes_left']:
+        parts.append(words['left'] % row['minutes_left'])
+    return parts
+
+
+def render(rows, columns, height=None, lang='en', *, refresh=False, color=False):
+    """Screen lines for a terminal of ``columns``; one column stays free."""
+    words = _WORDS[lang]
+    # One column spare, so a full line never wraps in Windows consoles.
+    width, narrow = columns - 1, columns < NARROW_COLUMNS
+
+    head = ['%s  %s' % (words['title'], datetime.datetime.now().strftime('%H:%M:%S'))]
+    if refresh:
+        note = words['refresh'] % REFRESH_SECONDS
+        joined = head[0] + ' · ' + note
+        head = [joined] if _width(joined) <= width else head + [note]
+    statuses = [_STATUS[r['label']] for r in rows]
+    counts = ''
+    for key in ('waiting', 'running', 'failed', 'done', 'cancelled', 'stopped'):
+        if key in ('cancelled', 'stopped') and key not in statuses:
+            continue
+        count = '%s %d' % (words[key], statuses.count(key))
+        joined = counts + ' · ' + count if counts else count
+        if counts and _width(joined) > width:  # wrap, never cut a count
+            head.append(counts)
+            joined = count
+        counts = joined
+    head.append(counts)
+
+    branches = len({r['branch'] for r in rows}) > 1
+    phases = [_phase(r['phase'], words) for r in rows]
+    time_width = max([5] + [len(r['elapsed']) for r in rows])
+    status_width = max(_width(words[key]) for key in _MARKS)
+    model_width = max([11] + [min(20, _width(r['model'])) for r in rows])
+    phase_width = max([0] + [_width(p) for p in phases])
+
+    blocks = []
+    for r, phase, status in zip(rows, phases, statuses):
+        mark, tone = _MARKS[status]
+        situation = _situation(r, words)
+        if branches:
+            situation.append(r['branch'])
+        situation = '└ ' + ' · '.join(situation)
+        worker = ['├ ID ' + r['worker']] if r.get('worker') else []
+        if narrow:
+            prefix = '%s  %s  %s  ' % (mark, r['elapsed'], words[status])
+            room = width - _width(prefix) - (_width(phase) + 2 if phase else 0)
+            first = prefix + _fit(r['model'], max(1, room)) + ('  ' + phase if phase else '')
+            block = [first, '├ ' + r['title']] + worker + [situation]
+        else:
+            prefix = '%s  %s  %s  %s  ' % (mark, r['elapsed'].ljust(time_width),
+                                           _fit(words[status], status_width, True),
+                                           _fit(r['model'], model_width, True))
+            first = prefix + (_fit(phase, phase_width, True) + '  ' if phase_width else '') + r['title']
+            block = [first] + [' ' * _width(prefix) + line for line in worker + [situation]]
+        block = [_fit(line, width).rstrip() for line in block]
+        if color:
+            block[0] = block[0].replace(mark, _paint(mark, tone), 1).replace(
+                words[status], _paint(words[status], tone), 1)
+            block[-1] = _paint(block[-1], 'dim')  # the situation line
+        plain = len(block)  # lines before any approval ID
         if r.get('request_id'):
-            lines.extend(f"  {name}: {r[name]}" for name in ('worker_id', 'attempt_id', 'request_id'))
-    if len(shown) < len(rows):
-        lines.append('... %d more' % (len(rows) - len(shown)))
-    elif not rows:
-        lines.append('no workers to show')
-    lines.append('view only, Ctrl+C to exit')
-    return [_fit(line, width).rstrip() for line in lines]
+            # Approval needs the whole ID, so a long one wraps instead of being cut.
+            for name in ('worker_id', 'attempt_id', 'request_id'):
+                label, value = '  %s:' % name, _clean(r[name])
+                if _width(label) + 1 + _width(value) <= width:
+                    block.append(label + ' ' + value)
+                    continue
+                per = 2 if _width(value) != len(value) else 1  # columns per character
+                first = max(0, (width - _width(label) - 1) // per)
+                indent = '  ' if width >= 2 + per else ''
+                step = max(1, (width - len(indent)) // per)
+                block.append(_fit(label + ' ' + value[:first], width).rstrip())
+                block.extend(indent + value[i:i + step] for i in range(first, len(value), step))
+        blocks.append(block)
+        if len(blocks) == 1:
+            top_plain = plain
+
+    head = [_fit(line, width).rstrip() for line in head]
+    footer = [_fit(words['footer'], width)]
+    if not blocks:
+        return (head + [''] + [_fit(words['empty'], width)] + [''] + footer)[:height]
+    lines = head + [line for block in blocks for line in [''] + block] + [''] + footer
+    if height is None or len(lines) <= height:
+        return lines
+    # Too tall: drop the blank lines first, then whole tasks.
+    body = [line for block in blocks for line in block]
+    if len(head) + len(body) + len(footer) > height:
+        body, shown = [], 0
+        space = height - len(head) - len(footer) - 1
+        for block in blocks:
+            if len(body) + len(block) > space:
+                break
+            body.extend(block)
+            shown += 1
+        if shown or not rows[0].get('request_id'):
+            body.append(_fit(words['more_rows'] % (len(blocks) - shown), width))
+        else:
+            # The approval on top must stay on screen: give up the other
+            # lines, then its title, before its prompt or IDs.
+            body = blocks[0]
+            if narrow and len(body) > height:
+                body, top_plain = body[:1] + body[2:], top_plain - 1
+            if len(body) > height:
+                # Never scroll the prompt away or show part of an ID.
+                body = body[:top_plain] + [_fit(line, width).rstrip() for line in words['too_small']]
+            if len(blocks) > 1 and len(body) < height:
+                body = body + [_fit(words['more_rows'] % (len(blocks) - 1), width)]
+            head = head[:max(0, height - len(body))]
+            footer = footer[:max(0, height - len(head) - len(body))]
+    return (head + body + footer)[:height]  # cut, never scroll
 
 
 def _console():
@@ -457,7 +651,7 @@ def _clear_console():
     kernel.SetConsoleCursorPosition(handle, origin)
 
 
-def watch(once=False, show_all=False):
+def watch(once=False, show_all=False, lang='en'):
     try:
         # Legacy console code pages cannot print every file name.
         if hasattr(sys.stdout, 'reconfigure'):
@@ -466,15 +660,18 @@ def watch(once=False, show_all=False):
         started = datetime.datetime.now(datetime.timezone.utc)
         once = once or not sys.stdout.isatty()
         ansi = not once and _enable_ansi()
+        color = _use_color(sys.stdout)
+        symbols = _symbols(sys.stdout)
         if ansi:
             sys.stdout.write('\x1b[2J')
         while True:
             size = shutil.get_terminal_size((100, 24))
             rows = collect(root, started, datetime.datetime.now(datetime.timezone.utc),
                            show_all=show_all)
-            # One column spare, so a full line never wraps in Windows consoles.
-            lines = render(rows, max(20, (size.columns or 100) - 1),
-                           None if once else (size.lines or 24) - 1)
+            lines = render(rows, size.columns or 100,
+                           None if once else (size.lines or 24) - 1,
+                           lang, refresh=not once, color=color)
+            lines = [line.translate(symbols) for line in lines]
             if once:
                 print('\n'.join(lines))
                 return 0

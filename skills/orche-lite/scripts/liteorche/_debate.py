@@ -242,7 +242,8 @@ def debate(question, participants, *, run_id=None, thinking=None, cwd=None, time
                   'labels': dict(zip(LABELS, participants)),
                   'rounds': []}
         spec_base = dict(cmd='ask', provider=None, thinking=thinking, cwd=cwd_path,
-                         read_only=True)
+                         read_only=True, phase='debate',
+                         step_title=api._question_title(question, worker_env))
         deadline = time.monotonic() + timeout
         consensus = rounds == 'until-agreed'
         launched = []

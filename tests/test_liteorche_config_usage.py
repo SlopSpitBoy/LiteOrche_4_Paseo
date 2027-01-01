@@ -1160,6 +1160,26 @@ class CodexLocalQuotaTests(unittest.TestCase):
         self.assertEqual(entries[0]["remaining_percent"], 80.0)
         self.assertEqual(usage_mod.read_codex_local_quota(codex_home=Path(self.tmp.name) / "missing"), [])
 
+    def test_estimated_codex_reset_is_for_display_only(self):
+        past = int((self.now - timedelta(days=3000)).timestamp())
+        rollout = self.sessions / 'rollout.jsonl'
+        window = dict(used_percent=99, window_minutes=300, resets_at=past)
+        rollout.write_text(json.dumps({'rate_limits': {'primary': window}}), encoding='utf-8')
+        entry, = usage_mod.read_codex_local_quota(self.codex_home, now=self.now, estimate_reset=True)
+        self.assertEqual((entry['remaining_percent'], entry['reset_at']), (100.0, None))
+        home = Path(self.tmp.name) / 'home'
+        home.mkdir()
+        _write_json(home / 'profiles.json', {'profiles': {}})
+        with patch.dict(os.environ, CODEX_HOME=str(self.codex_home)):
+            from liteorche import cli
+            self.assertEqual(cli._with_codex_resets([]), [entry])
+            self.assertEqual(usage_mod.read_codex_local_quota(), [])
+            with patch.object(usage_mod, 'load_usage_probes', return_value={}), \
+                    patch.object(usage_mod, 'read_claude_local_quota', return_value=[]), \
+                    patch.object(usage_mod, 'read_agy_local_quota', return_value=[]), \
+                    patch.object(usage_mod, 'read_grok_local_quota', return_value=[]):
+                self.assertEqual(usage_mod.load_and_run_usage_probes(timeout=5, strict=True), [])
+
     def test_load_and_run_appends_codex_local_only_when_no_ok_codex_probe(self):
         home = Path(self.tmp.name) / "home"
         home.mkdir()

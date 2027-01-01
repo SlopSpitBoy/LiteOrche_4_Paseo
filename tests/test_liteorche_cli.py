@@ -1583,18 +1583,19 @@ if name == 'codex': sys.exit(1)
                 patch.object(watch, 'resolve_safe_executable', return_value='safe-git') as resolve, \
                 patch.object(watch.subprocess, 'run', return_value=Mock(returncode=0, stdout='topic\n')) as git:
             old, = watch.collect(self.root, now, now)
-            self.assertEqual((old['title'], old['phase'], old['target']), ('Old title', '-', '-'))
+            self.assertEqual((old['title'], old['phase'], old['target']), ('Old title', '-', ''))
             spec.update(step_title='Task\x1b title', phase='fix', allow=['one.py', 'two.py'])
             self.assertEqual(old['model'], 'sonnet')
             launch.write_text(json.dumps(dict(spec=spec, model='gpt-6.1-terra')))
             lines = watch.render(watch.collect(self.root, now, now), 120)
-            self.assertIn('MODEL', lines[1])
-            line = lines[2]
-            for text in ('Task title', 'fix', '6.1 terra', 'topic', 'one.py +1'):
-                self.assertIn(text, line)
-            self.assertNotIn('internal-worker', line)
+            self.assertEqual(lines[1], 'WAITING 0 · RUNNING 0 · FAILED 0 · DONE 1')
+            for text in ('✓', 'DONE', '6.1 terra', '(fix)', 'Task title'):
+                self.assertIn(text, lines[3])
+            self.assertIn('└ Finished · gone in 5m', lines[4])
+            self.assertNotIn('topic', lines[4])  # one branch: not worth a column
+            self.assertNotIn('internal-worker', '\n'.join(lines))
             rows = watch.collect(self.root, now, now, show_all=True)
-            self.assertIn('internal-worker', watch.render(rows, 120)[2])
+            self.assertIn('internal-worker', '\n'.join(watch.render(rows, 120)))
             resolve.assert_called_once_with('git', cwd=str(self.root))
             git.assert_called_once()
             self.assertEqual(git.call_args.args[0][0], 'safe-git')
@@ -1646,20 +1647,214 @@ if name == 'codex': sys.exit(1)
             'started_at': recent, 'ended_at': recent, 'provider': 'codex',
         }, archived=True)
 
+        # ask/debate archive on success: still shown until KEEP_SECONDS pass.
+        for wid, age in (('w_arch_done', 60), ('w_arch_done_old', watch_mod.KEEP_SECONDS + 10)):
+            make_worker('r2', wid, {
+                'status': cli.rt.COMPLETED, 'attempt_id': 'a5', 'started_at': begin,
+                'ended_at': (now - datetime.timedelta(seconds=age)).isoformat(),
+            }, archived=True)
+
         with patch.object(watch_mod, '_supervisor_dead',
                           side_effect=lambda s: s.get('supervisor_pid') == 999999):
             default_rows = watch_mod.collect(self.root, started, now)
             all_rows = watch_mod.collect(self.root, started, now, show_all=True)
 
-        self.assertEqual([r['dir'].name for r in default_rows], ['w_retry_recent'])
+        self.assertEqual([r['dir'].name for r in default_rows], ['w_retry_recent', 'w_arch_done'])
         self.assertEqual(default_rows[0]['elapsed'], '01:00')
+        self.assertNotIn('request_id', default_rows[0])  # IDs are for nested child runs only
         all_by_name = {r['dir'].name: r for r in all_rows}
-        self.assertEqual(set(all_by_name), {'w_retry_exp', 'w_retry_recent', 'w_stale_old', 'w_arch'})
+        self.assertEqual(set(all_by_name), {'w_retry_exp', 'w_retry_recent', 'w_stale_old', 'w_arch',
+                                            'w_arch_done', 'w_arch_done_old'})
         self.assertEqual(all_by_name['w_retry_exp']['elapsed'], '01:00')
 
         with patch.object(cli, 'watch', return_value=0) as watch_fn:
             self.invoke('watch', '-1', '-a')
-            watch_fn.assert_called_once_with(True, show_all=True)
+            watch_fn.assert_called_once_with(True, show_all=True, lang=cli._wizard_language())
+
+    def test_watch_short_screen_keeps_the_approval(self):
+        from liteorche import watch
+
+        row = self._watch_row(label='waiting', target='', action='needs permission: run command',
+                              worker_id='w' + 'a' * 24, attempt_id='b' * 32,
+                              request_id='toolu_' + 'r' * 30)
+        for rows in ([row], [row, self._watch_row()]):
+            for lang in ('ko', 'en'):
+                lines = watch.render(rows, 40, 11, lang, refresh=True)
+                self.assertLessEqual(len(lines), 11)
+                text = ''.join(line.strip() for line in lines)
+                for name in ('worker_id', 'attempt_id', 'request_id'):
+                    self.assertIn(row[name], text)
+                self.assertIn(watch._situation(row, watch._WORDS[lang])[0], text)
+
+    def test_watch_long_request_id_fits_a_small_screen(self):
+        from liteorche import watch
+
+        row = self._watch_row(label='waiting', target='', action='needs permission: run command',
+                              worker_id='w' + 'a' * 23, attempt_id='b' * 24, request_id='r' * 240)
+        for lang in ('ko', 'en'):
+            prompt = watch._situation(row, watch._WORDS[lang])[0]
+            lines = watch.render([row, self._watch_row()], 40, 11, lang, refresh=True)
+            self.assertLessEqual(len(lines), 11)
+            text = ''.join(line.strip() for line in lines)
+            self.assertIn(row['request_id'], text)
+            self.assertIn(prompt, text)
+            # Too small for the ID: keep the prompt and say where to read it.
+            lines = watch.render([row], 40, 6, lang, refresh=True)
+            self.assertLessEqual(len(lines), 6)
+            text = '\n'.join(lines)
+            self.assertIn(prompt, text)
+            self.assertIn('orche watch --once', text)
+            self.assertNotIn('rrr', text)
+
+    def _watch_row(self, **changes):
+        row = dict(label='running', elapsed='04:32', model='5.6 sonnet', phase='impl',
+                   title='사용량 막대를 아주 길게 추가하는 작업 ' * 3, branch='main', target='cli.py',
+                   more=1, action='edit: cli.py', minutes_left=None)
+        row.update(changes)
+        return row
+
+    def test_watch_layout_widths_and_languages(self):
+        from liteorche import watch
+
+        rows = [self._watch_row(label='waiting', elapsed='02:10', model='6.3 astra',
+                                title='로그인 처리 수정', target='', more=0,
+                                action='needs permission: run command', request_id='toolu_' + 'r' * 60,
+                                worker_id='w' + 'a' * 24, attempt_id='b' * 24),
+                self._watch_row(title='사용량 막대 추가'),
+                self._watch_row(label='failed', phase='worker 1/3', minutes_left=28, branch='topic',
+                                model='a-very-long-model-name-indeed', worker='w' + 'c' * 24)]
+        for lang in ('ko', 'en'):
+            for columns in (40, 69, 70, 120):
+                with self.subTest(lang=lang, columns=columns):
+                    lines = watch.render(rows, columns, None, lang, refresh=True)
+                    for line in lines:
+                        self.assertLess(watch._width(line), columns, line)
+                    text = ''.join(line.strip() for line in lines)
+                    self.assertIn(rows[0]['request_id'], text)  # wrapped, never cut
+                    self.assertEqual(columns < 70, any(l.startswith('├ ') for l in lines))
+        counted = ' · '.join(watch.render(rows, 40, None, 'en')[1:3])
+        self.assertEqual(counted, 'WAITING 1 · RUNNING 1 · FAILED 1 · DONE 0')
+        wide = watch.render(rows[:2], 100, None, 'ko', refresh=True)
+        self.assertTrue(wide[0].startswith('Orche-lite 작업 현황  '))
+        self.assertTrue(wide[0].endswith(' · 2초마다 새로고침'))
+        self.assertEqual(wide[1], '대기 1 · 진행 1 · 실패 0 · 완료 0')
+        self.assertIn('!  02:10  대기  6.3 astra    (구현)  로그인 처리 수정', wide)
+        self.assertIn(' ' * 29 + '└ 명령 실행 허락을 기다리는 중', wide)
+        self.assertIn(' ' * 29 + '└ 파일 수정 중 · cli.py 외 1개', wide)
+        self.assertEqual(wide[-1], '보기 전용 · Ctrl+C로 종료')
+        narrow = watch.render(rows[1:2], 40, None, 'ko')
+        start = narrow.index('●  04:32  진행  5.6 sonnet  (구현)')
+        self.assertEqual(narrow[start + 1:start + 3], ['├ 사용량 막대 추가', '└ 파일 수정 중 · cli.py 외 1개'])
+        short = watch.render(rows[1:2] * 3, 100, 12, 'en')
+        self.assertNotIn('', short)
+        self.assertLessEqual(len(short), 12)
+        self.assertIn('… 1 more', watch.render(rows[1:2] * 3, 100, 8, 'en'))
+        ascii_out = Mock(encoding='ascii')
+        self.assertEqual('●└…'.translate(watch._symbols(ascii_out)), '*`~')
+
+    def test_watch_never_exceeds_the_height(self):
+        from liteorche import watch
+
+        approval = self._watch_row(label='waiting', target='', action='needs permission: run command',
+                                   worker_id='w' + 'a' * 24, attempt_id='b' * 32, request_id='r' * 60)
+        for rows in ([], [self._watch_row()] * 3, [approval, self._watch_row()]):
+            for lang in ('ko', 'en'):
+                for columns in (40, 100):
+                    for height in range(13):
+                        lines = watch.render(rows, columns, height, lang, refresh=True)
+                        self.assertLessEqual(len(lines), height, (len(rows), lang, columns))
+        self.assertGreater(len(watch.render([approval], 40, None)), 4)  # --once is unlimited
+
+    def test_watch_colors(self):
+        from liteorche import watch
+
+        rows = [self._watch_row(label=label, title='t') for label in
+                ('waiting', 'running', 'failed', 'done')]
+        text = '\n'.join(watch.render(rows, 100, None, 'en', color=True))
+        for code, word in ((33, 'WAITING'), (34, 'RUNNING'), (31, 'FAILED'), (32, 'DONE')):
+            self.assertIn('\x1b[%dm%s\x1b[0m' % (code, word), text)
+        situations = [line for line in text.splitlines() if '└' in line]
+        self.assertEqual(len(situations), 4)
+        for line in situations:
+            self.assertTrue(line.startswith('\x1b[2m') and line.endswith('\x1b[0m'), line)
+        self.assertNotIn('\x1b', '\n'.join(watch.render(rows, 100)))
+        tty = Mock(isatty=Mock(return_value=True))
+        with patch.dict(os.environ, NO_COLOR='1'):
+            self.assertFalse(watch._use_color(tty))
+
+    def test_usage_screen_order_and_wrapped_totals(self):
+        probes = [dict(name='x', provider='claude', status='ok', label=label, remaining_percent=80)
+                  for label in ('weekly', '5h')]
+        summary = {'total': {'runs': 3, 'input_tokens': 1500000, 'output_tokens': 2000,
+                             'cached_tokens': 5000000, 'cache_creation_tokens': 7000,
+                             'cost_usd': 12.5}}
+        lines = cli.usage_screen(summary, probes, 40, 'en')
+        self.assertTrue(lines[1].endswith('5h') and lines[2].endswith('weekly'), lines)
+        history = lines[lines.index('') + 1:]
+        self.assertGreater(len(history), 1)
+        for line in history:
+            self.assertLess(cli._width(line), 40, line)
+        self.assertEqual(' · '.join(line.strip() for line in history),
+                         'History: runs 3 · in 1.5M · out 2.0k · cached 5.0M · cache write 7.0k · $12.50')
+        narrow = cli.usage_screen(summary, probes, 24, 'ko', since_hours=24)
+        history = narrow[narrow.index('') + 1:]
+        self.assertEqual(history[:2], ['최근 24시간 기록:', '  실행 3 · 입력 1.5M'])
+        for line in history:
+            self.assertLess(cli._width(line), 24, line)
+
+    def test_watch_terminal_narrower_than_21_columns(self):
+        from liteorche import watch
+
+        approval = self._watch_row(label='waiting', target='', action='needs permission: run command',
+                                   worker_id='w' + 'a' * 24, attempt_id='b' * 32, request_id='r' * 60)
+        for columns in (1, 4, 8, 13, 20):
+            for height in (None, 0, 3, 6, 12):
+                lines = watch.render([approval, self._watch_row()], columns, height, 'ko', refresh=True)
+                for line in lines:
+                    self.assertLessEqual(watch._width(line), columns, line)
+        text = ''.join(line.strip() for line in watch.render([approval], 8, None, 'en'))
+        self.assertIn(approval['request_id'], text)  # wrapped, never cut
+
+    def test_usage_screen_and_unchanged_pipe(self):
+        import datetime
+
+        soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=9)
+        probes = [
+            dict(name='claude-local', provider='claude', status='ok', label='5h',
+                 remaining_percent=97, reset_at=soon.isoformat()),
+            dict(name='claude-local', provider='claude', status='ok', label='weekly',
+                 remaining_percent=9, reset_at=None),
+            dict(name='agy-local', provider='agy', status='ok', label='3p-weekly',
+                 remaining_percent=100, reset_at=soon.isoformat()),
+            dict(name='q', provider=None, status='error', error='exit code 1: private stderr')]
+        summary = {'total': {'runs': 3, 'input_tokens': 1500000, 'output_tokens': 2000,
+                             'cached_tokens': 5, 'cost_usd': 1.5}}
+        for lang in ('ko', 'en'):
+            for columns in (40, 69, 70, 120):
+                with self.subTest(lang=lang, columns=columns):
+                    lines = cli.usage_screen(summary, probes, columns, lang)
+                    for line in lines:
+                        self.assertLess(cli._width(line), columns, line)
+                    self.assertNotIn('private', '\n'.join(lines))
+        wide = cli.usage_screen(summary, probes, 100, 'ko')
+        day = '%d/%d %s' % (soon.astimezone().month, soon.astimezone().day,
+                            soon.astimezone().strftime('%H:%M'))
+        self.assertEqual(wide[:3], ['Claude', '├ ' + '█' * 19 + '░   97%  5시간 · ' + day + ' 초기화',
+                                    '└ ' + '█' * 2 + '░' * 18 + '    9%  주간'])
+        self.assertIn('Antigravity · Claude·GPT', wide)
+        self.assertIn('└ ' + '█' * 20 + '  100%  주간', wide)
+        self.assertIn('└ 확인 못 함 · exit code 1', wide)
+        narrow = cli.usage_screen(summary, probes, 40, 'en')
+        self.assertEqual(narrow[1], '├ ' + '█' * 10 + '   97%  5h · ' + day)
+        self.assertIn('Antigravity · Claude & GPT', narrow)
+        colored = '\n'.join(cli.usage_screen(summary, probes, 100, 'en', color=True))
+        self.assertIn('\x1b[32m', colored)
+        self.assertIn('\x1b[31m', colored)
+        with patch.object(cli.usage, 'load_and_run_usage_probes', return_value=probes[-1:]), \
+                patch.object(cli.usage, 'read_codex_local_quota') as codex:
+            self.assertEqual(self.invoke('usage', '--lang', 'ko'),
+                             'q ERROR: exit code 1\nledger: runs=0\n')
+            codex.assert_not_called()
 
     def test_cleanup_without_run_id_skips_live_workers(self):
         import datetime

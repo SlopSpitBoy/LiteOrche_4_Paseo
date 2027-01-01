@@ -489,6 +489,8 @@ class ParallelRun:
             raise
         except (wt.WorktreeError, ProfileError, OSError, ValueError,
                 KeyError, TypeError) as exc:
+            from . import bug_report
+            bug_report.remember_step_failure(self, exc)
             msg = str(exc)
             self._step_errors[sid] = msg
             row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
@@ -635,6 +637,8 @@ class ParallelRun:
             store = orch.recover(self.run_id, row, **self._rt_kwargs())
             state = orch.current(store, row)
         except (OSError, ValueError, KeyError) as exc:
+            from . import bug_report
+            bug_report.remember_step_failure(self, exc)
             msg = str(exc)
             self._step_errors[sid] = msg
             row.update(status="FAILED", error=self.scrub(msg, reason=True)[:300])
@@ -772,6 +776,7 @@ class ParallelRun:
         return True
 
     def execute(self, timeout=None, *, out=None, emit=None):
+        self._step_cause = None
         wt = orch._require_worktrees()
         rows = self.state['steps']
         previous = (self.state.get('prediction') or {}).get('worktrees', {})
@@ -1432,7 +1437,9 @@ class _WorktreeStep(orch.Run):
             elif not timeout:
                 row['status'] = 'FAILED'
             row['error'] = parent._redact_verify_text(step, message, mask_trailing=True)[:300]
+            from . import bug_report
             with parent._state_lock:
+                bug_report.remember_step_failure(parent, exc)
                 parent._step_errors[self.sid] = row['error']
                 self.save()
             return 124 if timeout else 1

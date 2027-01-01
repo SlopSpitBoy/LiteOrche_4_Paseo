@@ -13,17 +13,21 @@ from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 from . import api, detach, hooks, model_scan, orchestration as engine, pi_wake, profiles, runtime as rt, steer, usage
+from . import bug_report
 from .api import build_ask_prompt, parse_iso_utc
 from .wizard_text import CHANGE_LABELS, CHANGED_PI, DONE_PI, SCREENS, manual_prompt, render_briefing, render_screen
 from .git_checks import GitError
 from .supervisor import cancel_worker, wait_worker
-from .watch import WAITING_EXPIRE_SECONDS, _supervisor_dead, _time, watch
+from .watch import (NARROW_COLUMNS, WAITING_EXPIRE_SECONDS, _clean, _fit, _paint, _supervisor_dead,
+                    _symbols, _time, _use_color,
+                    _width, watch)
 from .platform_compat import ReadDenied, acquire_lock, atomic_write_json, readable_exists, read_utf8, resolve_safe_executable
 
 
@@ -839,7 +843,150 @@ def cmd_profiles(args):
 
 def cmd_usage(args):
     summary = usage.summarize_usage(rt.runtime_root(), args.since_hours)
-    print(format_usage(summary, usage.load_and_run_usage_probes()))
+    probes = usage.load_and_run_usage_probes()
+    if not sys.stdout.isatty():
+        print(format_usage(summary, probes))
+        return
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    columns = shutil.get_terminal_size((100, 24)).columns or 100
+    lines = usage_screen(summary, _with_codex_resets(probes), max(21, columns),
+                         args.lang or _wizard_language(), since_hours=args.since_hours,
+                         color=_use_color(sys.stdout))
+    symbols = _symbols(sys.stdout)
+    print('\n'.join(line.translate(symbols) for line in lines))
+
+
+def _with_codex_resets(probes):
+    """For the screen only: show a Codex limit whose reset time has passed as full."""
+    if any(p.get('provider') == 'codex' and p.get('name') != 'codex-local' and p.get('status') == 'ok'
+           and p.get('remaining_percent') is not None for p in probes):
+        return probes  # a user probe replaces the built-in reading
+    try:
+        estimated = usage.read_codex_local_quota(estimate_reset=True)
+    except Exception:
+        return probes
+    if not estimated:
+        return probes
+    names = [p.get('name') for p in probes]
+    at = next((names.index(name) for name in ('codex-local', 'claude-local', 'agy-local', 'grok-local')
+               if name in names), len(names))
+    rest = [p for p in probes if p.get('name') != 'codex-local']
+    return rest[:at] + estimated + rest[at:]
+
+
+_USAGE_WORDS = {
+    'ko': {'5h': '5시간', 'weekly': '주간', 'monthly': '월간', 'current': '현재',
+           'reset': '%s 초기화', 'days': '월화수목금토일', 'failed': '확인 못 함',
+           'unknown': '남은 양 알 수 없음', 'none': '한도 정보 없음',
+           'history': '누적 기록', 'recent': '최근 %g시간 기록', 'empty': '없음',
+           'runs': '실행 %s', 'in': '입력 %s', 'out': '출력 %s', 'cached': '캐시 %s',
+           'cache_write': '캐시 저장 %s',
+           'errors': {'timeout': '시간 초과', 'invalid credentials': '로그인 정보 오류',
+                      'invalid response': '응답 오류', 'request failed': '요청 실패',
+                      'keychain unavailable': '키체인을 열 수 없음',
+                      'response too large': '응답이 너무 큼'}},
+    'en': {'5h': '5h', 'weekly': 'weekly', 'monthly': 'monthly', 'current': 'current',
+           'reset': 'resets %s', 'days': ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'),
+           'failed': 'Could not check', 'unknown': 'Amount left unknown', 'none': 'No quota data',
+           'history': 'History', 'recent': 'Last %gh', 'empty': 'none',
+           'runs': 'runs %s', 'in': 'in %s', 'out': 'out %s', 'cached': 'cached %s',
+           'cache_write': 'cache write %s', 'errors': {}},
+}
+
+
+def _reset_text(value, words, narrow):
+    reset = usage._parse_ts(value)
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        local = reset.astimezone()
+        text = local.strftime('%H:%M')
+        if local.date() != now.astimezone().date():
+            day = ('%d/%d' % (local.month, local.day) if reset - now >= datetime.timedelta(days=7)
+                   else words['days'][local.weekday()])
+            text = day + ' ' + text
+    except (AttributeError, OverflowError, OSError, ValueError):
+        text = _clean(value)[:40]
+    return text if narrow else words['reset'] % text
+
+
+def _short_count(value):
+    for size, unit in ((10 ** 9, 'B'), (10 ** 6, 'M'), (10 ** 3, 'k')):
+        if value >= size:
+            return '%.1f%s' % (value / size, unit)
+    return str(value)
+
+
+def usage_screen(summary, probes, columns, lang, *, since_hours=None, color=False):
+    """Quota bars and one ledger line for a terminal; pipes keep ``format_usage``."""
+    words = _USAGE_WORDS[lang]
+    width, narrow = columns - 1, columns < NARROW_COLUMNS
+    cells = 10 if narrow else 20
+    groups = {}
+    for probe in probes:
+        provider = _clean(probe.get('provider') or probe.get('name') or '?')
+        window = _clean(probe.get('label') or '')
+        title = {'codex': 'Codex', 'claude': 'Claude'}.get(provider, provider)
+        if provider == 'agy':
+            title = 'Antigravity'
+            for prefix, name in (('gemini', 'Gemini'),
+                                 ('3p', 'Claude·GPT' if lang == 'ko' else 'Claude & GPT')):
+                if window.lower().startswith(prefix + '-'):
+                    title, window = 'Antigravity · ' + name, window[len(prefix) + 1:]
+                    break
+        weekly = window == 'weekly'
+        if window in ('5h', 'weekly', 'monthly', 'current'):
+            window = words[window]
+        left, tone, meter = probe.get('remaining_percent'), None, ''
+        if probe.get('status') != 'ok':
+            # A probe's stderr may hold anything, so only its exit code is shown.
+            reason = _clean(str(probe.get('error')).split(':')[0])[:80]
+            parts = [words['failed'], words['errors'].get(reason, reason), window]
+        elif type(left) not in (int, float) or not math.isfinite(left):
+            parts = [words['unknown'], window]
+        else:
+            left = max(0, min(100, left))
+            filled = int(left * cells / 100 + 0.5)
+            meter = '█' * filled + '░' * (cells - filled) + '  %3d%%' % int(left)
+            tone = 'red' if left <= 10 else 'yellow' if left <= 50 else 'green'
+            reset = probe.get('reset_at')
+            parts = [window, _reset_text(reset, words, narrow) if reset and left < 100 else '']
+        detail = ' · '.join(part for part in parts if part)
+        groups.setdefault(title, []).append(
+            (weekly, meter + '  ' + detail if meter else detail, meter, tone))
+
+    lines = []
+    for title, rows in groups.items():
+        lines.extend(([''] if lines else []) + [_fit(title, width)])
+        rows.sort(key=lambda row: row[0])  # stable: only weekly moves down
+        for index, (_, body, meter, tone) in enumerate(rows):
+            line = _fit(('└ ' if index + 1 == len(rows) else '├ ') + body, width).rstrip()
+            if color and tone:
+                line = line.replace(meter, _paint(meter, tone), 1)
+            lines.append(line)
+    if not lines:
+        lines.append(_fit(words['none'], width))
+
+    total = summary.get('total') or {}
+    parts = [words[key] % _short_count(total[field]) for key, field in (
+        ('runs', 'runs'), ('in', 'input_tokens'), ('out', 'output_tokens'),
+        ('cached', 'cached_tokens'), ('cache_write', 'cache_creation_tokens'))
+        if total.get(field) is not None]
+    if total.get('cost_usd') is not None:
+        parts.append('$%.2f' % total['cost_usd'])
+    title = words['history'] if since_hours is None else words['recent'] % since_hours
+    parts = parts if total.get('runs') else [words['empty']]
+    history = title + ':'
+    lines.append('')
+    for index, part in enumerate(parts):
+        joined = history + (' · ' if index else ' ') + part
+        if _width(joined) > width:  # wrap, never cut a total
+            lines.append(_fit(history, width))
+            history = '  ' + part
+        else:
+            history = joined
+    lines.append(_fit(history, width))
+    return lines
 
 
 def format_usage(summary, probes):
@@ -1519,15 +1666,21 @@ def _pre_dispatch(args):
 
 
 def _dispatch(args):
-    _pre_dispatch(args)
-    as_json = getattr(args, 'json', False)
-    func = args.json_func if as_json else args.func
-    if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
-        if args.detach:
-            func = detach.json_detach if as_json else detach.cmd_detach
-        else:
-            func = detach.owned(func)
-    return invoke(args, func)
+    try:
+        _pre_dispatch(args)
+        as_json = getattr(args, 'json', False)
+        func = args.json_func if as_json else args.func
+        if args.cmd in detach.COMMANDS and not getattr(args, 'dry_run', False):
+            if args.detach:
+                func = detach.json_detach if as_json else detach.cmd_detach
+            else:
+                func = detach.owned(func)
+        return invoke(args, func)
+    except (Exception, SystemExit) as exc:
+        # A SystemExit's JSON message is built from the recorder, not the hint.
+        stderr = sys.stderr
+        bug_report.record(exc, args, stderr.stream if isinstance(stderr, _Recorder) else stderr)
+        raise
 
 
 def main(argv=None):
@@ -1614,7 +1767,14 @@ def main(argv=None):
     add_json(guard, cmd_hooks)
     p_usage = sub.add_parser('usage')
     p_usage.add_argument('--since-hours', type=float)
+    p_usage.add_argument('--lang', choices=('ko', 'en'))
     p_usage.set_defaults(func=cmd_usage)
+    report = sub.add_parser('bug-report', allow_abbrev=False, help='Preview a public bug report')
+    report.add_argument('report_id', nargs='?', metavar='ID')
+    report.add_argument('--send', metavar='ID')
+    report.add_argument('--hash', metavar='H')
+    report.add_argument('--lang', choices=('ko', 'en'))
+    report.set_defaults(func=bug_report.command)
 
     approve = sub.add_parser('approve')
     approve.add_argument('agent_id')
@@ -1659,7 +1819,9 @@ def main(argv=None):
     p_watch.add_argument('-1', '--once', action='store_true', help='Print one snapshot and exit')
     p_watch.add_argument('-a', '--all', dest='show_all', action='store_true',
                          help='Show archived, stale and expired workers')
-    p_watch.set_defaults(func=lambda args: watch(args.once, show_all=args.show_all))
+    p_watch.add_argument('--lang', choices=('ko', 'en'))
+    p_watch.set_defaults(func=lambda args: watch(args.once, show_all=args.show_all,
+                                                 lang=args.lang or _wizard_language()))
 
     launch = sub.add_parser("launch")
     for name in ("run-id", "title", "provider"):

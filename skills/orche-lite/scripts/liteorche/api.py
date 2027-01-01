@@ -529,6 +529,12 @@ def wait(worker_id, timeout=540, *, waiter=wait_worker, home=None, env=None,
     return result
 
 
+def _question_title(question, env):
+    """First line of a question, for the ``watch`` screen only."""
+    text = _redact(question, _secrets(os.environ, env or {}))
+    return next((line.strip() for line in text.splitlines() if line.strip()), '')[:80]
+
+
 def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=None,
         timeout=180, env=None, home=None, waiter=wait_worker, redact_output=True, max_usage=None):
     if args:
@@ -553,7 +559,8 @@ def ask(question=None, provider=None, *args, run_id=None, thinking=None, cwd=Non
         row = {}
         guard = engine.launch_guard(home=home, env=env, max_usage=max_usage)
         guard(provider, cwd)
-        spec = dict(cmd='ask', provider=provider, thinking=thinking, cwd=cwd, read_only=True)
+        spec = dict(cmd='ask', provider=provider, thinking=thinking, cwd=cwd, read_only=True,
+                    phase='ask', step_title=_question_title(question, worker_env))
         dispatch_opts = {}
         if home is not None:
             dispatch_opts['home'] = home
@@ -871,12 +878,13 @@ def _scrub_output(run_obj, redact_output):
 
 
 def _raise_run_failure(command, rc, result, run_obj, secrets):
+    cause = getattr(run_obj, '_step_cause', None)
     detail = result.get('error') or '%s exited with %s' % (command, rc)
     status = result.get('status')
     pending = any(step.get('pending') for step in result.get('steps', ()))
     if status != 'needs_input' and not (status == 'limit' and pending):
         raw = engine.RunError(detail, code=rc)
-        raise _redact_error(_api_error(raw, result), secrets)
+        raise _redact_error(_api_error(raw, result), secrets) from cause
     # Same distinction as wait: a request already answered or closed is not waiting.
     code = 'waiting_for_approval'
     if not pending:
@@ -893,7 +901,7 @@ def _raise_run_failure(command, rc, result, run_obj, secrets):
             if submitted:
                 break
     error_type = ApprovalRequiredError if code == 'waiting_for_approval' else LiteOrcheError
-    raise _redact_error(error_type(detail, code=code, exit_code=rc, result=result), secrets)
+    raise _redact_error(error_type(detail, code=code, exit_code=rc, result=result), secrets) from cause
 
 
 def _phase_worker_attempt(row, role):

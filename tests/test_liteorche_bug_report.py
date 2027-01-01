@@ -1,0 +1,318 @@
+"""Exercise public report boundaries without running gh or contacting GitHub."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.parse import unquote_plus
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+try:
+    from liteorche import api, bug_report as reports, cli, detach, orchestration as orch, profiles
+    from liteorche.providers.base import Capabilities, Event
+finally:
+    sys.path.pop(0)
+
+PRIVATE = 'PRIVATE_MARKER'
+BLOCKED = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+           'GH_HOST', 'GH_REPO')
+
+
+class Stream(StringIO):
+    def reconfigure(self, **kwargs):
+        pass
+
+
+class BugReportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix=PRIVATE)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.records = self.root / 'crashes' / 'recent.json'
+        self.login = 'test-account'
+        self.posts = []
+        self.outcome = reports.ISSUES + '/42\n'
+        self.exe = str(self.root / 'gh')
+        self.start(patch.dict(os.environ, LITEORCHE_HOME=str(self.root),
+                              **dict.fromkeys(BLOCKED, PRIVATE)))
+        self.start(patch.object(cli, '_wizard_language', return_value='en'))
+        self.resolve = self.start(patch.object(reports, 'resolve_safe_executable', return_value=self.exe))
+        self.run_gh = self.start(patch.object(subprocess, 'run', side_effect=self.fake_gh))
+
+    def start(self, mock):
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def fake_gh(self, argv, **kwargs):
+        self.assertEqual(argv[0], self.exe)
+        self.assertFalse(kwargs['shell'])
+        self.assertGreater(kwargs['timeout'], 0)
+        self.assertFalse(set(BLOCKED).intersection(k.upper() for k in kwargs['env']))
+        if argv[1:3] == ['auth', 'status']:
+            self.assertIn('github.com', argv)
+            self.assertIsNone(kwargs['input'])
+            account = dict(host='github.com', active=True, state='success', login=self.login, token=PRIVATE)
+            output = json.dumps({'hosts': {'github.com': [account]}})
+        else:
+            self.assertEqual(argv[1:5], ['issue', 'create', '--repo', 'github.com/SlopSpitBoy/Orche-lite'])
+            self.assertEqual(argv[-2:], ['--body-file', '-'])
+            self.assertEqual(self.rows()[0]['state'], 'unknown')
+            self.posts.append((argv[argv.index('--title') + 1], kwargs['input']))
+            output = self.outcome
+            if isinstance(output, Exception):
+                raise output
+        return subprocess.CompletedProcess(argv, 0, stdout=output.encode())
+
+    def rows(self):
+        return json.loads(self.records.read_text(encoding='utf-8'))
+
+    def invoke(self, *args, rc=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(args)
+        self.assertEqual(code, rc, err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def crash(self):
+        # Spoof a real module and filename, but not a shipped function.
+        namespace = {'__name__': 'liteorche.cli'}
+        exec(compile(f'def {PRIVATE}(*a, **kw): raise KeyError("{PRIVATE}_message")',
+                     cli.__file__, 'exec'), namespace)
+        prompt = self.root / 'question.txt'
+        prompt.write_text(PRIVATE + '_prompt', encoding='utf-8')
+        with patch.object(api, 'ask', namespace[PRIVATE]):
+            out, err = self.invoke('ask', PRIVATE + '_provider', '@' + str(prompt),
+                                   '--run-id', PRIVATE + '_argument', '--json', rc=2)
+        self.assertEqual(json.loads(out)['error'], {'code': 'invalid_request',
+                                                   'message': repr(PRIVATE + '_message')})
+        self.assertIn('ask: ' + repr(PRIVATE + '_message'), err)
+        self.assertEqual(err.count('orche bug-report'), 1)
+        return re.search('orche bug-report ([a-f0-9]{12})', err)[1]
+
+    def preview(self, report_id):
+        text, err = self.invoke('bug-report', report_id)
+        self.assertFalse(err)
+        self.assertNotIn(PRIVATE, unquote_plus(text))
+        return text, re.search(r'Hash: ([0-9a-f]{64})', text)[1]
+
+    def test_exact_preview_and_single_send(self):
+        rid = self.crash()
+        self.run_gh.assert_not_called()
+        row, = self.rows()
+        self.assertNotIn(PRIVATE, self.records.read_text(encoding='utf-8'))
+        self.assertEqual(row['provider'], 'generic')
+        self.assertIn('cli.ask_worker', row['frames'])
+        text, digest = self.preview(rid)
+        self.assertIn(reports.REPO, text)
+        self.assertIn(self.login, text)
+        self.assertRegex(text, r'Title: \[bug\] KeyError in ask \([0-9a-f]{12}\)')
+        title, body = text.split('Title: ')[1].split('\nHash:')[0].split('\nBody:\n')
+        self.assertFalse(self.posts)
+        send = ('bug-report', '--send', rid, '--hash')
+        self.invoke(*send, 'wrong', rc=2)
+        self.records.write_text(json.dumps([dict(row, provider='codex')]), encoding='utf-8')
+        self.invoke(*send, digest, rc=2)
+        self.records.write_text(json.dumps([row]), encoding='utf-8')
+        self.login = 'another-account'
+        self.invoke(*send, digest, rc=2)
+        self.assertFalse(self.posts)
+        self.login = 'test-account'
+        self.invoke(*send, digest, '--lang', 'ko')
+        self.invoke(*send, digest, rc=1)
+        self.assertEqual(self.posts, [(title, body.encode('utf-8'))])
+        self.assertEqual(self.rows()[0]['state'], 'sent')
+        self.assertNotIn(PRIVATE, self.records.read_text(encoding='utf-8'))
+
+    def test_absent_or_uncertain_login_uses_prefilled_url(self):
+        rid = self.crash()
+        self.resolve.side_effect = FileNotFoundError(PRIVATE)
+        text, digest = self.preview(rid)
+        self.assertIn(reports.ISSUES + '/new?', text)
+        self.assertIn('Exception: KeyError', unquote_plus(text.split('/new?')[1]))
+        self.resolve.side_effect = None
+        for extension in ('.CMD', '.bat'):
+            self.resolve.return_value = self.exe + extension
+            self.assertIn('/new?', self.preview(rid)[0])
+        self.run_gh.assert_not_called()
+        self.resolve.return_value = self.exe
+        self.login = None
+        out, _ = self.invoke('bug-report', '--send', rid, '--hash', digest, rc=1)
+        self.assertIn('/new?', out)
+        self.assertNotIn(PRIVATE, unquote_plus(out))
+        self.run_gh.side_effect = subprocess.CalledProcessError(1, PRIVATE)
+        self.assertIn('/new?', self.preview(rid)[0])
+        self.assertFalse(self.posts)
+
+    def test_ambiguous_send_is_never_retried(self):
+        for outcome in (subprocess.TimeoutExpired(PRIVATE, 15), 'unexpected ' + PRIVATE):
+            rid = self.crash()
+            _, digest = self.preview(rid)
+            self.outcome = outcome
+            before = len(self.posts)
+            for _ in range(2):
+                text, _ = self.invoke('bug-report', '--send', rid, '--hash', digest, rc=1)
+                self.assertIn('Do not retry', text)
+                self.assertNotIn(PRIVATE, text)
+                self.assertNotIn('/new?', text)
+            self.assertEqual(len(self.posts), before + 1)
+
+    def test_no_record_retention_and_untrusted_files(self):
+        out, _ = self.invoke('bug-report')
+        self.assertIn('Python:', out)
+        self.assertIn('/new?', out)
+        self.run_gh.assert_not_called()
+        ids = [self.crash() for _ in range(4)]
+        self.assertEqual([r['id'] for r in self.rows()], ids[:0:-1])
+        out, _ = self.invoke('bug-report', '--lang', 'ko')
+        self.assertIn('게시 계정:', out)
+        self.assertIn(ids[-1], out)
+        for frame in ('cli.' + PRIVATE, PRIVATE + '.main'):
+            row = self.rows()[0]
+            row['frames'] = [frame]
+            self.records.write_text(json.dumps([row]), encoding='utf-8')
+            out, _ = self.invoke('bug-report', ids[-1])
+            self.assertNotIn(PRIVATE, unquote_plus(out))
+            self.assertNotIn('Exception:', out)
+
+    @staticmethod
+    def wrapped_failure(*args, **kwargs):
+        try:
+            raise AttributeError(PRIVATE)
+        except AttributeError as exc:
+            raise api.LiteOrcheError('original', exit_code=7) from exc
+
+    def test_system_exit_context_and_cycle(self):
+        for cmd in ('run', 'run-parallel'):
+            err = StringIO()
+            with patch.object(api, cmd.replace('-', '_'), self.wrapped_failure), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as raised:
+                    cli.main([cmd, 'plan', str(self.root / 'state'), '-n'])
+            self.assertEqual(raised.exception.code, 7)
+            self.assertIn(cmd + ': original\n', err.getvalue())
+            self.assertIn('orche bug-report', err.getvalue())
+            self.assertEqual(self.rows()[0]['error'], 'AttributeError')
+        loop = api.LiteOrcheError(PRIVATE)
+        loop.__cause__ = loop
+        self.assertIsNone(reports.record(loop, SimpleNamespace(cmd='run')))
+
+    def step_plan(self, failures, *, parallel=False, review=False):
+        self.start(patch.object(tempfile, 'gettempdir', return_value=str(self.root)))
+        self.start(patch.object(orch, 'start_warnings', return_value=[]))
+        self.start(patch.object(orch, '_usage_checker', return_value=lambda step: (None, [])))
+        self.start(patch.object(orch, 'snapshot', return_value={}))
+        self.start(patch.object(orch, 'dispatch', side_effect=failures))
+        if parallel:
+            self.start(patch.object(orch, 'in_git_repo', return_value=True))
+            self.start(patch.object(orch, 'git_root', return_value=str(self.root)))
+            self.start(patch.object(orch, 'git_head', return_value='a' * 40))
+            self.start(patch.object(orch.ParallelRun, '_ensure_worktree', side_effect=lambda wt, sid, *_:
+                                   dict(path=str(self.root), step_id=sid, branch=sid, base_sha='a' * 40)))
+            self.start(patch.object(orch.worktrees, 'predict_conflicts', return_value={'worktrees': {}}))
+        steps = [dict(step_id='s' + str(i), title=PRIVATE, provider='fake', brief=PRIVATE + '_prompt',
+                      allow=[], read_only=True, review=review, review_provider='fake')
+                 for i in range(len(failures))]
+        plan = self.root / 'plan.json'
+        plan.write_text(json.dumps(dict(cwd=str(self.root), steps=steps)), encoding='utf-8')
+        return str(plan), str(self.root / 'state')
+
+    def assert_step_report(self, text, command, error):
+        row, = self.rows()
+        self.assertEqual((row['command'], row['error']), (command, error))
+        self.assertNotIn(PRIVATE, self.records.read_text(encoding='utf-8'))
+        self.assertEqual(text.count('orche bug-report'), 1)
+        self.assertIn('orche bug-report ' + row['id'], text)
+
+    def test_run_step_failure_and_resume(self):
+        plan, state = self.step_plan([KeyError(PRIVATE + '_message')])
+        out, err = self.invoke('run', plan, state, '--json', rc=1)
+        data = json.loads(out)
+        self.assertEqual(data['error']['code'], 'run_error')
+        self.assertEqual(data['result']['steps'][0]['status'], 'FAILED')
+        self.assertNotIn('bug-report', out)
+        self.assert_step_report(err, 'run', 'KeyError')
+        before = self.rows()
+        _, err = self.invoke('run', plan, state, '--json', rc=1)
+        self.assertNotIn('bug-report', err)
+        self.assertEqual(self.rows(), before)
+
+    def test_detached_step_failure(self):
+        plan, state = self.step_plan([TypeError(PRIVATE + '_message')])
+        job = dict(command='run', launch_id='test', log=str(self.root / 'log'),
+                   args=dict(plan=plan, state=state, run_id=None, notify_agent=None))
+        with redirect_stdout(Stream()) as out, redirect_stderr(Stream()) as err:
+            self.assertEqual(detach.child([json.dumps(job)]), 1)
+        self.assertNotIn('bug-report', out.getvalue() + err.getvalue())
+        text, _ = self.invoke('status', state)
+        self.assert_step_report(text, 'run', 'TypeError')
+
+    def test_parallel_first_internal_step_failure(self):
+        files = self.step_plan([ValueError('ordinary'), TypeError(PRIVATE), KeyError(PRIVATE)],
+                               parallel=True)
+        out, err = self.invoke('run-parallel', *files, '--json', rc=1)
+        self.assertEqual([s['status'] for s in json.loads(out)['result']['steps']], ['FAILED'] * 3)
+        self.assert_step_report(err, 'run-parallel', 'TypeError')
+
+    def test_reviewed_parallel_step_failure(self):
+        files = self.step_plan([AttributeError(PRIVATE)], parallel=True, review=True)
+        _, err = self.invoke('run-parallel', *files, '--json', rc=1)
+        self.assert_step_report(err, 'run-parallel', 'AttributeError')
+
+    def test_ordinary_step_failure_has_no_hint(self):
+        files = self.step_plan([orch.RunError('worker failed')])
+        out, err = self.invoke('run', *files, '--json', rc=1)
+        self.assertEqual(json.loads(out)['error'], {'code': 'run_error', 'message': 'worker failed'})
+        self.assertNotIn('bug-report', err)
+        self.assertFalse(self.records.exists())
+
+    def test_detached_failure_visible_in_text_only(self):
+        state = self.root / 'state'
+        job = dict(command='run', launch_id='test', log=str(self.root / 'log'),
+                   args=dict(plan='plan', state=str(state), run_id=None, notify_agent=None))
+        with patch.object(api, 'run', self.wrapped_failure), redirect_stdout(Stream()), redirect_stderr(Stream()):
+            self.assertEqual(detach.child([json.dumps(job)]), 7)
+        rid = self.rows()[0]['id']
+        text, _ = self.invoke('status', str(state))
+        self.assertIn('orche bug-report ' + rid, text)
+        self.assertNotIn(rid, self.invoke('status', str(state), '--json')[0])
+        with patch.object(api, 'run', side_effect=IndexError(PRIVATE)), \
+                redirect_stdout(Stream()), redirect_stderr(Stream()):
+            self.assertEqual(detach.child([json.dumps(job)]), 1)
+        self.assertEqual(self.rows()[0]['error'], 'IndexError')
+        self.assertNotIn(PRIVATE, self.records.read_text(encoding='utf-8'))
+
+    def test_input_validation_and_expected_failures_have_no_hint(self):
+        spec = self.root / 'bad.json'
+        spec.write_text('{}', encoding='utf-8')
+        for args in (('run-batch', str(spec), str(self.root / 'state')),
+                     ('run', str(spec), str(self.root / 'state'), '-n')):
+            err = StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit):
+                cli.main(args)
+            self.assertNotIn('bug-report', err.getvalue())
+        for exc in (PermissionError(PRIVATE), ValueError(PRIVATE), profiles.ProfileError(PRIVATE),
+                    api.WorkerFailedError(PRIVATE), api.ApiTimeoutError(PRIVATE)):
+            with patch.object(api, 'ask', side_effect=exc):
+                _, err = self.invoke('ask', 'codex', 'prompt', rc=api.classify_error(exc)[0])
+            self.assertNotIn('bug-report', err)
+        for func in (lambda *_: Event('ERROR', None), lambda *_: Capabilities(supports_resume=1),
+                     lambda *_: profiles.resolve_profile('bad', profiles={'bad': {'args': 7}})):
+            with patch.object(api, 'inspect', func):
+                _, err = self.invoke('inspect', 'w', '--json', rc=2)
+            self.assertNotIn('bug-report', err)
+        self.assertFalse(self.records.exists())
+
+    def test_record_failure_preserves_error(self):
+        with patch.object(reports, 'atomic_write_json', side_effect=OSError(PRIVATE)), \
+                patch.object(api, 'ask', side_effect=KeyError('original')):
+            out, err = self.invoke('ask', 'codex', 'prompt', rc=2)
+        self.assertEqual((out, err), ('', "ask: 'original'\n"))
+        self.assertFalse(self.records.exists())

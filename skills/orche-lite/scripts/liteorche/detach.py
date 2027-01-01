@@ -27,7 +27,7 @@ from types import SimpleNamespace
 if __name__ == '__main__':  # started by path, like the worker supervisor
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from liteorche import api, orchestration as engine, runtime as rt, steer, wake  # noqa: E402
+from liteorche import api, bug_report, orchestration as engine, runtime as rt, steer, wake  # noqa: E402
 from liteorche import watch as worker_watch  # noqa: E402
 from liteorche.git_checks import git, git_root, in_git_repo  # noqa: E402
 from liteorche.platform_compat import (  # noqa: E402
@@ -363,11 +363,15 @@ def child(argv):
                 'run-batch': engine.cmd_run_batch}[command]
         try:
             code = func(args) or 0
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
-        except BaseException:
-            traceback.print_exc()
-            code = 1
+        except BaseException as exc:
+            if isinstance(exc, SystemExit):
+                code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+            else:
+                traceback.print_exc()
+                code = 1
+            report_id = bug_report.record(exc, args)
+            if report_id:
+                record['report_id'] = report_id
         sys.stdout.flush()
         atomic_write_json(record_path(state), dict(
             record, status=_outcome(state, code), exit_code=code, finished_at=time.time()))
@@ -497,6 +501,8 @@ def snapshot(state, redact=False):
         result['next'] = 'Inspect the files, then rerun the same command and state.'
     if redact:
         result = _redacted(result, record.get('plan'), rows)
+    elif isinstance(record.get('report_id'), str) and bug_report.ID.fullmatch(record['report_id']):
+        result['report_id'] = record['report_id']
     return result
 
 
@@ -653,6 +659,8 @@ def format_status(result):
         lines.append(engine.FAILED_NEXT)
     if result['log']:
         lines.append('LOG: ' + result['log'])
+    if result.get('report_id'):
+        lines.append(bug_report.hint(result['report_id']))
     return '\n'.join(lines)  # never cut: each request line already points to its full text
 
 
@@ -692,6 +700,8 @@ def format_overview(data):
             done = sum(step['status'] == 'DONE' for step in steps)
             lines.append(line('STATUS: ' + run['status'], run['command'] or '-',
                               f'{done}/{len(steps)}', run['state_path']))
+            if run.get('report_id'):
+                lines.append(bug_report.hint(run['report_id']))
     if data['workers']:
         lines.append('WORKERS (active/waiting/recent):')
         for worker in data['workers']:

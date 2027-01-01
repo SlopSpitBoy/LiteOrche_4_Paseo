@@ -65,6 +65,8 @@ Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lit
 ## Short CLI forms
 
 - `orche status` shows recent detached runs and visible workers. Use `orche status STATE -w 270` for one run, or `orche watch -1` for one worker snapshot (`-a` to include hidden workers).
+- `orche bug-report [ID] [--lang ko|en]` previews a public issue for the latest or specified internal error. Only the last three reports are kept locally: versions, command, built-in provider or `generic`, exception type and package call names. No messages, paths, prompts, code or arguments.
+- Show the whole preview and stop. Only after explicit approval of that account and content, run `orche bug-report --send ID --hash H` once. Neither `Finish:` nor `bypass` authorizes posting. Without a verified GitHub CLI login, use the prefilled link for manual review. If the outcome is unclear, check the issue list; never retry.
 - `orche run PLAN -d` and `orche parallel PLAN -d` start immediately in the background (`-n` previews when `--confirm` is used). `orche batch SPEC -d` starts a background batch. Without `STATE`, the CLI reports a temporary state path; reuse that path to resume the same run.
 - `orche ask PROFILE "Question?"` and `orche debate PROFILE1,PROFILE2 "Question?"` generate a run ID when omitted. `orche steer STATE -m "New direction"` accepts inline text. After the user approves a pending request, `orche approve WORKER allow` uses its attempt and request IDs.
 - `orche merge STATE` and `orche clean STATE` preview changes. Long flags and existing `--json` forms still work.
@@ -79,6 +81,7 @@ Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lit
   - Codex: local session telemetry. Claude: read-only from local Claude login (sent only to Anthropic, never stored).
   - Antigravity (`agy`): built-in via `agy usage --json`. Grok (`grok`): built-in via local login or environment credentials.
   - Other providers: user-global `usage_probes` (a working Codex or Claude probe replaces the built-in reading).
+- **`orche usage` screen:** in a terminal, bars show the amount left (`NO_COLOR` turns color off); piped output is plain text. A Codex limit whose reset time has passed shows as 100% on screen only; quota checks never use that guess.
 - **Checks, `limit` stops & resume:**
   - `ask`, `debate` and `run-batch` check each provider before launch (`--max-usage PERCENT` or batch `max_usage` requires fresh data; without it, missing data alone does not block).
   - `run` and `run-parallel` check before each step, review, re-review, fix, child turn and child worker, stopping at block limits or `max_usage` (which also stops on missing fresh data).
