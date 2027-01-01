@@ -27,6 +27,7 @@ try:
     from .runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                           RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                           WAITING_INPUT, WorkerStore)
+    from .providers.codex import command_succeeded as codex_command_succeeded, sandbox_service_unavailable
     from .profiles import resolve_profile
     from .usage import record_usage
     from . import steer
@@ -38,6 +39,7 @@ except ImportError:  # pragma: no cover - direct script execution
     from liteorche.runtime import (ADAPTERS, make_adapter, CANCELLED, COMPLETED, CRASHED, FAILED, RETRY_WITH_APPROVAL,
                                    RUNNING, STARTING, TERMINAL_STATES, WAITING_PERMISSION,
                                    WAITING_INPUT, WorkerStore)
+    from liteorche.providers.codex import command_succeeded as codex_command_succeeded, sandbox_service_unavailable
     from liteorche.profiles import resolve_profile
     from liteorche.usage import record_usage
     from liteorche import steer
@@ -231,6 +233,9 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
 
         shared = {'session_id': None, 'last_message': None, 'usage': None, 'stderr': [],
                   'non_json': [], 'last_error': None}
+        is_codex = state['provider'] == 'codex'
+        sandbox_unavailable = threading.Event()
+        command_succeeded = threading.Event()
         shared_lock = threading.Lock()
         event_lock = threading.Lock()
         perm_queue = queue.Queue()
@@ -289,7 +294,12 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                         raw_data = event_dict['data']
                         data = append_event(event_dict) or {}
                         etype = event_dict.get('type')
+                        if is_codex and etype == 'TOOL_CALL' and codex_command_succeeded(raw_data):
+                            command_succeeded.set()
                         if etype == 'ERROR' and data.get('message'):
+                            if is_codex and (raw_data.get('reason') == 'codex_sandbox_unavailable'
+                                             or sandbox_service_unavailable(raw_data.get('message'))):
+                                sandbox_unavailable.set()
                             with shared_lock:
                                 shared['last_error'] = str(data['message'])
                         if etype == 'SESSION_STARTED':
@@ -336,6 +346,8 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         def read_stderr():
             try:
                 for raw in proc.stderr:
+                    if is_codex and sandbox_service_unavailable(raw):
+                        sandbox_unavailable.set()
                     with shared_lock:
                         shared['stderr'].append(raw.rstrip('\r\n'))
                         if len(shared['stderr']) > 50:
@@ -570,7 +582,10 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
         # So is an error result printed while stopping: the interrupt is decisive.
         # A successful result means the work finished before the stop took effect.
         finished = completed.is_set() and not completion.get('is_error')
-        if interrupted and not finished:
+        sandbox_failure = sandbox_unavailable.is_set() and not command_succeeded.is_set()
+        if sandbox_failure:
+            final_status = FAILED
+        elif interrupted and not finished:
             final_status = CANCELLED
             state['steer_request_id'] = interrupted
         elif not read_only and (retry_with_approval or completion.get('permission_denials')):
@@ -606,6 +621,10 @@ def run_supervisor(store, adapter, cmd, prompt, cwd, attempt_id, usage_root=None
                 state['stderr_tail'] = tail
             summary = next((line for line in reversed(output.splitlines()) if line.strip()),
                            None) or _redact(last_error or '', error_secrets)
+            if sandbox_failure:
+                summary = ('Codex Windows sandbox service is unavailable, so file reads failed. '
+                           'Read-only permissions were not loosened. Repair or update Codex, or '
+                           'assign claude/pi to read-only roles (agy is best-effort).')
             state['error'] = ' '.join(summary.split())[:300]
         final = persist()
 

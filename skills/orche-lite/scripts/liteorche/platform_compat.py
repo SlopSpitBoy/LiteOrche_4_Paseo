@@ -188,6 +188,8 @@ def clean_env(overrides=None, *, base=None, case_insensitive=None):
     env = {key: value for key, value in env.items()
            if key.upper() not in (PI_WAKE_ENV, 'LITEORCHE_WORKER')}
     env['LITEORCHE_WORKER'] = '1'
+    if not any(key.upper() == 'PYTHONIOENCODING' for key in env):
+        env['PYTHONIOENCODING'] = 'utf-8'
     if not any(key.upper() == 'PYTHONDONTWRITEBYTECODE' for key in env):
         env['PYTHONDONTWRITEBYTECODE'] = '1'
     return env

@@ -154,7 +154,13 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         self.assertIn('orche ask PROVIDER/MODEL -q "@FILE"', ask)
         self.assertIn('`provider/model` verbatim from `Candidates`', ask)
         self.assertIn("exclusively through `orche` CLI workers, not the host CLI's built-in subagents", readme)
+        self.assertLessEqual(len(skill.splitlines()), 90)
+        for doc in (ref, readme):
+            self.assertIn('ChatGPT desktop app', doc)
+            self.assertIn('enter `/hooks` once', doc)
         for doc in (skill, ref, readme):
+            self.assertIn('HINT: Guard hooks: ask with orche setup 4-8', doc)
+            self.assertIn('`orche setup 4-8` before briefing', doc)
             self.assertNotRegex(doc, r'(?i)(?:/(?:Users|home)/|[a-z]:\\Users\\)[\w.-]+')
             self.assertNotRegex(doc, r'[^\x00-\x7f]+\s+\([A-Z][a-z]+ \d+\.\d+\)')
 

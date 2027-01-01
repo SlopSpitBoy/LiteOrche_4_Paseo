@@ -330,7 +330,7 @@ class InstallerTests(IsolatedHome):
         notices = message.splitlines()[-2:]
         for lang, line in zip(('ko', 'en'), notices):
             self.assertTrue(line.startswith(f'NOTICE: ({lang}) '))
-            for text in ('Codex', 'orche-lite', 'Paseo', 'codex', '/hooks'):
+            for text in ('Codex', 'orche-lite', 'ChatGPT', 'codex', '/hooks'):
                 self.assertIn(text, line)
         self.assertIn('run codex in a terminal and enter /hooks once', notices[-1])
         self.assertIn('approve', message)
@@ -355,7 +355,14 @@ class InstallerTests(IsolatedHome):
         installed = path.read_bytes()
         self.invoke('hooks', 'remove', '--harness', 'codex', '--dry-run')
         self.assertEqual(path.read_bytes(), installed)
-        self.assertIn('codex: installed', self.invoke('hooks', 'status'))
+        for state in ('installed', 'outdated'):
+            with patch.object(hooks, 'status', return_value=state):
+                args = ('hooks', 'status', '--harness', 'codex')
+                text = self.invoke(*args)
+                self.assertIn('codex: ' + state, text)
+                self.assertIn('ChatGPT desktop app', text)
+                self.assertIn('`codex` -> `/hooks`', text)
+                self.assertEqual(json.loads(self.invoke(*args, '--json'))['result'], {'codex': state})
         self.invoke('hooks', 'remove', '--harness', 'codex')
         self.assertEqual(hooks.status('codex'), 'missing')
 
@@ -363,7 +370,7 @@ class InstallerTests(IsolatedHome):
         self.home.mkdir()
         config = {'permissions': 'ask', 'profiles': {'claude': {'provider': 'claude'}}}
         (self.home / 'profiles.json').write_text(json.dumps(config), encoding='utf-8')
-        command = 'orche hooks install --harness claude'
+        command = 'orche setup 4-8'
         with patch.object(cli, 'detect_cli', side_effect=lambda name: name == 'claude'):
             doctor = self.invoke('doctor')
             self.assertIn('Guard hooks:', doctor)

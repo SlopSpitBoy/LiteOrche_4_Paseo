@@ -286,7 +286,8 @@ def _branch(cwd):
     try:
         git = resolve_safe_executable('git', cwd=cwd)
         result = subprocess.run([git, '-C', cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
-                                env=clean_env(), capture_output=True, text=True, timeout=0.5)
+                                env=clean_env(), capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', timeout=0.5)
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

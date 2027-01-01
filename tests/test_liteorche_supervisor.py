@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'orche-lite' / 'scripts'))
 from liteorche.platform_compat import acquire_lock, detached_popen_kwargs
+from liteorche.providers.codex import CodexAdapter
 from liteorche.runtime import prepare_launch
 from liteorche.supervisor import _redact, main, process_start_time
 from liteorche.providers.base import Capabilities, Event, ProviderAdapter
@@ -865,6 +866,39 @@ class FailureOutputTests(unittest.TestCase):
     def _run(self, code, adapter):
         return run_supervisor(self.store, adapter, [sys.executable, '-c', code], None,
                               str(self.root), 'a1', poll_interval=0.02)
+
+    sandbox_error = ('CodexSandboxService: App runtime provisioning service is unavailable; '
+                     'refusing helper fallback')
+
+    def _codex_run(self, stderr_only=False, recovered=False):
+        def command(code, text):
+            return json.dumps({'type': 'item.completed', 'item': {
+                'type': 'command_execution', 'exit_code': code, 'output': text}})
+
+        lines = [] if stderr_only else [command(1, self.sandbox_error)]
+        if recovered:
+            lines.append(command(0, 'read succeeded'))
+        lines.append(json.dumps({'type': 'turn.completed'}))
+        stderr = self.sandbox_error + '\nother warning' if stderr_only else ''
+        code = f'import sys; print({chr(10).join(lines)!r}); print({stderr!r}, file=sys.stderr)'
+        return run_supervisor(self.store, CodexAdapter(), [sys.executable, '-c', code], None,
+                              str(self.root), 'a1', poll_interval=0.02, read_only=True)
+
+    def test_codex_service_failure_overrides_zero_exit(self):
+        state = self._codex_run()
+        self.assertEqual((state['returncode'], state['status']), (0, FAILED))
+        for phrase in ('Windows sandbox service', 'file reads failed', 'not loosened',
+                       'Repair or update Codex', 'claude/pi', 'agy is best-effort'):
+            self.assertIn(phrase, state['error'])
+
+    def test_codex_service_recovery_is_not_failure(self):
+        self.assertEqual(self._codex_run(recovered=True)['status'], COMPLETED)
+
+    def test_codex_service_stderr_takes_priority_over_last_warning(self):
+        state = self._codex_run(stderr_only=True)
+        self.assertEqual(state['status'], FAILED)
+        self.assertIn('Windows sandbox service', state['error'])
+        self.assertTrue(state['stderr_tail'].endswith('other warning'))
 
     def test_stderr_is_saved_with_inherited_env_secret_hidden(self):
         secret = 'inherited-secret-value'

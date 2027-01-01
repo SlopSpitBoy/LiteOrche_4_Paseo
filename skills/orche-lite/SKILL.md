@@ -20,8 +20,9 @@ Use `orche` or the installed `python3 <skill dir>/scripts/orche_helper.py` (Wind
 - For the next answer, submit only the user's actual text once via `orche setup --answer TEXT`. Never pick a screen or answer for them. Use `--lang ko` or `--lang en` if clear.
 - Setup alone needs no plan. For requested [settings changes](reference.md#change-settings), use the matching setup mode; restart only on explicit request. Never substitute `init` or `set`.
 - On `UNRESOLVED:`, hide the block, follow [Setup](reference.md#setup) proposal rules once, then output the resulting screen verbatim and STOP. Never confirm for the user.
-- **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. For guard hooks, copy the matching-language `NOTICE:` line verbatim without omission or paraphrase. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
-- After setup completion resume a paused task on the next user turn with fresh settings. Handle Pi wake hints per [Pi steering](reference.md#pi-steering) and optional guard HINTs per [Guard hooks](reference.md#guard-hooks).
+- **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. For direct `orche hooks install`, copy the matching-language `NOTICE:` line verbatim without omission or paraphrase. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.
+- After setup completion resume a paused task on the next user turn with fresh settings. Handle Pi wake hints per [Pi steering](reference.md#pi-steering).
+- If `orche profiles` shows `HINT: Guard hooks: ask with orche setup 4-8`, run `orche setup 4-8` before briefing, output stdout verbatim and STOP. Resume on the next user turn.
 
 ### 1. Settings & usage
 

@@ -294,6 +294,17 @@ class GitErrorTests(RefactorTestBase):
 
 
 class EnvMergeTests(RefactorTestBase):
+    def test_clean_env_defaults_only_python_stdio_to_utf8(self):
+        env = pc.clean_env(base={})
+        self.assertEqual(env['PYTHONIOENCODING'], 'utf-8')
+        self.assertNotIn('PYTHONUTF8', env)
+        for value in ('cp949', ''):
+            env = pc.clean_env({'PYTHONIOENCODING': value}, base={})
+            self.assertEqual(env['PYTHONIOENCODING'], value)
+        env = pc.clean_env(base={'PythonIOEncoding': 'cp949'}, case_insensitive=True)
+        self.assertNotIn('PYTHONIOENCODING', env)
+        self.assertEqual(env['PythonIOEncoding'], 'cp949')
+
     def test_clean_env_defaults_bytecode_setting_only_when_absent(self):
         key = 'PYTHONDONTWRITEBYTECODE'
         self.assertEqual(pc.clean_env(base={})[key], '1')

@@ -14,6 +14,18 @@ _APPROVAL_METHODS = (
 _DENIALS = ('Command denied by sandbox', 'Rejected("approval request failed")')
 
 
+def sandbox_service_unavailable(text):
+    return (isinstance(text, str) and
+            'app runtime provisioning service is unavailable; refusing helper fallback' in text.lower())
+
+
+def command_succeeded(item):
+    if item.get('type') != 'command_execution' or item.get('status') in ('failed', 'declined'):
+        return False
+    code = item.get('exit_code')
+    return code == 0 or (code is None and item.get('status') == 'completed')
+
+
 class CodexAdapter(ProviderAdapter):
     name = 'codex'
 
@@ -77,7 +89,10 @@ class CodexAdapter(ProviderAdapter):
                 events = [Event('TOOL_CALL', item)]
                 output = item.get('aggregated_output') or item.get('output') or ''
                 failed = item.get('status') in ('failed', 'declined') or item.get('exit_code') not in (None, 0)
-                if failed and isinstance(output, str) and any(marker in output for marker in _DENIALS):
+                if failed and sandbox_service_unavailable(output):
+                    events.append(Event('ERROR', {'reason': 'codex_sandbox_unavailable',
+                                                  'message': 'Codex Windows sandbox service is unavailable.'}))
+                elif failed and isinstance(output, str) and any(marker in output for marker in _DENIALS):
                     events.append(Event('PERMISSION_REQUEST', {
                         'approval_scope': 'sandbox', 'sandbox_denial': True,
                         'command': item.get('command'), 'request_id': item.get('id'),

@@ -64,6 +64,14 @@ class CodexTests(unittest.TestCase):
                 'aggregated_output': output, 'status': 'failed' if code else 'completed'}
         return self.adapter.parse_line(json.dumps({'type': 'item.completed', 'item': item}))
 
+    def test_service_outage_is_not_an_approval_request(self):
+        output = ('Command denied by sandbox: CodexSandboxService: APP RUNTIME '
+                  'PROVISIONING SERVICE IS UNAVAILABLE; REFUSING HELPER FALLBACK')
+        tool, error = self.command_events(output, 1)
+        self.assertEqual((tool.type, error.type), ('TOOL_CALL', 'ERROR'))
+        self.assertEqual(error.data['reason'], 'codex_sandbox_unavailable')
+        self.assertEqual([e.type for e in self.command_events(output, 0)], ['TOOL_CALL'])
+
     def test_sandbox_denial(self):
         for marker in ('Command denied by sandbox', 'Rejected("approval request failed")'):
             with self.subTest(marker=marker):

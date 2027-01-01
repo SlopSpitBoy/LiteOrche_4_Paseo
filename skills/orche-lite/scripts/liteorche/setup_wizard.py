@@ -8,19 +8,20 @@ from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
-from . import cli, model_scan, pi_wake, profiles
+from . import cli, hooks, model_scan, pi_wake, profiles
 from .platform_compat import acquire_lock, atomic_write_json, readable_exists, read_utf8
-from .wizard_text import manual_prompt
+from .wizard_text import CODEX_APPROVAL, GUARD_RESULTS, guard_screen, manual_prompt
 
 
 ROLES = {f'4-{i}': role for i, role in enumerate(profiles.ROLE_NAMES, 1)}
 OPTIONS = {'1': ('permissions', ('bypass', 'auto', 'ask')),
            '2': ('parallel', ('auto', 'prefer', 'ask', 'off')),
            '5/6': ('briefing', ('show', 'confirm', 'off')),
-           '4-7': ('wake', ('install', 'skip'))}
+           '4-7': ('wake', ('install', 'skip')),
+           '4-8': ('guard', ('install', 'skip'))}
 CHANGES = ('1', '2', '3', 'change-4', '5/6', 'welcome')
 MODES = ('auto', 'restart', 'cancel', 'help', 'change', 'change-worker', 'change-reviewer',
-         'change-4', '1', '2', '3', *ROLES, '4-7', '5/6')
+         'change-4', '1', '2', '3', *ROLES, '4-7', '4-8', '5/6')
 PENDING = 'setup-pending.json'
 
 
@@ -197,6 +198,8 @@ def _screen(state):
         lines.extend('- `' + p.replace(':', ': ', 1) + '`' for p in proposal['picks'])
         lines.extend(('1. 이대로 선택', '2. 다시 선택') if lang == 'ko' else ('1. Use these', '2. Choose again'))
         return '\n'.join(lines) + '\n'
+    if step == '4-8':
+        return guard_screen(lang, state['guard_targets'])
     single = not state['full'] and len(state.get('selected', [])) <= 1
     text = cli.fixed_screen(step, lang, single and (step in OPTIONS or step in ROLES or step == '3'))
     if step not in ROLES:
@@ -312,7 +315,7 @@ def _advance(state, answer):
             return
         state['full'] = True
         queue[:] = (['0'] if len(_tools()) <= 1 else []) + ['1']
-        queue.extend(['2', '3', *ROLES, 'pi', '5/6'])
+        queue.extend(['2', '3', *ROLES, 'pi', 'hooks', '5/6'])
         return
     if step == '0':
         if answer not in ('1', '2'):
@@ -327,7 +330,7 @@ def _advance(state, answer):
         key, choices = OPTIONS[step]
         if answer not in map(str, range(1, len(choices) + 1)):
             return
-        target = state if key in ('permissions', 'wake') else state['settings']
+        target = state if key in ('permissions', 'wake', 'guard') else state['settings']
         target[key] = choices[int(answer) - 1]
     elif step == '3':
         counts = _counts(answer)
@@ -374,6 +377,18 @@ def _finish(state):
             roster = {name: {'provider': name} for name in profiles.AUTH_HINTS if name in available}
     installed = cli.save_choices(settings, roles, permission, wake, initial_profiles=roster)
     cli.ensure_orche_command()
+    if 'guard' in state:
+        skip = state['guard'] == 'skip'
+        profiles.set_guard_hooks_skip(profiles.default_home() / profiles.GLOBAL_FILENAME, skip)
+        results = state['guard_results'] = {}
+        if not skip:
+            for name in state['guard_targets']:
+                try:
+                    results[name] = hooks.manage(name, 'install', result_only=True)
+                except (OSError, ValueError):
+                    results[name] = 'failed'
+        if not state['full']:
+            return _guard_result(state, '')
     if state['full']:
         state['saved_pi_installed'] = installed
         return _complete(state)
@@ -387,10 +402,28 @@ def _finish(state):
     return cli.change_result(state['lang'], settings, roles, permission, installed)
 
 
+def _guard_result(state, text):
+    if 'guard_results' not in state:
+        return text
+    lang, results = state['lang'], state['guard_results']
+    labels = GUARD_RESULTS[lang]
+    title = '보호 훅' if lang == 'ko' else 'Guard hooks'
+    if text:
+        text += '\n'
+    if state['guard'] == 'skip':
+        return text + labels['skip'] + '\n'
+    text += f'**{title}**\n'
+    for name, result in results.items():
+        text += f'- {name}: {labels[result]}\n'
+    if results.get('codex') in ('installed', 'updated'):
+        text += '\n' + CODEX_APPROVAL[lang]
+    return text
+
+
 def _complete(state):
     with redirect_stdout(io.StringIO()):
         cli.prepare_workflow()
-    return cli.fixed_screen('done', state['lang'], installed=state['saved_pi_installed'])
+    return _guard_result(state, cli.fixed_screen('done', state['lang'], installed=state['saved_pi_installed']))
 
 
 def _turn(mode, lang, answer, path, propose=None):
@@ -461,6 +494,16 @@ def _turn(mode, lang, answer, path, propose=None):
                 queue.insert(0, '4-7')
             if status == 'outdated':
                 state['wake'] = 'install'
+    if queue and queue[0] in ('hooks', '4-8') and 'guard_targets' not in state:
+        explicit = queue[0] == '4-8'
+        targets = hooks.eligible_harnesses(cli.detect_cli) if explicit or not profiles.guard_hooks_skipped() else []
+        if targets:
+            state['guard_targets'] = targets
+            queue[0] = '4-8'
+        elif explicit:
+            return guard_screen(lang, [])
+        else:
+            queue.pop(0)
     if not queue:
         try:
             text = _finish(state)

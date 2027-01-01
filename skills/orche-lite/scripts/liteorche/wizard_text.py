@@ -395,6 +395,37 @@ def manual_prompt(lang):
     return _MODEL_CHOICES[0 if lang == 'ko' else 1].splitlines()[1].partition('. ')[2]
 
 
+def guard_screen(lang, targets):
+    names = ', '.join(targets)
+    if lang == 'ko':
+        if not names:
+            return '설치하거나 업데이트할 보호 훅이 없습니다.\n'
+        return ('**[설정 마법사 4-8 — 보호 훅]**\n\n'
+                'Orche-lite 밖에서 실수로 작업을 위임하지 않도록 보호 훅을 설치하거나 업데이트할까요?\n'
+                f'대상: {names}\n\n1. 설치 (추천)\n2. 건너뛰기\n')
+    if not names:
+        return 'No guard hooks to install or update.\n'
+    return ('**[Setup wizard 4-8 — Guard hooks]**\n\n'
+            'Install or update guard hooks to prevent accidental delegation outside Orche-lite?\n'
+            f'Targets: {names}\n\n1. Install (recommended)\n2. Skip\n')
+
+
+GUARD_RESULTS = {
+    'ko': {'installed': '설치 완료', 'updated': '업데이트 완료', 'failed': '설치 실패',
+           'unchanged': '이미 설치됨', 'skip': '보호 훅 설치를 건너뛰었습니다.'},
+    'en': {'installed': 'installed', 'updated': 'updated', 'failed': 'installation failed',
+           'unchanged': 'already installed', 'skip': 'Guard hook installation skipped.'},
+}
+CODEX_APPROVAL = {
+    'ko': ('**Codex 보호 훅은 한 번 직접 승인해야 합니다.**\n'
+           'ChatGPT 데스크톱 앱 채팅창에서는 `/hooks`가 열리지 않습니다.\n'
+           '터미널(PowerShell 또는 macOS 터미널)에서 `codex`를 실행하고 `/hooks`를 한 번 입력해 승인하세요.\n'),
+    'en': ('**Codex guard hooks require one-time manual approval.**\n'
+           'The ChatGPT desktop app chat window cannot open `/hooks`.\n'
+           'Run `codex` in a terminal (PowerShell or macOS Terminal) and enter `/hooks` once to approve.\n'),
+}
+
+
 def render_screen(step, lang, single=False):
     """Return one fixed screen, optionally as a single-item change screen."""
     text = SCREENS[step][0 if lang == 'ko' else 1]

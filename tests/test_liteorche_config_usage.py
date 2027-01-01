@@ -978,6 +978,14 @@ class UsageProbeTests(unittest.TestCase):
             self.assertEqual(result[0]['status'], 'error')
             run.assert_not_called()
 
+    def test_probe_decodes_utf8_and_replaces_bad_bytes(self):
+        payload = b'{"provider":"claude","remaining_percent":50,"label":"' + '— →'.encode() + b'\xff"}'
+        code = f'import sys; sys.stdout.buffer.write({payload!r})'
+        with patch.object(usage_mod.subprocess, 'run', wraps=usage_mod.subprocess.run) as run:
+            result, = usage_mod.run_usage_probes([{'argv': [sys.executable, '-c', code]}])
+        self.assertEqual(run.call_args.kwargs['encoding'], 'utf-8')
+        self.assertEqual(result['label'], '— →\ufffd')
+
     def test_probe_success_parses_json(self):
         code = (
             "import json;"

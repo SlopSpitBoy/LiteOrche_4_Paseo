@@ -175,6 +175,10 @@ def detected_harnesses(detect_fn):
     return [name for name in HARNESSES if detect_fn(name)]
 
 
+def eligible_harnesses(detect_fn):
+    return [name for name in detected_harnesses(detect_fn) if status(name) in ('missing', 'outdated')]
+
+
 def _render(harness, doc, install):
     if harness == 'pi':
         return _with_header(SOURCE.read_bytes()) if install else None
@@ -221,7 +225,7 @@ def _write(path, old, new):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def manage(harness, action, dry_run=False):
+def manage(harness, action, dry_run=False, *, result_only=False):
     if action not in ('install', 'remove'):
         raise ValueError('Expected install or remove')
     path = target(harness)
@@ -235,12 +239,12 @@ def manage(harness, action, dry_run=False):
     if action == 'install' and harness == 'codex':
         note = (
             '\nNOTICE: (ko) Codex에서 /hooks를 실행해 새 orche-lite 훅을 승인하세요. '
-            'Codex 데스크톱 앱이나 Paseo에서 승인 창이 뜨지 않으면 터미널에서 codex를 실행하고 /hooks를 한 번 입력하세요.'
+            'ChatGPT 데스크톱 앱 채팅에서는 /hooks가 열리지 않습니다. 터미널에서 codex를 실행하고 /hooks를 한 번 입력하세요.'
             '\nNOTICE: (en) Run /hooks in Codex to approve the new orche-lite hooks. '
-            'If no approval popup appears in the Codex desktop app or Paseo, run codex in a terminal and enter /hooks once.'
+            'ChatGPT desktop app chat cannot open /hooks; run codex in a terminal and enter /hooks once.'
         )
     if action == 'install' and state == 'installed':
-        return f'{harness} guard hooks already installed: {path}' + note
+        return 'unchanged' if result_only else f'{harness} guard hooks already installed: {path}' + note
     new = _render(harness, doc, action == 'install')
     if action == 'install' and state == 'outdated':
         action = 'update'
@@ -248,4 +252,4 @@ def manage(harness, action, dry_run=False):
         return f'Would {action} {harness} guard hooks: {path}' + note
     _write(path, old, new)
     result = {'install': 'installed', 'update': 'updated', 'remove': 'removed'}[action]
-    return f'{harness} guard hooks {result}: {path}' + note
+    return result if result_only else f'{harness} guard hooks {result}: {path}' + note

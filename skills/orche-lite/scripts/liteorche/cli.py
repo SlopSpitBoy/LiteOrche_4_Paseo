@@ -738,6 +738,9 @@ def cmd_hooks(args):
     for name, value in result.items():
         line = f'{name}: {value}' if args.action == 'status' else value
         _emit_screen(line + '\n', None)
+    if args.action == 'status' and result.get('codex') in ('installed', 'outdated'):
+        print('Codex requires one-time approval in a terminal: `codex` -> `/hooks`. '
+              'The ChatGPT desktop app chat cannot open `/hooks`.')
 
 
 def cmd_doctor(args):
@@ -837,16 +840,8 @@ def cmd_profiles(args):
         elif state == 'outdated':
             print('HINT: Pi wake outdated: update without asking:',
                   detach.command_line('init', '--pi-wake', 'install'), 'then /reload')
-    if not profiles.guard_hooks_skipped():
-        commands = [f'orche hooks install --harness {name}' for name in hooks.detected_harnesses(detect_cli)
-                    if hooks.status(name) in ('missing', 'outdated')]
-        if commands:
-            _emit_screen(
-                'NOTICE: (ko) 실수로 Orche-lite 밖에서 작업을 위임하지 않도록 선택 사항인 보호 훅을 설치할까요?\n'
-                'NOTICE: (en) Install optional guard hooks to prevent accidental delegation outside Orche-lite?\n',
-                None,
-            )
-            print('HINT: Guard hooks:', '; '.join(commands), 'or orche hooks skip')
+    if not profiles.guard_hooks_skipped() and hooks.eligible_harnesses(detect_cli):
+        print('HINT: Guard hooks: ask with orche setup 4-8')
 
 
 def cmd_usage(args):
@@ -1543,6 +1538,12 @@ def _dispatch(args):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, OSError, ValueError):
+            pass
     parser = _Parser(description="Standalone Orche-lite coordinator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

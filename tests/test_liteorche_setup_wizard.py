@@ -34,6 +34,7 @@ class ChatSetupTests(unittest.TestCase):
         self.tools = set(self.catalog)
         self.mock(patch.dict(os.environ, LITEORCHE_HOME=str(self.home), PI_CODING_AGENT='',
                              PI_CODING_AGENT_DIR=str(self.root / 'pi'), LITEORCHE_WORKER=''))
+        self.mock(patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.root / 'claude'), CODEX_HOME=str(self.root / 'codex')))
         self.mock(patch.object(cli, 'detect_cli', side_effect=lambda name: name if name in self.tools else None))
         self.scan = self.mock(patch.object(cli, 'scan_cli_models', side_effect=lambda: self.catalog))
         self.ensure = self.mock(patch.object(cli, 'ensure_orche_command', return_value=True))
@@ -186,8 +187,11 @@ class ChatSetupTests(unittest.TestCase):
             self.assertEqual(self.start(lang='en'), text)
             self.assertFalse(self.config.exists())
             text = self.answer('1')
-        self.assertEqual(text, self.screen('5/6'))
-        self.assertEqual(self.answer('2'), self.screen('done'))
+        self.assertIn('대상: claude, codex', text)
+        self.assertEqual(self.answer('1'), self.screen('5/6'))
+        done = self.answer('2')
+        self.assertTrue(done.startswith(self.screen('done')))
+        self.assertIn('ChatGPT', done)
         self.assertFalse(self.pending.exists())
         self.assertTrue(Path('workflow/history').is_dir())
         self.assertEqual(set(self.doc()['roles']), set(profiles.ROLE_NAMES))
@@ -479,12 +483,59 @@ class ChatSetupTests(unittest.TestCase):
         self.start()
         for reply in ('Start', '3', '1', '1', *(['1'] * 6)):
             self.answer(reply)
+        self.answer('2')
         self.tools.clear()
         self.answer('1', code=2)
         self.assertFalse(self.config.exists())
         self.assertFalse(Path('workflow').exists())
         self.start('cancel')
         self.assertEqual(self.start(), self.screen('welcome'))
+
+    def test_guard_step_before_first_setup_starts_full_setup(self):
+        self.assertEqual(self.start('4-8'), self.screen('welcome'))
+        self.assertEqual(self.answer('Start'), self.screen('1'))
+        self.assertTrue(self.state()['full'])
+        self.assertFalse(self.config.exists())
+
+    def test_guard_skip_explicit_retry_and_no_targets(self):
+        self.existing()
+        self.assertIn('2. Skip', self.start('4-8', 'en'))
+        self.assertIn('skipped', self.answer('2'))
+        self.assertTrue(profiles.guard_hooks_skipped())
+        self.assertNotIn('Guard hooks:', self.call('profiles'))
+        self.assertIn('Targets: claude, codex', self.start('4-8', 'en'))
+        notice = self.answer('1').strip().split('\n\n')[-1].splitlines()
+        self.assertEqual(len(notice), 3)
+        self.assertIn('one-time manual approval', notice[0])
+        self.assertIn('ChatGPT desktop app', notice[1])
+        self.assertIn('`codex`', notice[2])
+        self.assertIn('`/hooks`', notice[2])
+        self.assertFalse(profiles.guard_hooks_skipped())
+        self.assertIn('No guard hooks', self.start('4-8', 'en'))
+        self.assertFalse(self.pending.exists())
+
+    def test_guard_modified_codex_excluded(self):
+        self.existing()
+        path = cli.hooks.target('codex')
+        path.parent.mkdir()
+        path.write_bytes(b'invalid')
+        self.assertNotIn('codex', self.start('4-8'))
+        result = self.answer('1')
+        self.assertIn('claude: 설치 완료', result)
+        self.assertNotIn('/hooks', result)
+        self.assertEqual(path.read_bytes(), b'invalid')
+
+    def test_guard_partial_failure_after_save(self):
+        self.start(lang='en')
+        for reply in ('Start', '3', '1', '1', *(['1'] * 6), '1'):
+            self.answer(reply)
+        cli.hooks.target('claude').parent.touch()
+        result = self.answer('1')
+        self.assertIn('claude: installation failed', result)
+        self.assertIn('codex: installed', result)
+        self.assertIn('/hooks', result)
+        self.assertEqual(self.doc()['settings']['briefing'], 'show')
+        self.assertEqual(self.doc()['permissions'], 'ask')
 
     def test_pi_change_failure_then_skip_one_write(self):
         self.existing()
@@ -524,12 +575,17 @@ class ChatSetupTests(unittest.TestCase):
         self.start()
         for reply in ('Start', '3', '1', '1', *(['1'] * 6), '1'):
             self.answer(reply)
+        self.answer('1')
         with patch.object(cli, 'prepare_workflow', side_effect=PermissionError('not writable')):
             self.answer('1', code=2)
         self.assertTrue(pi_wake.target().exists())
         self.assertTrue(self.pending.exists())
         with patch.object(cli, 'save_choices', side_effect=AssertionError('duplicate save')):
-            self.assertIn('/reload', self.start())
+            with patch.object(cli.hooks, 'manage', side_effect=AssertionError('duplicate install')):
+                result = self.start()
+            self.assertIn('/reload', result)
+            self.assertIn('codex: 설치 완료', result)
+            self.assertIn('/hooks', result)
         self.assertFalse(self.pending.exists())
         self.assertTrue(Path('workflow/history').is_dir())
 

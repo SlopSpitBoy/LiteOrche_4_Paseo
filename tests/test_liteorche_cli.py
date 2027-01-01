@@ -39,6 +39,25 @@ class CliTests(unittest.TestCase):
         self.mock(cli.rt, 'runtime_root', return_value=self.root)
         self.mock(cli.engine, 'file_lock')
 
+    def test_main_reconfigures_cp949_pipes(self):
+        with TextIOWrapper(BytesIO(), encoding='cp949') as out, \
+                TextIOWrapper(BytesIO(), encoding='cp949') as err, \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.main(['wizard', 'change', '--lang', 'ko']), 0)
+            for stream in (out, err):
+                self.assertEqual((stream.encoding, stream.errors), ('utf-8', 'replace'))
+                stream.write('— →')
+                stream.flush()
+                self.assertTrue(stream.buffer.getvalue().decode('utf-8').endswith('— →'))
+
+    def test_main_ignores_unavailable_reconfigure(self):
+        for error in (AttributeError, OSError, ValueError):
+            stream = Mock()
+            stream.reconfigure.side_effect = error
+            with redirect_stderr(stream), redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(['wizard', 'change', '--lang', 'en']), 0)
+            stream.reconfigure.assert_called_once_with(encoding='utf-8', errors='replace')
+
     def mock(self, module, name, **kwargs):
         target = patch.object(module, name, **kwargs)
         self.addCleanup(target.stop)
@@ -1130,12 +1149,8 @@ if name == 'codex': sys.exit(1)
         output = self.invoke('profiles')
         self.assertEqual(output.count('HINT:'), 2)
         self.assertIn('HINT: Pi wake missing', output)
-        guard_hint = ('HINT: Guard hooks: orche hooks install --harness codex; '
-                      'orche hooks install --harness agy; orche hooks install --harness pi or orche hooks skip')
-        self.assertEqual(output.splitlines()[-3:-1], [
-            'NOTICE: (ko) 실수로 Orche-lite 밖에서 작업을 위임하지 않도록 선택 사항인 보호 훅을 설치할까요?',
-            'NOTICE: (en) Install optional guard hooks to prevent accidental delegation outside Orche-lite?',
-        ])
+        guard_hint = 'HINT: Guard hooks: ask with orche setup 4-8'
+        self.assertNotIn('NOTICE:', output)
         self.assertEqual(output.splitlines()[-1], guard_hint)
         with TextIOWrapper(BytesIO(), encoding='cp1252') as stream, redirect_stdout(stream):
             self.assertEqual(cli.main(['profiles']), 0)
@@ -1564,6 +1579,8 @@ if name == 'codex': sys.exit(1)
             resolve.assert_called_once_with('git', cwd=str(self.root))
             git.assert_called_once()
             self.assertEqual(git.call_args.args[0][0], 'safe-git')
+            self.assertEqual(git.call_args.kwargs['encoding'], 'utf-8')
+            self.assertEqual(git.call_args.kwargs['errors'], 'replace')
             for key in ('GIT_DIR', 'GIT_WORK_TREE'):
                 self.assertNotIn(key, git.call_args.kwargs['env'])
 
