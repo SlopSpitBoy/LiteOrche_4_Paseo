@@ -135,6 +135,34 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         meta = (REPO / 'skills' / 'handoff-lite' / 'agents' / 'openai.yaml').read_text(encoding='utf-8')
         self.assertIn('allow_implicit_invocation: true', meta)
 
+    def test_handoff_close_reference_ships_with_skill(self):
+        folder = REPO / 'skills' / 'handoff-lite'
+        files = {p.relative_to(folder).as_posix() for p in folder.rglob('*')
+                 if p.is_file() and not p.name.startswith('.')}
+        self.assertEqual(files, {'SKILL.md', 'close.md', 'agents/openai.yaml'})
+        skill = (folder / 'SKILL.md').read_text(encoding='utf-8')
+        close = (folder / 'close.md').read_text(encoding='utf-8')
+        self.assertIn('[close.md](close.md)', skill)
+        self.assertIn('Never close automatically', skill)
+        self.assertIn('never assume `main`', close)
+        self.assertIn('**Never delete the branch folder.**', close)
+        self.assertIn('A close request is not Git approval', close)
+        approved = close.split('### Merge approved', 1)[1]
+        order = [approved.index(text) for text in (
+            '`git merge <target>`', 'History (always required)',
+            'If none covers this close, write a new record',
+            'merge the branch `BACKLOG.md`', 'merge the branch `DEAD_ENDS.md`',
+            'Reread each destination',
+            'Without a verified history record for this close, do not continue',
+            'delete `workflow/branches/<slug>/`', 'one approved closing commit',
+            '`git merge --ff-only <branch>`')]
+        self.assertEqual(order, sorted(order))
+        for doc in (skill, close):
+            self.assertNotRegex(doc, r'(?i)(?:/(?:Users|home)/|~/\.agents|[a-z]:\\Users\\)')
+        for name in ('SKILL.md', 'reference.md'):
+            doc = (REPO / 'skills' / 'orche-lite' / name).read_text(encoding='utf-8')
+            self.assertIn('except during an explicitly approved `handoff-lite` close', doc)
+
     def test_exclusive_worker_delegation_docs(self):
         folder = REPO / 'skills' / 'orche-lite'
         skill = (folder / 'SKILL.md').read_text(encoding='utf-8')

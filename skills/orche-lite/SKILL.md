@@ -29,7 +29,7 @@ On internal errors, show only the [report](reference.md#short-cli-forms) through
 
 - Read `Permissions:`, `Finish:`, `Parallel:`, `Briefing:`, `Fix cycles:`, `Debate rounds:` and all six role `Candidates` from that output. Never guess defaults or read credentials. Reuse permissions silently unless the user requests a change or full restart.
 - Run `orche usage`. Follow [Usage limits](reference.md#usage-limits): used = 100 − remaining. Block at 90% used (weekly 95% if reset within 24 h). `--max-usage` requires fresh data and replaces the limit up to 90; above 90, the normal 90%/95% limits still apply (pass `--max-usage` to `ask`/`debate`/`batch`, or set plan `max_usage` for `run`/`parallel`). Without it, missing data alone does not block.
-- Read root `workflow/DEAD_ENDS.md` if present. Read the active `PLAN.md` and `BOARD.md` under `workflow/` or, on a branch, `workflow/branches/<branch with / replaced by ->/`. Never edit root workflow files on a branch.
+- Read root `workflow/DEAD_ENDS.md` if present. Read the active `PLAN.md` and `BOARD.md` under `workflow/` or, on a branch, `workflow/branches/<branch with / replaced by ->/`. Never edit root workflow files on a branch, except during an explicitly approved `handoff-lite` close.
 - Check `git status --short`. Get approval before touching already-edited targets. Keep each tree's base SHA through fixes. Only the coordinator updates the board (≤20 lines) and investigation notes.
 
 ### 2. Pre-task briefing

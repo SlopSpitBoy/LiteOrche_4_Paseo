@@ -54,7 +54,7 @@ Use `orche setup MODE` with the same chat and exact-output rules as [Setup](#set
 - **Manual:** On request (`/handoff-lite`, `$handoff-lite`, “세션 정리해줘”, “핸드오프 해”, “Wrap up this session”), hand off immediately—even mid-task, after failure, while awaiting approval or after solo work. Snapshot by default; only explicit close, pause or cleanup requests authorize the manual closing procedure.
 - **Long context:** While work remains, long context or `HANDOFF_RECOMMENDED` means ask first between batches; if agreed, hand off immediately.
 - **Automatic:** Only the main coordinator, once after the entire orchestration succeeds with all required checks and reviews passing. Use the original orchestration ID from `Active: <run_id>` on the active board (on resume, recover the original ID from the task record if needed; never use a worker, retry or generated replacement ID). Skip if the exact standalone line `Completed: <run_id>` already exists; otherwise invoke `handoff-lite` with that ID and verify the saved line. Report unresolved IDs or write failures honestly. Never auto-trigger on ongoing, failed or approval-blocked work, workers, batches, reviews, retries, CLI exits, questions, solo tasks, setup, help or `--off`.
-- **Scope:** Record-only snapshot preserves plans, notes, workers and Git state. On branches write only to the branch workbench. If the skill is unavailable or recording fails, report the gap; never claim success.
+- **Scope:** Record-only snapshot preserves plans, notes, workers and Git state. On branches write only to the branch workbench, except during an explicitly approved `handoff-lite` close. If the skill is unavailable or recording fails, report the gap; never claim success.
 
 ## Plan format
 
