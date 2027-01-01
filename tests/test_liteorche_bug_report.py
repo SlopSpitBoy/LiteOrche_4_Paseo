@@ -84,7 +84,6 @@ class BugReportTests(unittest.TestCase):
 
     def assert_notice(self, text, *, ko=False):
         row = self.rows()[0]
-        title, body = reports._issue(row)
         command = 'orche bug-report ' + row['id']
         self.assertEqual(text.count('orche bug-report'), 1)
         before, separator, block = text.rpartition('\n\n')
@@ -93,14 +92,17 @@ class BugReportTests(unittest.TestCase):
         self.assertNotIn(self.login, block)
         if ko:
             self.assertEqual(block, 'orche 내부 오류입니다. 아직 아무것도 전송하지 않았습니다.\n'
-                             f'제목: {title}\n본문:\n{body}\n'
-                             'GitHub에 제보할까요? 올리기 전에 최종 내용을 먼저 보여드릴게요.\n---\n'
+                             f'해당 버그를 GitHub 이슈나 이메일({reports.EMAIL})로 보고해 주시면 개발에 도움이 됩니다. '
+                             '개인정보나 민감한 정보는 자동으로 제외되며, 보내기 전에 전문을 먼저 보여드리고 게시 허락을 받습니다.\n'
+                             '혹시 이슈 보고를 할 생각이 있으신가요?\n---\n'
                              'NEXT: (AI) 위의 "orche 내부 오류"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
                              f'동의하면 직접 실행: {command}\n')
         else:
             self.assertEqual(block, 'Internal orche error. Nothing has been sent.\n'
-                             f'Title: {title}\nBody:\n{body}\n'
-                             'Report this on GitHub? You will see the final version before anything is posted.\n---\n'
+                             f'Reporting this bug via GitHub issue or email ({reports.EMAIL}) helps development. '
+                             'Personal or sensitive data is excluded automatically, and you will see the full text '
+                             'for approval before anything is sent.\n'
+                             'Would you like to report this issue?\n---\n'
                              'NEXT: (AI) Show only the text from "Internal orche error" through the question verbatim and wait. '
                              f'If the user agrees, run this yourself: {command}\n')
         return before
@@ -200,14 +202,16 @@ sys.exit(cli.main(['status', 'PRIVATE_MARKER']))
         self.assertRegex(title, r'\[bug\] KeyError in ask \([0-9a-f]{12}\)')
         command = f'orche bug-report --send {rid} --hash {digest}'
         self.assertEqual(text, f'Public repository: {reports.REPO}\nPosting account: {self.login}\n'
-                         f'Title: {title}\nBody:\n{body}\nPost this publicly on GitHub using this account?\n---\n'
+                         f'Title: {title}\nBody:\n{body}\n'
+                         f'Send this publicly to GitHub as shown? (To send by email instead, copy the title and body above to {reports.EMAIL}.)\n---\n'
                          'NEXT: (AI) Show only the text from "Public repository" through the question verbatim and wait. '
-                         f'Run this yourself only if the user approves posting after seeing this preview: {command}\n')
+                         f'Run this yourself only if the user approves sending after seeing this preview: {command}\n')
         text, _ = self.invoke('bug-report', rid, '--lang', 'ko')
         self.assertEqual(text, f'공개 저장소: {reports.REPO}\n게시 계정: {self.login}\n'
-                         f'제목: {title}\n본문:\n{body}\n이 계정으로 위 내용을 GitHub에 공개할까요?\n---\n'
+                         f'제목: {title}\n본문:\n{body}\n'
+                         f'이대로 GitHub에 보내도 될까요? (이메일로 직접 보내시려면 위 제목과 본문을 {reports.EMAIL}으로 복사해 보내주세요.)\n---\n'
                          'NEXT: (AI) 위의 "공개 저장소"부터 질문까지만 그대로 보여주고 답을 기다리세요. '
-                         f'이 화면을 본 사용자가 올리라고 답한 뒤에만 직접 실행: {command}\n')
+                         f'이 화면을 본 사용자가 보내라고 답한 뒤에만 직접 실행: {command}\n')
         self.assertFalse(self.posts)
         send = ('bug-report', '--send', rid, '--hash')
         self.invoke(*send, 'wrong', rc=2)
