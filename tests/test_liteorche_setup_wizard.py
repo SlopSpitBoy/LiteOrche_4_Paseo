@@ -251,12 +251,12 @@ class ChatSetupTests(unittest.TestCase):
     def test_finish_standalone_and_change(self):
         self.existing()
         screen = self.start('1-2')
-        self.assertTrue(screen.startswith('**[설정 마법사 — 작업 마무리 방식]**'))
+        self.assertTrue(screen.startswith('**작업 마무리 방식**'))
         self.assertEqual(self.answer('5'), screen)
         self.assertIn('작업 마무리 방식: `commit`', self.answer('2'))
         self.assertEqual(self.doc()['settings']['finish'], 'commit')
         self.assertIn('6. Finish mode', self.start('change', 'en'))
-        self.assertTrue(self.answer('6').startswith('**[Setup wizard — Finish mode]**'))
+        self.assertTrue(self.answer('6').startswith('**Finish mode**'))
         self.assertIn('Finish mode: `local`', self.answer('1'))
         self.assertEqual(self.doc()['settings']['finish'], 'local')
         self.assertEqual(self.call('wizard', '1-2', '--single', '--lang', 'ko'), screen)
@@ -322,8 +322,8 @@ class ChatSetupTests(unittest.TestCase):
 
     @patch.object(wizard, '_agy_app_installed', return_value=True)
     def test_agy_guide_skip_and_cancel_before_permissions(self, app):
-        for lang, title in [('ko', '**준비: Antigravity CLI (`agy`) 설치 안내**'),
-                            ('en', '**Preparation: install Antigravity CLI (`agy`)**')]:
+        for lang, title in [('ko', '**준비 · Antigravity CLI (`agy`) 설치 안내**'),
+                            ('en', '**Preparation · Install Antigravity CLI (`agy`)**')]:
             for confirm in (False, True):
                 self.start('restart', lang)
                 self.assertIn(title, self.answer('Start'))
@@ -407,7 +407,7 @@ class ChatSetupTests(unittest.TestCase):
         self.assertIn(cli.install_command('codex'), self.error)
         self.tools.add('codex')
         self.catalog['codex'] = 'logged_out'
-        self.assertIn('Preparation: sign in to Codex CLI', self.start())
+        self.assertIn('Preparation · Sign in to Codex CLI', self.start())
         self.answer('1', code=2)
         self.assertIn('orche login codex', self.error)
         self.catalog['codex'] = ['model']

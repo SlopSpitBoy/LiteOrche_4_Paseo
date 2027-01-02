@@ -305,7 +305,7 @@ class CliTests(unittest.TestCase):
         self.invoke('wizard', 'change', '--lang', 'ko', '--item', 'x', code=2)
         self.assertEqual(
             self.invoke('wizard', '5/6', '--lang', 'ko'),
-            '**5/6 작업 전 브리핑**\n\n'
+            '**6/7 작업 전 브리핑**\n\n'
             '작업을 시작하기 전에 계획을 요약해서 보여드릴까요?\n\n'
             '1. 보여주고 바로 시작 (추천)\n'
             '2. 보여주고 확인받은 뒤 시작\n'
@@ -331,7 +331,7 @@ class CliTests(unittest.TestCase):
             '번호(1, 2, 3)로 답해 주세요.\n')
         self.assertEqual(
             self.invoke('wizard', '5/6', '--lang', 'en'),
-            '**5/6 Pre-task briefing**\n\n'
+            '**6/7 Pre-task briefing**\n\n'
             'Would you like to see a summary of the plan before starting the task?\n\n'
             '1. Show it and start right away (recommended)\n'
             '2. Show it and start after my confirmation\n'
@@ -363,7 +363,7 @@ class CliTests(unittest.TestCase):
         self.mock(cli, 'scan_cli_models', return_value={
             'claude': ['opus'], 'pi': ['small'], 'agy': ['model-1']})
         base = (
-            '**6/6 사용법 안내**\n\n'
+            '**7/7 사용법 안내**\n\n'
             '**설정이 끝났습니다.**\n\n'
             '**시작하기**\n'
             '새 대화에서 `/orche-lite`를 한 번 입력한 뒤 평소처럼 말하면 됩니다. (Codex는 `$orche-lite`)\n'
@@ -382,14 +382,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             self.invoke('wizard', 'done', '--lang', 'ko', '--pi-installed'),
             base + '\nPi 스티어링을 켜려면 `/reload`를 입력하거나 새 세션을 열어 주세요.\n')
-        help_text = base.replace('**6/6 사용법 안내**', '**사용법 안내**', 1).replace(
+        help_text = base.replace('**7/7 사용법 안내**', '**사용법 안내**', 1).replace(
             '**설정이 끝났습니다.**\n\n', '', 1)
         self.assertEqual(self.invoke('wizard', 'help', '--lang', 'ko'), help_text)
         self.assertEqual(
             self.invoke('wizard', 'help', '--lang', 'ko', '--pi-installed'),
             help_text + '\nPi 스티어링을 켜려면 `/reload`를 입력하거나 새 세션을 열어 주세요.\n')
         done_en = self.invoke('wizard', 'done', '--lang', 'en')
-        prefix = '**6/6 Quick Guide**\n\n**Setup is complete.**\n\n'
+        prefix = '**7/7 Quick Guide**\n\n**Setup is complete.**\n\n'
         self.assertTrue(done_en.startswith(prefix))
         self.assertEqual(self.invoke('wizard', 'help', '--lang', 'en'),
                          '**Quick Guide**\n\n' + done_en[len(prefix):])
@@ -402,17 +402,18 @@ class CliTests(unittest.TestCase):
         self.onboarding()
         self.mock(cli, 'scan_cli_models', return_value={'claude': ['opus']})
         for step, old_title, new_title in (
-                ('1', '**1/6 작업 권한**', '**작업 권한**'),
-                ('2', '**2/6 동시 작업**', '**동시 작업**'),
-                ('3', '**3/6 반복 횟수**', '**반복 횟수**'),
-                ('4-1', '**[설정 마법사 4/6 — 관제탑 설정 (1/6)]**', '**[설정 마법사 — 관제탑 설정]**'),
-                ('4-2', '**[설정 마법사 4/6 — 라이트 워커 설정 (2/6)]**', '**[설정 마법사 — 라이트 워커 설정]**'),
-                ('4-3', '**[설정 마법사 4/6 — 헤비 워커 설정 (3/6)]**', '**[설정 마법사 — 헤비 워커 설정]**'),
-                ('4-4', '**[설정 마법사 4/6 — 라이트 리뷰어 설정 (4/6)]**', '**[설정 마법사 — 라이트 리뷰어 설정]**'),
-                ('4-5', '**[설정 마법사 4/6 — 헤비 리뷰어 설정 (5/6)]**', '**[설정 마법사 — 헤비 리뷰어 설정]**'),
-                ('4-6', '**[설정 마법사 4/6 — 단순 탐색기 설정 (6/6)]**', '**[설정 마법사 — 단순 탐색기 설정]**'),
-                ('4-7', '**[설정 마법사 4/6 — Pi 스티어링 설정]**', '**[설정 마법사 — Pi 스티어링 설정]**'),
-                ('5/6', '**5/6 작업 전 브리핑**', '**작업 전 브리핑**')):
+                ('1', '**1/7 작업 권한**', '**작업 권한**'),
+                ('1-2', '**2/7 작업 마무리 방식**', '**작업 마무리 방식**'),
+                ('2', '**3/7 동시 작업**', '**동시 작업**'),
+                ('3', '**4/7 반복 횟수**', '**반복 횟수**'),
+                ('4-1', '**5/7 모델 선택 · 관제탑 (1/6)**', '**모델 선택 · 관제탑**'),
+                ('4-2', '**5/7 모델 선택 · 라이트 워커 (2/6)**', '**모델 선택 · 라이트 워커**'),
+                ('4-3', '**5/7 모델 선택 · 헤비 워커 (3/6)**', '**모델 선택 · 헤비 워커**'),
+                ('4-4', '**5/7 모델 선택 · 라이트 리뷰어 (4/6)**', '**모델 선택 · 라이트 리뷰어**'),
+                ('4-5', '**5/7 모델 선택 · 헤비 리뷰어 (5/6)**', '**모델 선택 · 헤비 리뷰어**'),
+                ('4-6', '**5/7 모델 선택 · 단순 탐색기 (6/6)**', '**모델 선택 · 단순 탐색기**'),
+                ('4-7', '**선택 · Pi 스티어링**', '**Pi 스티어링**'),
+                ('5/6', '**6/7 작업 전 브리핑**', '**작업 전 브리핑**')):
             normal = self.invoke('wizard', step, '--lang', 'ko')
             self.assertIn(old_title, normal)
             single = self.invoke('wizard', step, '--lang', 'ko', '--single')
@@ -876,11 +877,11 @@ class CliTests(unittest.TestCase):
     def test_pi_steering_screen_without_model_scan(self):
         self.mock(cli, 'scan_cli_models', side_effect=AssertionError)
         self.assertEqual(self.invoke('wizard', '4-7', '--lang', 'ko'),
-                         '**[설정 마법사 4/6 — Pi 스티어링 설정]**\n\n'
+                         '**선택 · Pi 스티어링**\n\n'
                          '작업 중 Pi에게 명령을 내릴 수 있는 스티어링 기능을 설치하시겠습니까?\n\n'
                          '1. 설치 (추천)\n2. 설치 안 함\n\n번호(1, 2)로 답해 주세요.\n')
         self.assertEqual(self.invoke('wizard', '4-7', '--lang', 'en'),
-                         '**[Setup wizard 4/6 — Pi steering]**\n\n'
+                         '**Optional · Pi steering**\n\n'
                          'Would you like to install the steering feature that lets you give Pi instructions '
                          'while it is working?\n\n1. Install (recommended)\n2. Do not install\n\n'
                          'Reply with a number (1, 2).\n')
@@ -1039,7 +1040,7 @@ if name == 'codex': sys.exit(1)
                              '--model', 'agy:gemini-4-neon-xhigh')
         self.assertEqual(
             output,
-            '**[설정 마법사 4/6 — 헤비 워커 설정 (3/6)]**\n\n'
+            '**5/7 모델 선택 · 헤비 워커 (3/6)**\n\n'
             '다음으로 **헤비 워커**를 고릅니다. 복잡한 기능 구현과 높은 수준의 판단이 필요한 고난도 작업을 맡는 역할입니다. '
             '**추론 능력이 뛰어난 상위 모델**을 추천합니다.\n\n'
             '*(안내: 고른 모델들은 고정 순위가 아닌 **후보 목록**으로 등록되며, 추론 레벨과 모델은 '

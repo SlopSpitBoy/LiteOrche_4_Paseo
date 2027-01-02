@@ -21,8 +21,8 @@ def _paired_screens(worker, reviewer, heavy=False):
     for i, notes in enumerate((worker, reviewer)):
         n = 2 + 2 * i + int(heavy)
         screens[f'4-{n}'] = (
-            f'**[설정 마법사 4/6 — {labels[i]} 설정 ({n}/6)]**\n\n다음으로 **{labels[i]}**를 고릅니다. {descriptions[i]}\n\n' + notes[0],
-            f'**[Setup wizard 4/6 — {labels[i+2]} ({n}/6)]**\n\nNext, choose the **{labels[i+2].lower()}**. {descriptions[i+2]}\n\n' + notes[1])
+            f'**5/7 모델 선택 · {labels[i]} ({n}/6)**\n\n다음으로 **{labels[i]}**를 고릅니다. {descriptions[i]}\n\n' + notes[0],
+            f'**5/7 Models · {labels[i+2]} ({n}/6)**\n\nNext, choose the **{labels[i+2].lower()}**. {descriptions[i+2]}\n\n' + notes[1])
     return screens
 
 
@@ -37,7 +37,7 @@ _MODEL_CHOICES = ('''{models}
 Reply with numbers. *(You can pick more than one, e.g. `1, 2, 4`)*''')
 
 SCREENS = {
-    '0': ('''**준비: AI 도구 추가**
+    '0': ('''**준비 · AI 도구 추가**
 
 터미널에서 쓸 수 있는 AI 도구가 1개 이하입니다. 데스크톱 앱만으로는 일을 맡길 수 없습니다.
 터미널용 도구가 2개 이상이면 서로의 작업을 검토할 수 있습니다.
@@ -45,7 +45,7 @@ SCREENS = {
 1. 설치하기 (추천)
 2. 설치하지 않기
 
-번호(1, 2)로 답해 주세요.''', '''**Preparation: add an AI tool**
+번호(1, 2)로 답해 주세요.''', '''**Preparation · Add an AI tool**
 
 One or no AI tools are available in your terminal. Desktop apps alone cannot take on work.
 With two or more terminal tools, they can review each other's work.
@@ -54,7 +54,7 @@ With two or more terminal tools, they can review each other's work.
 2. Don't install
 
 Reply with a number (1, 2).'''),
-    '1': ('''**1/6 작업 권한**
+    '1': ('''**1/7 작업 권한**
 
 다른 AI에게 일을 맡길 때 어디까지 허용할까요?
 
@@ -64,7 +64,7 @@ Reply with a number (1, 2).'''),
 
 도구에 따라 `auto`와 `ask`가 똑같이 동작하거나 적용되지 않을 수 있습니다.
 
-번호(1, 2, 3)로 답해 주세요.''', '''**1/6 Permissions**
+번호(1, 2, 3)로 답해 주세요.''', '''**1/7 Permissions**
 
 How much should other AIs be allowed to do when you give them work?
 
@@ -75,7 +75,7 @@ How much should other AIs be allowed to do when you give them work?
 With some tools, `auto` and `ask` behave the same or do not apply.
 
 Reply with a number (1, 2, 3).'''),
-    '1-2': ('''**[설정 마법사 1-2/6 — 작업 마무리 방식]**
+    '1-2': ('''**2/7 작업 마무리 방식**
 
 모든 검증과 교차 리뷰가 통과했을 때, 결과를 어디까지 자동으로 마무리할지 고릅니다.
 *(어떤 방식을 골라도 온라인 `git push`와 복구 불가한 강제 덮어쓰기·초기화는 자동으로 실행하지 않으며, 직접 지시하실 때만 진행합니다.)*
@@ -85,7 +85,7 @@ Reply with a number (1, 2, 3).'''),
 3. `merge` (추천): 병렬 작업 결과를 내 작업 폴더에 자동 반영하고 임시 폴더를 정리합니다. 커밋·브랜치 병합·푸시는 확인합니다.
 4. `ask`: 병렬 결과 반영 전에도 미리보기를 보여주고, 커밋·병합·정리 모두 매번 확인합니다.
 
-번호(1, 2, 3, 4)로 답해 주세요.''', '''**[Setup wizard 1-2/6 — Finish mode]**
+번호(1, 2, 3, 4)로 답해 주세요.''', '''**2/7 Finish mode**
 
 Choose how much to do automatically once all checks and cross-reviews pass.
 *(In every mode, `git push` and irreversible overwrites or resets require your explicit instructions. They never run automatically.)*
@@ -96,7 +96,7 @@ Choose how much to do automatically once all checks and cross-reviews pass.
 4. `ask`: Show a preview and ask before applying parallel results. Ask every time before committing, merging, or cleaning up.
 
 Reply with a number (1, 2, 3, 4).'''),
-    '2': ('''**2/6 동시 작업**
+    '2': ('''**3/7 동시 작업**
 
 여러 AI가 동시에 일하게 할까요?
 
@@ -105,7 +105,7 @@ Reply with a number (1, 2, 3, 4).'''),
 3. `ask`: 동시에 하기 전에 먼저 물어봅니다.
 4. `off`: 항상 하나씩 합니다.
 
-번호(1, 2, 3, 4)로 답해 주세요.''', '''**2/6 Parallel work**
+번호(1, 2, 3, 4)로 답해 주세요.''', '''**3/7 Parallel work**
 
 Should several AIs work at the same time?
 
@@ -115,7 +115,7 @@ Should several AIs work at the same time?
 4. `off`: Always works on one task at a time.
 
 Reply with a number (1, 2, 3, 4).'''),
-    '3': ('''**3/6 반복 횟수**
+    '3': ('''**4/7 반복 횟수**
 
 검토하고 고치는 과정을 최대 몇 번 반복할까요?
 
@@ -124,7 +124,7 @@ Reply with a number (1, 2, 3, 4).'''),
 
 설정과 관계없이 세션마다 수동으로 지정이 가능합니다. (ex: 이번에는 통과할 때까지 리뷰-수정해, 이번에는 5번까지 수정해)
 
-기본값(검토·수정 2번, 토론 2번)으로 하려면 "기본값", 직접 정하려면 원하는 횟수를 적어 주세요. (ex: 검토 수정 5회, 토론은 결론이 나올 때까지)''', '''**3/6 Repeat counts**
+기본값(검토·수정 2번, 토론 2번)으로 하려면 "기본값", 직접 정하려면 원하는 횟수를 적어 주세요. (ex: 검토 수정 5회, 토론은 결론이 나올 때까지)''', '''**4/7 Repeat counts**
 
 How many times at most should work be reviewed and fixed?
 
@@ -134,14 +134,14 @@ How many times at most should work be reviewed and fixed?
 Whatever you save here, you can set it manually in each session. (e.g. "Review and fix until it passes this time", "Fix it up to 5 times this time")
 
 For the default (2 rounds of review and fixes, 2 rounds of debate), reply "default". To choose your own, write the counts you want. (e.g. 5 rounds of review and fixes, debate until they reach a conclusion)'''),
-    '4-1': ('''**[설정 마법사 4/6 — 관제탑 설정 (1/6)]**
+    '4-1': ('''**5/7 모델 선택 · 관제탑 (1/6)**
 
 
 **관제탑**은 전체 계획을 세우고 작업을 나누며 결과를 검수하는 총괄 역할입니다. 판단력이 중요하므로 **상위 모델**을 추천합니다.
 
 *(안내: 평소 메인 관제탑은 처음 대화를 열고 스킬을 실행한 AI가 자동으로 맡습니다. 예: 이번 대화를 Claude Opus로 열고 `/orche-lite`를 실행하면 Claude Opus가 관제탑이 되므로, 가급적 상위 모델을 써 주세요. 여기서 고르는 모델들은 큰 독립 기능을 보조 지휘하거나 설계 비교를 할 때 쓸 관제탑 후보 목록으로 저장됩니다.)*
 
-''' + _MODEL_CHOICES[0], '''**[Setup wizard 4/6 — Coordinator (1/6)]**
+''' + _MODEL_CHOICES[0], '''**5/7 Models · Coordinator (1/6)**
 
 
 The **coordinator** is the overall lead: it makes the plan, splits the work and checks the results. Judgment matters here, so **top-tier models** are recommended.
@@ -149,13 +149,13 @@ The **coordinator** is the overall lead: it makes the plan, splits the work and 
 *(Note: Normally the AI that opened the conversation and ran the skill automatically becomes the main coordinator. For example, if you open this conversation with Claude Opus and run `/orche-lite`, Claude Opus becomes the coordinator, so use a top-tier model where possible. The models you pick here are saved as coordinator candidates for leading large independent features or comparing designs.)*
 
 ''' + _MODEL_CHOICES[1]),
-    '4-6': ('''**[설정 마법사 4/6 — 단순 탐색기 설정 (6/6)]**
+    '4-6': ('''**5/7 모델 선택 · 단순 탐색기 (6/6)**
 
 마지막으로 **단순 탐색기**를 고릅니다. 파일 위치 찾기, 코드 구조 요약, 간단한 사실 확인처럼 가벼운 읽기 작업을 맡는 역할입니다. 빠르고 한도 소모가 적은 **가벼운 모델**을 추천합니다.
 
 *(안내: 고른 모델들은 고정 순위가 아닌 **후보 목록**으로 등록되며, 추론 레벨은 작업 난이도와 남은 한도를 보고 관제탑이 알아서 배정합니다. 매번 프롬프트로 직접 지정해 주면 그게 최우선순위입니다. 예: "이번 구조 조사는 가벼운 모델 말고 표준 모델로 깊게 봐 줘")*
 
-''' + _MODEL_CHOICES[0], '''**[Setup wizard 4/6 — Simple explorer (6/6)]**
+''' + _MODEL_CHOICES[0], '''**5/7 Models · Simple explorer (6/6)**
 
 Finally, choose the **simple explorers**. They handle light reading work such as locating files, summarizing code structure and checking simple facts. Fast, **lightweight models** that use little quota are recommended.
 
@@ -181,14 +181,14 @@ SCREENS.update({
                       'Which worker would you like to change?\n\n1. Light worker\n2. Heavy worker\n3. Both\n\nReply with a number.'),
     'change-reviewer': ('어떤 리뷰어를 바꿀까요?\n\n1. 라이트 리뷰어\n2. 헤비 리뷰어\n3. 둘 다\n\n번호로 답해 주세요.',
                         'Which reviewer would you like to change?\n\n1. Light reviewer\n2. Heavy reviewer\n3. Both\n\nReply with a number.'),
-    '4-7': ('''**[설정 마법사 4/6 — Pi 스티어링 설정]**
+    '4-7': ('''**선택 · Pi 스티어링**
 
 작업 중 Pi에게 명령을 내릴 수 있는 스티어링 기능을 설치하시겠습니까?
 
 1. 설치 (추천)
 2. 설치 안 함
 
-번호(1, 2)로 답해 주세요.''', '''**[Setup wizard 4/6 — Pi steering]**
+번호(1, 2)로 답해 주세요.''', '''**Optional · Pi steering**
 
 Would you like to install the steering feature that lets you give Pi instructions while it is working?
 
@@ -196,7 +196,7 @@ Would you like to install the steering feature that lets you give Pi instruction
 2. Do not install
 
 Reply with a number (1, 2).'''),
-    '5/6': ('''**5/6 작업 전 브리핑**
+    '5/6': ('''**6/7 작업 전 브리핑**
 
 작업을 시작하기 전에 계획을 요약해서 보여드릴까요?
 
@@ -231,7 +231,7 @@ Reply with a number (1, 2).'''),
 
 **해당 브리핑은 계획이며, 변수 발생 시 기존 에이전트 프로필을 참고해 조금 수정 진행될 수 있습니다.**
 
-번호(1, 2, 3)로 답해 주세요.''', '''**5/6 Pre-task briefing**
+번호(1, 2, 3)로 답해 주세요.''', '''**6/7 Pre-task briefing**
 
 Would you like to see a summary of the plan before starting the task?
 
@@ -345,7 +345,7 @@ Set up once and change your settings anytime.
 Questions or bug reports: [GitHub Issues](https://github.com/SlopSpitBoy/Orche-lite/issues/new) · [spitslopboy@gmail.com](mailto:spitslopboy@gmail.com)
 
 **Type "Start" when you're ready.**'''),
-    'done': ('''**6/6 사용법 안내**
+    'done': ('''**7/7 사용법 안내**
 
 **설정이 끝났습니다.**
 
@@ -365,7 +365,7 @@ Questions or bug reports: [GitHub Issues](https://github.com/SlopSpitBoy/Orche-l
 작업이 끝나면 자동 기록되며, 중간 정리나 일반 작업은 `"세션 정리해줘"` 또는 `/handoff-lite`로 저장합니다. 새 대화에서는 `/orche-lite 이어서 해`로 이어갑니다.
 
 **터미널 명령**
-`orche watch`(진행) · `orche usage`(한도) · `orche doctor`(점검)''', '''**6/6 Quick Guide**
+`orche watch`(진행) · `orche usage`(한도) · `orche doctor`(점검)''', '''**7/7 Quick Guide**
 
 **Setup is complete.**
 
@@ -396,7 +396,7 @@ CHANGED_PI = {
 
 # Help shares the guide body but omits the step number and completion message.
 SCREENS['help'] = tuple(
-    title.replace('6/6 ', '', 1) + '\n\n' + body
+    title.replace('7/7 ', '', 1) + '\n\n' + body
     for title, _, body in (screen.split('\n\n', 2) for screen in SCREENS['done'])
 )
 
@@ -425,23 +425,23 @@ def preparation_screen(state, command=None):
     tool = INSTALL_TOOLS.get(name, name)
     reply = '번호(1, 2)로 답해 주세요.' if ko else 'Reply with a number (1, 2).'
     if step == 'agy-guide':
-        body = ('**준비: Antigravity CLI (`agy`) 설치 안내**\n\n'
+        body = ('**준비 · Antigravity CLI (`agy`) 설치 안내**\n\n'
                 'Antigravity 앱이 설치돼 있지만, 다른 앱과 달리 내장 CLI가 없어 `agy` CLI를 따로 설치해야 함께 쓸 수 있습니다.\n\n'
                 '1. `agy` CLI 설치하기 (추천)\n2. 이번에는 빼고 진행하기' if ko else
-                '**Preparation: install Antigravity CLI (`agy`)**\n\n'
+                '**Preparation · Install Antigravity CLI (`agy`)**\n\n'
                 'The Antigravity app is installed, but unlike other apps it has no built-in CLI—'
                 'you need to install the `agy` CLI separately to use it here.\n\n'
                 '1. Install `agy` CLI (recommended)\n2. Skip for now')
     elif step == 'login':
-        body = (f'**준비: {tool} 로그인 필요**\n\n{tool}가 설치돼 있지만 아직 로그인되지 않았습니다.\n\n'
+        body = (f'**준비 · {tool} 로그인 필요**\n\n{tool}가 설치돼 있지만 아직 로그인되지 않았습니다.\n\n'
                 '1. 로그인하기 (추천)\n2. 이번에는 빼기' if ko else
-                f'**Preparation: sign in to {tool}**\n\n{tool} is installed, but you are not signed in yet.\n\n'
+                f'**Preparation · Sign in to {tool}**\n\n{tool} is installed, but you are not signed in yet.\n\n'
                 '1. Sign in (recommended)\n2. Skip for now')
     elif step == 'one':
-        body = (f'**준비: AI 도구 확인**\n\n지금 쓸 수 있는 AI 도구는 {tool} 1개입니다.\n'
+        body = (f'**준비 · AI 도구 확인**\n\n지금 쓸 수 있는 AI 도구는 {tool} 1개입니다.\n'
                 '1개만으로도 시작할 수 있고, 검토도 같은 AI가 새 대화에서 진행합니다. 다른 AI를 추가하면 서로 교차 검토할 수 있습니다.\n\n'
                 f'1. {tool}만으로 시작\n2. 다른 AI 추가하기 (추천)' if ko else
-                f'**Preparation: check AI tools**\n\nOnly one AI tool ({tool}) is ready right now.\n'
+                f'**Preparation · Check AI tools**\n\nOnly one AI tool ({tool}) is ready right now.\n'
                 'You can start with one tool—reviews will run in a fresh conversation with the same AI. '
                 "Adding another AI lets them cross-review each other's work.\n\n"
                 f'1. Start with {tool} only\n2. Add another AI (recommended)')
@@ -453,12 +453,12 @@ def preparation_screen(state, command=None):
     else:
         reply = '번호로 답해 주세요.' if ko else 'Reply with a number.'
         if step == 'install':
-            body = ('**준비: AI 도구 설치**\n\n지금 바로 쓸 수 있는 AI 도구가 없습니다.' if ko else
-                    '**Preparation: install an AI tool**\n\nNo AI tools are ready to use right now.')
+            body = ('**준비 · AI 도구 설치**\n\n지금 바로 쓸 수 있는 AI 도구가 없습니다.' if ko else
+                    '**Preparation · Install an AI tool**\n\nNo AI tools are ready to use right now.')
             body += '\n\n설치할 도구를 골라 주세요.' if ko else '\n\nChoose a tool to install.'
             last = '나중에 직접 설치하기' if ko else 'Install later on my own'
         else:
-            body = '**준비: AI 도구 추가**\n\n추가할 도구를 골라 주세요.' if ko else '**Preparation: add an AI tool**\n\nChoose a tool to add.'
+            body = '**준비 · AI 도구 추가**\n\n추가할 도구를 골라 주세요.' if ko else '**Preparation · Add an AI tool**\n\nChoose a tool to add.'
             last = '추가하지 않기' if ko else "Don't add"
         options = [INSTALL_TOOLS[key] for key in state['choices']] + [last]
         body += '\n\n' + '\n'.join(f'{i}. {item}' for i, item in enumerate(options, 1))
@@ -475,12 +475,12 @@ def guard_screen(lang, targets):
     if lang == 'ko':
         if not names:
             return '설치하거나 업데이트할 보호 훅이 없습니다.\n'
-        return ('**[설정 마법사 4-8 — 보호 훅]**\n\n'
+        return ('**선택 · 보호 훅**\n\n'
                 'Orche-lite 밖에서 실수로 작업을 위임하지 않도록 보호 훅을 설치하거나 업데이트할까요?\n'
                 f'대상: {names}\n\n1. 설치 (추천)\n2. 건너뛰기\n')
     if not names:
         return 'No guard hooks to install or update.\n'
-    return ('**[Setup wizard 4-8 — Guard hooks]**\n\n'
+    return ('**Optional · Guard hooks**\n\n'
             'Install or update guard hooks to prevent accidental delegation outside Orche-lite?\n'
             f'Targets: {names}\n\n1. Install (recommended)\n2. Skip\n')
 
@@ -507,9 +507,8 @@ def render_screen(step, lang, single=False):
     if not single:
         return text
     lines = text.split('\n')
-    lines[0] = re.sub(r' \([1-6]/6\)(?=\])', '', lines[0])
-    lines[0] = re.sub(r'^\*\*(\d+/\d+) ', '**', lines[0])
-    lines[0] = re.sub(r'^(\*\*\[(?:설정 마법사|Setup wizard)) \d+(?:-\d+)?/\d+ — ', r'\1 — ', lines[0])
+    lines[0] = re.sub(r' \([1-6]/6\)(?=\*\*)', '', lines[0])
+    lines[0] = re.sub(r'^\*\*(?:\d+/\d+ |(?:선택|Optional) · )', '**', lines[0])
     text = '\n'.join(lines)
     for lead in _SINGLE_LEAD[lang]:
         marker = '\n\n' + lead
