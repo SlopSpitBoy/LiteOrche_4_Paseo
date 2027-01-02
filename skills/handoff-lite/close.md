@@ -1,6 +1,6 @@
 # Close procedure
 
-Read this only for an explicit close request. It works without Orche-lite. If work is still running, take a snapshot and stop. A close request is not Git approval: ask separately before each commit, merge, fast-forward or push.
+Read this when closing finished work (automatic handoff on full success, or manual handoff/close on completed work). It works without Orche-lite. If work is still running, take a snapshot and stop. A close request is not Git approval: ask separately before each commit, merge, fast-forward or push.
 
 ## History record
 
