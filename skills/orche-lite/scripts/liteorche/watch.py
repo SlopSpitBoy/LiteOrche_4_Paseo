@@ -20,8 +20,8 @@ from .platform_compat import clean_env, redact, resolve_safe_executable, secret_
 from .supervisor import process_start_time
 
 REFRESH_SECONDS = 2
-KEEP_SECONDS = 300
-FAILED_KEEP_SECONDS = 1800
+KEEP_SECONDS = 60
+FAILED_KEEP_SECONDS = 180
 NARROW_COLUMNS = 70
 WAITING_EXPIRE_SECONDS = 1800
 _STATE_BYTES = 4 * 1024 * 1024
@@ -378,9 +378,9 @@ def collect(root, watch_started, now, *, show_all=False):
                 # ask and debate archive a worker as soon as it succeeds.
                 if worker['archived'] and label not in ('starting', 'running', 'done'):
                     continue
-                if label == 'done' and (age is None or age > KEEP_SECONDS):
+                if label in ('done', 'cancelled') and (age is None or age > KEEP_SECONDS):
                     continue
-                if (label in ('failed', 'crashed', 'cancelled')
+                if (label in ('failed', 'crashed')
                         and (age is None or age > FAILED_KEEP_SECONDS)):
                     continue
                 if label == 'stale' and (old_run or (age is not None and age > KEEP_SECONDS)):
@@ -427,8 +427,8 @@ def collect(root, watch_started, now, *, show_all=False):
         if show_all:
             fields['worker'] = row['dir'].name
         left = None
-        keep = {'done': KEEP_SECONDS, 'failed': FAILED_KEEP_SECONDS,
-                'crashed': FAILED_KEEP_SECONDS, 'cancelled': FAILED_KEEP_SECONDS}.get(row['label'])
+        keep = {'done': KEEP_SECONDS, 'cancelled': KEEP_SECONDS,
+                'failed': FAILED_KEEP_SECONDS, 'crashed': FAILED_KEEP_SECONDS}.get(row['label'])
         if not show_all and keep and row['ended']:
             left = max(1, -int(-(keep - (now - row['ended']).total_seconds()) // 60))
         row.update(name=name, step=_text(spec.get('step_id')) or '-', elapsed=elapsed,

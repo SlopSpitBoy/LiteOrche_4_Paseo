@@ -229,7 +229,7 @@ Each step runs in its own Git worktree with optional `setup_cmd` and `verify_cmd
 ### Batch reference &amp; permissions
 
 - `run-batch --run-id ID --spec SPEC --state STATE` runs 1–3 independent steps (`allow` lists exact editable paths). Exit codes: `0` pass, `1` fail/input, `2` invalid, `3` out-of-scope edit, `4` missing change, `5` unexpected commit, `124` timeout.
-- `watch` refreshes every 2s (read-only; each task shows status, time, short model name, phase, title and a plain-language line about what it is doing; failed or canceled tasks stay 30 minutes and finished ones 5; under 70 columns the layout stacks; `-a` includes hidden workers and their IDs; `--once` for one snapshot; `--lang ko|en` overrides the language saved by setup, else the OS display language).
+- `watch` refreshes every 2s (read-only; each task shows status, time, short model name, phase, title and a plain-language line about what it is doing; failed tasks stay 3 minutes and finished or canceled ones 1; under 70 columns the layout stacks; `-a` includes hidden workers and their IDs; `--once` for one snapshot; `--lang ko|en` overrides the language saved by setup, else the OS display language).
 - `approve ID --attempt-id A --request-id R --decision allow|deny` answers `live_permission` or `retry_with_approval` (Codex retry also accepts `--sandbox read-only|workspace-write`).
 - Add `--json` to `status`, `steer`, `ask`, `debate`, `run`, `run-parallel`, `merge`, `clean`, `inspect`, `wait`, `approve`, `reply`, or `cancel` for a single JSON envelope (`schema_version`, `ok`, `command`, `exit_code`, `result`, `error`) with secret redaction.
 

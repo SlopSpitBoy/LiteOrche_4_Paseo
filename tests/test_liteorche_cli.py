@@ -1733,7 +1733,7 @@ if name == 'codex': sys.exit(1)
             self.assertEqual(lines[1], 'WAITING 0 · RUNNING 0 · FAILED 0 · DONE 1')
             for text in ('✓', 'DONE', '6.1 terra', '(fix)', 'Task title'):
                 self.assertIn(text, lines[3])
-            self.assertIn('└ Finished · gone in 5m', lines[4])
+            self.assertIn('└ Finished · gone in 1m', lines[4])
             self.assertNotIn('topic', lines[4])  # one branch: not worth a column
             self.assertNotIn('internal-worker', '\n'.join(lines))
             rows = watch.collect(self.root, now, now, show_all=True)
@@ -1790,7 +1790,7 @@ if name == 'codex': sys.exit(1)
         }, archived=True)
 
         # ask/debate archive on success: still shown until KEEP_SECONDS pass.
-        for wid, age in (('w_arch_done', 60), ('w_arch_done_old', watch_mod.KEEP_SECONDS + 10)):
+        for wid, age in (('w_arch_done', 30), ('w_arch_done_old', watch_mod.KEEP_SECONDS + 10)):
             make_worker('r2', wid, {
                 'status': cli.rt.COMPLETED, 'attempt_id': 'a5', 'started_at': begin,
                 'ended_at': (now - datetime.timedelta(seconds=age)).isoformat(),
