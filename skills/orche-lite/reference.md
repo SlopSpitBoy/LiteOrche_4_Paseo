@@ -60,7 +60,7 @@ Use `orche setup MODE` with the same chat and exact-output rules as [Setup](#set
 
 Optionally limit MCP tools for implementation workers via global profile `args`: Claude `--strict-mcp-config` or Pi `--no-mcp`. Keep project rule files enabled.
 
-Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite#helper-commands). For `run` review set `review` and `review_provider`. Optional top-level plan keys for `run` and `run-parallel`: `fix_cycles` (any positive integer or `until-pass`; default is the saved setting, else 2) and `max_usage` (quota percent used, above 0 and at most 100).
+Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lite/blob/main/docs/guide.md#helper-commands). For `run` review set `review` and `review_provider`. Optional top-level plan keys for `run` and `run-parallel`: `fix_cycles` (any positive integer or `until-pass`; default is the saved setting, else 2) and `max_usage` (quota percent used, above 0 and at most 100).
 
 ## Short CLI forms
 
