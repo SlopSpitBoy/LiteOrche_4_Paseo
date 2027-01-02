@@ -1375,9 +1375,9 @@ if name == 'codex': sys.exit(1)
         self.assertIn('No supported CLI', self.invoke('init'))
         self.assertEqual(json.loads(config.read_text())['profiles'], {})
 
-    def test_readme_code_mode_previews_only_and_keeps_uncertainty(self):
-        readme = (SCRIPTS.parents[2] / 'README.md').read_text(encoding='utf-8')
-        example = readme.split('### Code mode', 1)[1].split('```python', 1)[1].split('```', 1)[0]
+    def test_guide_code_mode_previews_only_and_keeps_uncertainty(self):
+        guide = (SCRIPTS.parents[2] / 'docs' / 'guide.md').read_text(encoding='utf-8')
+        example = guide.split('### Code mode', 1)[1].split('```python', 1)[1].split('```', 1)[0]
         reply = 'x.py:1 evidence\n' * 8 + 'Unverified: missing tests'
         data = dict(ok=True, exit_code=0, result=dict(reply=reply))
         out = StringIO()

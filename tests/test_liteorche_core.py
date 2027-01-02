@@ -221,12 +221,12 @@ class CoreTests(unittest.TestCase):
             prepare_launch(self.store, 'a', 'task', dict(provider='pi', cwd=str(self.root)),
                            profile=dict(provider='pi', executable='./pi'))
 
-    def test_readme_documents_init_doctor_and_read_only_providers(self):
-        readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
-        helper = readme.split('## Helper Commands', 1)[1].split('###', 1)[0]
+    def test_guide_documents_init_doctor_and_read_only_providers(self):
+        guide = (Path(__file__).resolve().parents[1] / 'docs' / 'guide.md').read_text(encoding='utf-8')
+        helper = guide.split('## Helper Commands', 1)[1].split('###', 1)[0]
         self.assertIn('`init`', helper)
         self.assertIn('`doctor`', helper)
-        provider = readme.split('## Provider Support', 1)[1].split('## Quick Setup', 1)[0]
+        provider = guide.split('## Provider Support', 1)[1].split('## Quick Setup', 1)[0]
         for name in ('claude', 'codex', 'pi', 'agy'):
             self.assertIn('`' + name + '`', provider)
         self.assertIn('`gemini` cannot enforce read-only mode', provider)

@@ -2313,10 +2313,10 @@ class StructuredRedactionAndValidationTests(BoundaryHelpers):
             self.assertTrue(os.path.isabs(passed['LITEORCHE_HOME']))
 
     @unittest.skipIf(os.name == 'nt', 'The fake provider is a POSIX script')
-    def test_readme_python_example_runs_as_written(self):
+    def test_guide_python_example_runs_as_written(self):
         repository = Path(__file__).resolve().parents[1]
-        readme = (repository / 'README.md').read_text(encoding='utf-8')
-        code = re.search(r'### Python API.*?```python\n(.*?)```', readme, re.S).group(1)
+        guide = (repository / 'docs' / 'guide.md').read_text(encoding='utf-8')
+        code = re.search(r'### Python API.*?```python\n(.*?)```', guide, re.S).group(1)
         user = self.root / 'user'
         shutil.copytree(str(repository / 'skills' / 'orche-lite'),
                         str(user / '.agents' / 'skills' / 'orche-lite'),

@@ -167,7 +167,7 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         folder = REPO / 'skills' / 'orche-lite'
         skill = (folder / 'SKILL.md').read_text(encoding='utf-8')
         ref = (folder / 'reference.md').read_text(encoding='utf-8')
-        readme = (REPO / 'README.md').read_text(encoding='utf-8')
+        guide = (REPO / 'docs' / 'guide.md').read_text(encoding='utf-8')
         opening, start = skill.split('## Ordered Workflow (0 -> 1 -> 2 -> 3 -> 4 -> 5)', 1)
         rule = opening.split('Read from [reference.md]', 1)[0]
         self.assertIn('Workers only (hard rule)', rule)
@@ -175,18 +175,18 @@ class SkillInvocationPolicyTests(unittest.TestCase):
         for tool in ('Explore', 'Agent', 'Task', 'invoke_subagent', 'spawn_agent', 'swarm', 'run_workflow'):
             self.assertIn('`' + tool + '`', rule)
         self.assertNotIn('Prefer built-in execution', skill)
-        self.assertNotIn('Prefer built-in commands', readme)
+        self.assertNotIn('Prefer built-in commands', guide)
         dispatch = start.split('### 3. Dispatch', 1)[1].split('### 4.', 1)[0]
         self.assertRegex(dispatch, r'exploration.*`orche ask`.*`Candidates light`')
         ask = ref.split('## ask, debate', 1)[1].split('## ', 1)[0]
         self.assertIn('orche ask PROVIDER/MODEL -q "@FILE"', ask)
         self.assertIn('`provider/model` verbatim from `Candidates`', ask)
-        self.assertIn("exclusively through `orche` CLI workers, not the host CLI's built-in subagents", readme)
+        self.assertIn("exclusively through `orche` CLI workers, not the host CLI's built-in subagents", guide)
         self.assertLessEqual(len(skill.splitlines()), 90)
-        for doc in (ref, readme):
+        for doc in (ref, guide):
             self.assertIn('ChatGPT desktop app', doc)
             self.assertIn('enter `/hooks` once', doc)
-        for doc in (skill, ref, readme):
+        for doc in (skill, ref, guide):
             self.assertIn('HINT: Guard hooks: ask with orche setup 4-8', doc)
             self.assertIn('`orche setup 4-8` before briefing', doc)
             self.assertNotRegex(doc, r'(?i)(?:/(?:Users|home)/|[a-z]:\\Users\\)[\w.-]+')
