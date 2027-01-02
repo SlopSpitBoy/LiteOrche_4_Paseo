@@ -33,7 +33,8 @@ class ChatSetupTests(unittest.TestCase):
         self.catalog = {'claude': ['opus', 'sonnet', 'haiku'], 'codex': ['gpt-6.3-astra']}
         self.tools = set(self.catalog)
         self.mock(patch.dict(os.environ, LITEORCHE_HOME=str(self.home), PI_CODING_AGENT='',
-                             PI_CODING_AGENT_DIR=str(self.root / 'pi'), LITEORCHE_WORKER=''))
+                             PI_CODING_AGENT_DIR=str(self.root / 'pi'), LITEORCHE_WORKER='',
+                             LITEORCHE_DISABLE_EMBEDDED_CLI='1'))
         self.mock(patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.root / 'claude'), CODEX_HOME=str(self.root / 'codex')))
         self.mock(patch.object(cli, 'detect_cli', side_effect=lambda name: name if name in self.tools else None))
         self.scan = self.mock(patch.object(cli, 'scan_cli_models', side_effect=lambda: self.catalog))
@@ -227,6 +228,7 @@ class ChatSetupTests(unittest.TestCase):
         self.assertEqual(self.answer('3'), self.screen('2'))
         self.assertEqual(self.answer('4'), self.screen('3'))
         text = self.answer('기본값')
+        self.assertIn('"AI 추가해줘"', text)
         for step in wizard.ROLES:
             self.assertEqual(self.state()['queue'][0], step)
             self.assertTrue(text.startswith(self.screen(step).split('{models}')[0]))
@@ -302,17 +304,145 @@ class ChatSetupTests(unittest.TestCase):
             '**준비되셨으면 "시작"이라고 입력해 주세요.**\n'))
         self.assertEqual(self.answer('시작'), self.screen('1'))
 
-    def test_rescan_retry_and_decline(self):
+    def test_legacy_preparation_and_rescan(self):
         self.tools = {'claude'}
+        for step in ('0', 'rescan'):
+            self.start('restart')
+            self.answer('Start')
+            state = self.state()
+            state['queue'][0] = step
+            state['before_install'] = ['claude']
+            self.pending.write_text(json.dumps(state), encoding='utf-8')
+            if step == '0':
+                self.assertIn('1. Claude Code만으로 시작', self.answer('1'))
+                self.assertEqual(self.answer('1'), self.screen('1'))
+            else:
+                self.tools.add('codex')
+                self.assertEqual(self.start(), self.screen('1'))
+
+    def test_no_tools_app_hint_and_legacy_first_install(self):
+        self.tools.clear()
         self.start()
-        self.assertEqual(self.answer('Start'), self.screen('0'))
-        self.answer('1', code=2)
-        self.assertEqual(self.answer('2'), self.screen('1'))
-        self.start('restart')
-        self.answer('Start')
-        self.answer('1', code=2)
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, LITEORCHE_DISABLE_EMBEDDED_CLI=''), \
+                patch.object(Path, 'is_dir', return_value=True):
+            menu = self.answer('시작')
+        self.assertIn('Antigravity 앱이 설치돼 있지만', menu)
+        self.assertIn('4. 나중에 직접 설치하기', menu)
+        state = self.state()
+        state['queue'][0] = 'rescan'
+        state['before_install'] = []
+        self.pending.write_text(json.dumps(state), encoding='utf-8')
         self.tools.add('codex')
         self.assertEqual(self.start(), self.screen('1'))
+
+    @patch.object(sys, 'platform', 'win32')
+    def test_windows_setup(self):
+        self.tools.clear()
+        self.start(lang='en')
+        self.answer('Start')
+        for choice, url in [('1', 'claude.ai/install.ps1'), ('2', 'chatgpt.com/codex/install.ps1'),
+                            ('3', 'antigravity.google/cli/install.ps1')]:
+            self.assertIn(f'irm https://{url} | iex', self.answer(choice))
+            self.answer('2')
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.root), LITEORCHE_DISABLE_EMBEDDED_CLI=''):
+            for app in (None, self.root / 'Programs/Antigravity', Path(r'C:\Program Files\Antigravity')):
+                with patch.object(Path, 'is_dir', lambda path: path == app):
+                    self.assertEqual(wizard._agy_app_installed(), app is not None)
+
+    def test_no_tools_install_and_login(self):
+        self.tools.clear()
+        self.start(lang='en')
+        menu = self.answer('Start')
+        self.assertIn('No AI tools are ready', menu)
+        self.assertNotIn('app is installed', menu)
+        self.assertIn('4. Install later on my own', menu)
+        self.assertEqual(self.answer('4'), '')
+        self.assertEqual(self.start(), menu)
+        self.assertIn(cli.install_command('agy'), self.answer('3'))
+        self.assertEqual(self.answer('2'), menu)
+        self.assertIn('Confirm Codex CLI installation', self.answer('2'))
+        self.answer('1', code=2)
+        self.assertIn(cli.install_command('codex'), self.error)
+        self.tools.add('codex')
+        self.catalog['codex'] = 'logged_out'
+        self.assertIn('Preparation: sign in to Codex CLI', self.start())
+        self.answer('1', code=2)
+        self.assertIn('orche login codex', self.error)
+        self.catalog['codex'] = ['model']
+        self.assertIn('Start with Codex CLI only', self.start())
+        self.assertEqual(self.answer('1'), self.screen('1', 'en'))
+
+    def test_skip_logins_and_add_menu(self):
+        self.tools.add('agy')
+        self.catalog.update(claude='logged_out', codex='logged_out', agy=['model'])
+        self.start()
+        self.assertIn('로그인 필요', self.answer('시작'))
+        self.assertIn('로그인 필요', self.answer('2'))
+        self.assertIn('1개입니다.', self.answer('2'))
+        self.assertEqual(self.state()['catalog'], {'agy': ['model']})
+        self.assertIn('3. 추가하지 않기', self.answer('2'))
+        self.assertIn('로그인 필요', self.answer('1'))
+        self.assertEqual(self.state()['target'], 'claude')
+        self.answer('2')
+        self.answer('2')
+        self.assertEqual(self.answer('3'), self.screen('1'))
+
+    def test_retry_skipped_login_without_reinstall(self):
+        self.tools = {'claude'}
+        self.catalog = {'claude': 'logged_out'}
+        self.start(lang='en')
+        login = self.answer('Start')
+        menu = self.answer('2')
+        self.assertIn('Choose a tool to install', menu)
+        self.assertEqual(self.answer('1'), login)
+        self.assertEqual(self.answer('2'), menu)
+        self.assertEqual(self.state()['skipped'], ['claude'])
+        self.assertEqual(self.answer('1'), login)
+        self.answer('1', code=2)
+        self.assertIn('orche login claude', self.error)
+        self.catalog['claude'] = ['opus']
+        self.assertIn('Start with Claude Code only', self.start())
+        self.assertEqual(self.state()['catalog'], self.catalog)
+
+    def test_add_ai_reinstall_preserves_saved_profile(self):
+        self.existing(profiles={'codex': {'provider': 'codex', 'model': 'existing'}})
+        before = self.config.read_bytes()
+        self.tools = {'claude'}
+        self.start('add-ai', 'en')
+        self.answer('1')
+        self.answer('1', code=2)
+        self.tools.add('codex')
+        self.assertIn('Added Codex CLI', self.start())
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.start(), self.screen('change'))
+
+    def test_add_ai_reinstall_preserves_flat_profile(self):
+        flat = {'codex': {'provider': 'codex', 'model': 'existing'}}
+        self.config.write_text(json.dumps(flat), encoding='utf-8')
+        self.tools = {'claude'}
+        self.start('add-ai', 'en')
+        self.answer('1')
+        self.answer('1', code=2)
+        self.tools.add('codex')
+        self.assertIn('Added Codex CLI', self.start())
+        self.assertEqual(self.doc(), flat)
+        self.assertFalse(self.pending.exists())
+
+    def test_add_ai_only(self):
+        self.existing()
+        self.tools = {'claude'}
+        menu = self.start('add-ai', 'en')
+        self.assertIn('1. Codex CLI', menu)
+        self.assertIn("3. Don't add", menu)
+        self.assertNotIn('Claude Code', menu)
+        self.assertIn(cli.install_command('codex'), self.answer('1'))
+        self.answer('1', code=2)
+        self.tools.add('codex')
+        self.assertIn('Added Codex CLI', self.start())
+        self.assertIn('codex', self.doc()['profiles'])
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.start(), self.screen('change'))
 
     def test_repeat_answers(self):
         self.existing()
@@ -531,7 +661,7 @@ class ChatSetupTests(unittest.TestCase):
         self.tools = {'opencode'}
         self.catalog = {'opencode': ['opus', 'sonnet', 'haiku']}
         self.start()
-        for reply in ('Start', '2', '3', '4', '1', '1', *(['1'] * 6)):
+        for reply in ('Start', '1', '3', '4', '1', '1', *(['1'] * 6)):
             text = self.answer(reply)
         self.assertEqual(text, self.screen('5/6'))
         self.assertEqual(self.answer('1'), self.screen('done'))

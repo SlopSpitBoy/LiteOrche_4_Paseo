@@ -34,7 +34,8 @@ class CliTests(unittest.TestCase):
         self.file = self.root / 'input.txt'
         self.file.write_text('first\nsecond\n', encoding='utf-8')
         self.state = self.root / 'state.json'
-        env = patch.dict(os.environ, LITEORCHE_HOME=str(self.root / 'isolated'))
+        env = patch.dict(os.environ, LITEORCHE_HOME=str(self.root / 'isolated'),
+                         LITEORCHE_DISABLE_EMBEDDED_CLI='1')
         env.start()
         self.addCleanup(env.stop)
         self.run_args = ['run', '--plan', self.file, '--state', self.state]
@@ -1182,6 +1183,7 @@ if name == 'codex': sys.exit(1)
         self.assertEqual(cli._wizard_catalog(path), {'claude': ['opus']})
 
     def test_scan_retries_transient_failure_once_only(self):
+        self.mock(cli, 'login_status', return_value='unknown')
         self.mock(cli, 'detect_cli', side_effect={'claude': 'claude'}.get)
         for replies, expected in ((['scan failed', ['opus']], 2), (['scan failed', 'scan failed'], 2),
                                   (['timed out'], 1), (['timeout'], 1),
@@ -1191,6 +1193,7 @@ if name == 'codex': sys.exit(1)
                 self.assertEqual(scan.call_count, expected)
 
     def test_scan_only_detects_requested_tools(self):
+        self.mock(cli, 'login_status', return_value='unknown')
         detect = self.mock(cli, 'detect_cli', side_effect=lambda name: name)
         self.mock(cli.model_scan, 'scan', return_value=['opus'])
         self.assertEqual(cli.scan_cli_models(only=iter(['claude'])), {'claude': ['opus']})
@@ -1433,6 +1436,7 @@ if name == 'codex': sys.exit(1)
         self.mock(cli, 'resolve_safe_executable', return_value='/bin/provider')
         self.invoke('init')
         os.environ['OPENAI_API_KEY'] = 'secret-value'
+        self.mock(cli, 'login_status', return_value='unknown')
         self.mock(subprocess, 'Popen', side_effect=AssertionError)
         dispatch = self.mock(cli.engine, 'dispatch', return_value='worker')
         probes = self.mock(cli.usage, 'load_and_run_usage_probes')

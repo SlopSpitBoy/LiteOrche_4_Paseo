@@ -4,13 +4,15 @@ import io
 import json
 import os
 import re
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 from . import cli, hooks, model_scan, pi_wake, profiles
 from .platform_compat import acquire_lock, atomic_write_json, readable_exists, read_utf8
-from .wizard_text import CODEX_APPROVAL, GUARD_RESULTS, guard_screen, manual_prompt
+from .wizard_text import (ADD_HINT, CODEX_APPROVAL, GUARD_RESULTS, INSTALL_TOOLS,
+                          guard_screen, manual_prompt, preparation_screen)
 
 
 ROLES = {f'4-{i}': role for i, role in enumerate(profiles.ROLE_NAMES, 1)}
@@ -21,7 +23,7 @@ OPTIONS = {'1': ('permissions', ('bypass', 'auto', 'ask')),
            '4-7': ('wake', ('install', 'skip')),
            '4-8': ('guard', ('install', 'skip'))}
 CHANGES = ('1', '2', '3', 'change-4', '5/6', '1-2', 'welcome')
-MODES = ('auto', 'restart', 'cancel', 'help', 'change', 'change-worker', 'change-reviewer',
+MODES = ('auto', 'add-ai', 'restart', 'cancel', 'help', 'change', 'change-worker', 'change-reviewer',
          'change-4', '1', '1-2', '2', '3', *ROLES, '4-7', '4-8', '5/6')
 PENDING = 'setup-pending.json'
 
@@ -199,6 +201,9 @@ def _screen(state):
         lines.extend('- `' + p.replace(':', ': ', 1) + '`' for p in proposal['picks'])
         lines.extend(('1. 이대로 선택', '2. 다시 선택') if lang == 'ko' else ('1. Use these', '2. Choose again'))
         return '\n'.join(lines) + '\n'
+    if step in ('login', 'one', 'install', 'add-ai', 'confirm-install'):
+        command = cli.install_command(state['target']) if step == 'confirm-install' else None
+        return preparation_screen(state, command)
     if step == '4-8':
         return guard_screen(lang, state['guard_targets'])
     single = not state['full'] and len(state.get('selected', [])) <= 1
@@ -219,6 +224,8 @@ def _screen(state):
     args = SimpleNamespace(step=step, tool=state.get('tool'), all_tools=state.get('all_tools', False),
                            model=None, worker=workers, manual_only=not groups and bool(profiles.load_providers()))
     text, state['values'] = cli.model_screen(args, lang, text, state['catalog'], interactive=True)
+    if step == '4-1' and state.get('multiple_tools') and _view(state) == 'root':
+        text = text.rstrip('\n') + '\n\n' + ADD_HINT[lang] + '\n'
     return text
 
 
@@ -308,6 +315,59 @@ def _tools():
     return [name for name, command in commands.items() if cli.detect_cli(command or name)]
 
 
+def _add_menu(state):
+    state['queue'][0] = 'add-ai'
+    state['choices'] = [name for name in INSTALL_TOOLS
+                        if name not in state['installed'] or name in state.get('skipped', [])]
+
+
+def _agy_app_installed():
+    if os.environ.get('LITEORCHE_DISABLE_EMBEDDED_CLI'):
+        return False
+    if sys.platform == 'darwin':
+        return Path('/Applications/Antigravity.app').is_dir()
+    if sys.platform == 'win32':
+        local = Path(os.environ.get('LOCALAPPDATA', ''))
+        return ((local.is_absolute() and (local / 'Programs/Antigravity').is_dir())
+                or Path(r'C:\Program Files\Antigravity').is_dir())
+    return False
+
+
+def _prepare(state, scan=True):
+    queue = state['queue']
+    skipped = state.setdefault('skipped', [])
+    if scan:
+        state['installed'] = _tools()
+        state['catalog'] = {k: v for k, v in cli.scan_cli_models().items()
+                            if k in state['installed'] and k not in skipped}
+    ready = [key for key in state['installed'] if key not in skipped]
+    if not state['full']:
+        ready = [key for key in ready if key == state['target']]
+    for key in ready:
+        if state['catalog'].get(key) == 'logged_out':
+            state['target'] = key
+            queue[0] = 'login'
+            return
+    if not state['full']:
+        if ready:
+            state['added'] = ready[0]
+            queue.pop(0)
+        elif state['target'] in skipped:
+            queue.pop(0)
+        else:
+            _add_menu(state)
+    elif len(ready) >= 2:
+        state['multiple_tools'] = True
+        queue.pop(0)
+    elif ready:
+        state['target'] = ready[0]
+        queue[0] = 'one'
+    else:
+        queue[0] = 'install'
+        state['choices'] = list(INSTALL_TOOLS)
+        state['agy_app'] = 'agy' not in state['installed'] and _agy_app_installed()
+
+
 def _advance(state, answer):
     queue = state['queue']
     step = queue[0]
@@ -315,18 +375,50 @@ def _advance(state, answer):
         if answer.casefold() not in ('시작', '시작해', '시작해줘', '시작해 줘', 'start'):
             return
         state['full'] = True
-        queue[:] = (['0'] if len(_tools()) <= 1 else []) + ['1']
-        queue.extend(['1-2', '2', '3', *ROLES, 'pi', 'hooks', '5/6'])
+        queue[:] = ['0', '1', '1-2', '2', '3', *ROLES, 'pi', 'hooks', '5/6']
+        _prepare(state)
         return
-    if step == '0':
-        if answer not in ('1', '2'):
-            return
+    if step == 'login':
         if answer == '1':
-            state['before_install'] = _tools()
-            queue[0] = 'rescan'
+            queue[0] = 'wait-login'
+        elif answer == '2':
+            state['skipped'].append(state['target'])
+            state['catalog'].pop(state['target'])
+            _prepare(state, scan=False)
+        return
+    if step == 'one':
+        if answer == '2':
+            _add_menu(state)
+        elif answer == '1':
+            queue.pop(0)
+        return
+    if step in ('install', 'add-ai'):
+        choices = state['choices']
+        choice = _numbers(answer, len(choices) + 1)
+        if not choice:
             return
-        if not _tools():
-            raise ValueError('No CLI detected. Install a terminal CLI and resume setup.')
+        if choice[0] <= len(choices):
+            target = state['target'] = choices[choice[0] - 1]
+            if target in state.get('skipped', []) and target in state['installed']:
+                state['skipped'].remove(target)
+                state['catalog'][target] = 'logged_out'
+                queue[0] = 'login'
+                return
+            state['menu'] = step
+            queue[0] = 'confirm-install'
+        elif step == 'install':
+            queue[0] = 'later'
+        else:
+            queue.pop(0)
+        return
+    if step == 'confirm-install':
+        if answer == '1':
+            if state['target'] in state.get('skipped', []):
+                state['skipped'].remove(state['target'])
+            queue[0] = 'wait-install'
+        elif answer == '2':
+            queue[0] = state['menu']
+        return
     elif step in OPTIONS:
         key, choices = OPTIONS[step]
         if answer not in map(str, range(1, len(choices) + 1)):
@@ -363,6 +455,17 @@ def _advance(state, answer):
 
 
 def _finish(state):
+    if state.get('add_only'):
+        if 'added' not in state:
+            return '추가하지 않았습니다.\n' if state['lang'] == 'ko' else 'No AI added.\n'
+        name = state['added']
+        config = profiles.default_home() / profiles.GLOBAL_FILENAME
+        doc = json.loads(read_utf8(config))
+        saved = doc.get('profiles', doc).get(name)
+        if not saved or saved.get('provider') != name:
+            profiles.update_setup(config, add=name, skip=None, wake=None, dry_run=False)
+        tool = INSTALL_TOOLS[name]
+        return f'{tool} 추가 완료.\n' if state['lang'] == 'ko' else f'Added {tool}.\n'
     settings, roles = state['settings'], state['roles']
     permission, wake = state.get('permissions'), state.get('wake')
     if state['full'] and (not permission or set(roles) != set(profiles.ROLE_NAMES)
@@ -370,7 +473,7 @@ def _finish(state):
         raise ValueError('Incomplete setup')
     roster = None
     if roles:
-        available = set(_tools())
+        available = set(_tools()).difference(state.get('skipped', []))
         selected = {pick['provider'] for candidates in roles.values() for pick in candidates}
         if not selected <= available:
             raise ValueError('Unavailable selected CLI: ' + ', '.join(sorted(selected - available)))
@@ -465,13 +568,13 @@ def _turn(mode, lang, answer, path, propose=None):
             notice = _propose(state, unresolved, propose)
         elif unresolved and answer is None:
             notice = _notice(state)
-        elif queue[0] == 'rescan':
-            if set(_tools()).difference(state['before_install']):
-                queue.pop(0)
-            else:
-                queue[0] = '0'
-                if answer is not None and answer.strip() == '2':
-                    _advance(state, '2')
+        elif queue[0] in ('0', 'rescan', 'wait-install', 'wait-login', 'later'):
+            # Legacy preparation numbers must never authorize a new action.
+            legacy_rescan = queue[0] == 'rescan'
+            _prepare(state)
+            if legacy_rescan and queue[0] == 'one':
+                if (answer or '').strip() == '2' or state['target'] not in state['before_install']:
+                    queue.pop(0)
         elif answer is not None:
             previous = queue[0]
             _advance(state, answer.strip())
@@ -488,6 +591,9 @@ def _turn(mode, lang, answer, path, propose=None):
             mode = '1' if not profiles.load_permissions() else 'change'
         queue = [mode] + (['pi'] if mode in ROLES else [])
         state = dict(queue=queue, lang=lang, full=False, roles={}, settings={}, cwd=str(Path.cwd()))
+        if mode == 'add-ai':
+            state.update(add_only=True, installed=_tools())
+            _add_menu(state)
     if queue and queue[0] == 'pi':
         queue.pop(0)
         if (cli.detect_cli('pi') or os.environ.get('PI_CODING_AGENT') == 'true') and not profiles.hint_skips()[0]:
@@ -515,9 +621,13 @@ def _turn(mode, lang, answer, path, propose=None):
             raise
         path.unlink()
         return text
-    if queue[0] == 'rescan':
+    if queue[0] in ('wait-login', 'wait-install', 'later'):
         atomic_write_json(path, state)
-        raise ValueError('Install another terminal CLI, then resume setup.')
+        if queue[0] == 'later':
+            return ''
+        name = state['target']
+        command = 'orche login ' + name if queue[0] == 'wait-login' else cli.install_command(name)
+        raise ValueError(f'Run `{command}`, then resume with `orche setup`.')
     text = notice + _screen(state)
     atomic_write_json(path, state)
     return text

@@ -14,7 +14,13 @@
 
 ### 설치
 
-Python 3.9 이상과 아래 지원 도구가 하나 이상 필요합니다. 교차 검토를 하려면 두 개 이상을 권장합니다.
+Python 3.9 이상과 아래 지원 도구가 하나 이상 필요합니다. 1개로도 시작할 수 있고(같은 AI가 새 대화에서 검토), 2개 이상이면 서로 교차 검토합니다.
+
+- **macOS · Windows:** Claude·ChatGPT(Codex) 앱 내장 CLI를 자동으로 찾습니다. `PATH`에 있는 CLI를 먼저 씁니다.
+- **Linux:** CLI를 따로 설치하세요.
+- **Antigravity:** 데스크톱 앱만으로는 안 되며 `agy` CLI를 따로 설치해야 합니다.
+
+첫 설정에서 로그인을 확인하고, 필요하면 로그인이나 공식 CLI 설치(동의한 경우에만)를 안내합니다. 나중에 "AI 추가해줘"라고 말해 다른 AI를 추가할 수 있습니다.
 
 ```bash
 npx skills add SlopSpitBoy/Orche-lite
@@ -46,7 +52,7 @@ $orche-lite 설정만 해줘. 화면은 한국어로 하나씩 보여줘.
 
 - **적절한 모델 사용:** 초기 설정에서 역할별 모델을 지정하면, 작업에 맞는 모델과 추론 레벨을 골라 씁니다.
 - **한도 관리:** 남은 사용량을 확인하고, 정해둔 한도에 닿으면 새 작업을 시작하지 않고 멈춥니다.
-- **크로스 리뷰:** 구현한 모델과 다른 회사의 모델이 검토합니다. 문제가 나오면 수정하고 재리뷰까지 합니다(기본 2회).
+- **크로스 리뷰:** 가능하면 구현한 모델과 다른 회사의 모델이 검토합니다. 문제가 나오면 수정하고 재리뷰까지 합니다(기본 2회).
 - **직접 검증:** AI의 "됐습니다"만 믿지 않고, 계획에 정한 테스트를 직접 실행합니다.
 - **토큰 절약:** 대화 전체가 아니라 작업에 필요한 내용만 워커에게 넘기고, 짧은 결과만 돌려받습니다.
 - **자동 인계:** 오케스트레이션이 모두 끝나면 알아서 핸드오프(다음 대화를 위한 진행 상황 저장)를 합니다. 중간에 끊거나 단일 에이전트로 작업한 내용을 남기고 싶을 때만 `/handoff-lite`(Codex는 `$handoff-lite`)를 직접 불러주세요.
@@ -73,7 +79,13 @@ Bring other AI agents into the setup you already use.
 
 ### Install
 
-You need Python 3.9+ and at least one supported tool below. Two or more are recommended for cross-review.
+You need Python 3.9+ and at least one supported tool below. You can start with one (the same AI reviews in a new conversation); with two or more, they cross-review each other.
+
+- **macOS · Windows:** Orche-lite automatically finds the built-in CLIs in the Claude and ChatGPT (Codex) apps. CLIs on `PATH` take priority.
+- **Linux:** Install the CLI separately.
+- **Antigravity:** The desktop app alone is not enough; install the `agy` CLI separately.
+
+First setup checks your sign-in and, if needed, guides you through signing in or installing an official CLI (only with your consent). Later, say "add an AI" to add another.
 
 ```bash
 npx skills add SlopSpitBoy/Orche-lite
@@ -105,7 +117,7 @@ Just say what you want in plain language.
 
 - **The right model for each job:** Assign models to roles during setup, and Orche-lite picks a suitable model and reasoning level for each task.
 - **Usage limits:** It checks your remaining quota and stops starting new work when a set limit is reached.
-- **Cross-review:** A model from a different company reviews the work. Problems are fixed and reviewed again, up to 2 times by default.
+- **Cross-review:** When possible, a model from a different company reviews the work. Problems are fixed and reviewed again, up to 2 times by default.
 - **Real verification:** It runs the tests set in the plan itself instead of trusting the AI's "done".
 - **Fewer tokens:** Workers get only what their task needs, not the whole conversation, and send back short results.
 - **Automatic handoff:** When an orchestration finishes, it saves the progress for your next session. Run `/handoff-lite` (`$handoff-lite` in Codex) yourself only if you stop midway or want to save work done with a single agent.

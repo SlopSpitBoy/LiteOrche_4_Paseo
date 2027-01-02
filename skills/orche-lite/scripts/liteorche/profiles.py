@@ -800,11 +800,16 @@ AUTH_HINTS = {
 }
 
 
+def has_auth_env(provider, env=None):
+    keys = AUTH_HINTS[provider][0] if provider in AUTH_HINTS else ()
+    return any(env_value(env or {}, key) or env_value(os.environ, key) for key in keys)
+
+
 def auth_hint(provider, env=None):
     if provider not in AUTH_HINTS:
         return 'not checked'
-    keys, filename = AUTH_HINTS[provider]
-    if any(env_value(env or {}, key) or env_value(os.environ, key) for key in keys):
+    _, filename = AUTH_HINTS[provider]
+    if has_auth_env(provider, env):
         return 'environment present'
     if (Path.home() / filename).is_file():
         return 'credentials file present'

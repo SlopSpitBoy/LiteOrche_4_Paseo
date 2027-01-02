@@ -29,7 +29,8 @@ from .supervisor import cancel_worker, wait_worker
 from .watch import (NARROW_COLUMNS, WAITING_EXPIRE_SECONDS, _clean, _fit, _paint, _supervisor_dead,
                     _symbols, _time, _use_color,
                     _width, watch)
-from .platform_compat import ReadDenied, acquire_lock, atomic_write_json, readable_exists, read_utf8, resolve_safe_executable
+from .platform_compat import (ReadDenied, acquire_lock, atomic_write_json, env_value, is_embedded_cli, readable_exists,
+                              read_utf8, resolve_safe_executable, run_process_group)
 
 
 # Include the CLI batch limit in the job serialized for the detached child.
@@ -96,6 +97,115 @@ def _codex_models(home):
     return models
 
 
+LOGIN_COMMANDS = {'claude': ('auth', 'login'), 'codex': ('login',), 'agy': ('login',)}
+_STATUS_COMMANDS = {'claude': ('auth', 'status'), 'codex': ('login', 'status'), 'agy': ('login', '--status')}
+
+
+def _codex_home(home, env):
+    directory = home or env_value(env or {}, 'CODEX_HOME') or os.environ.get('CODEX_HOME')
+    return Path(directory) if directory else Path.home() / '.codex'
+
+
+def _codex_default_provider(home):
+    """Only the default provider requires a Codex login. Check the top-level selector."""
+    try:
+        with (home / 'config.toml').open(encoding='utf-8-sig') as config:
+            for line in config:
+                if line.lstrip().startswith('['):
+                    break
+                match = re.match(r'''\s*(?:model_provider|"model_provider"|'model_provider')\s*=\s*(.*)''', line)
+                if match and not re.fullmatch(r'''(?:"openai"|'openai')\s*(?:#.*)?''', match[1]):
+                    return False
+                # Older Codex versions can override the provider via a selected profile.
+                if re.match(r'''\s*(?:profile|"profile"|'profile')\s*=''', line):
+                    return False
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
+def login_status(name, exe, env=None, codex_home=None):
+    if profiles.has_auth_env(name, env):
+        return 'logged_in'
+    if not isinstance(exe, (str, os.PathLike)) or not exe or name not in _STATUS_COMMANDS:
+        return 'unknown'
+    try:
+        # A Windows command wrapper can exit while its child still holds both pipes.
+        result = run_process_group([exe, *_STATUS_COMMANDS[name]], cwd=None, timeout=5,
+                                   env=None if env is None else {**os.environ, **env})
+        code = result.returncode
+        if name == 'claude':
+            data = json.loads(result.stdout)
+            if isinstance(data, dict):
+                if code == 0 and data.get('loggedIn') is True:
+                    return 'logged_in'
+                if code == 1 and data.get('loggedIn') is False:
+                    return 'logged_out'
+            return 'unknown'
+        if code == 0:
+            return 'logged_in'
+        text = (result.stderr + '\n' + result.stdout).lower()
+        if code != 1 or re.search(r'error checking login status|could not verify|verification failed|network error|'
+                                  r'timed out|permission denied|operation not permitted|sandbox|unknown command|'
+                                  r'unknown option|unrecognized (?:command|option)', text):
+            return 'unknown'
+        if re.search(r'\bnot logged in\b', text) or (name == 'agy' and re.search(r'\bnot signed in\b', text)):
+            if name == 'codex' and not _codex_default_provider(_codex_home(codex_home, env)):
+                return 'unknown'
+            return 'logged_out'
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        pass
+    return 'unknown'
+
+
+def cmd_login(args):
+    name = args.tool
+    ko = (args.lang or _wizard_language()) == 'ko'
+    exe = detect_cli(name)
+    command = LOGIN_COMMANDS[name]
+    if isinstance(exe, (str, os.PathLike)) and exe:
+        try:
+            result = subprocess.run([exe, *command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        else:
+            status = login_status(name, exe)
+            if result.returncode == 0 and status == 'logged_in':
+                print(name + (': 로그인됨' if ko else ': logged in'))
+                return 0
+    program = name
+    if is_embedded_cli(name, exe):
+        program = subprocess.list2cmdline([str(exe)]) if sys.platform == 'win32' else shlex.quote(str(exe))
+    manual = ' '.join((program, *command))
+    if ko:
+        reason = '로그인 완료를 확인하지 못했습니다.' if exe else '설치 후'
+        print(f'{name}: {reason} 터미널에서 직접 실행하세요: {manual}')
+    else:
+        reason = 'Login not confirmed. Run' if exe else 'Not found. After installing, run'
+        print(f'{name}: {reason} in a terminal: {manual}')
+    return 1
+
+
+def install_command(name):
+    if sys.platform == 'win32':
+        return {'claude': 'irm https://claude.ai/install.ps1 | iex',
+                'codex': 'powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"',
+                'agy': 'irm https://antigravity.google/cli/install.ps1 | iex'}[name]
+    return {'claude': 'curl -fsSL https://claude.ai/install.sh | bash',
+            'codex': 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
+            'agy': 'curl -fsSL https://antigravity.google/cli/install.sh | bash'}[name]
+
+
+class ModelCatalog(dict):
+    """Keep list/string catalog compatibility; logged_out also survives JSON round trips."""
+    def __init__(self):
+        super().__init__()
+        self.login_status = {}
+
+
 def scan_cli_models(codex_home=None, env=None, only=None):
     """Return each detected tool's models or a short failure reason, in detection order."""
     selected = None if only is None else set(only)
@@ -120,19 +230,29 @@ def scan_cli_models(codex_home=None, env=None, only=None):
             result = 'scan failed'
         if name == 'codex' and isinstance(result, str):
             try:
-                home = Path(codex_home) if codex_home else Path.home() / '.codex'
-                return _codex_models(home) or result
+                return _codex_models(_codex_home(codex_home, env)) or result
             except (OSError, RuntimeError, ValueError):
                 pass
         return result
 
+    def scan_tool(name):
+        status = login_status(name, tools[name], env, codex_home)
+        return status, 'logged_out' if status == 'logged_out' else probe(name)
+
+    catalog = ModelCatalog()
     with ThreadPoolExecutor(max_workers=len(tools) or 1) as pool:
-        return dict(zip(tools, pool.map(probe, tools)))
+        for name, (status, result) in zip(tools, pool.map(scan_tool, tools)):
+            catalog.login_status[name] = status
+            catalog[name] = result
+    return catalog
 
 
 def cmd_models(args):
     for name, models in scan_cli_models().items():
-        print(f'{name}:', f'unavailable ({models})' if isinstance(models, str) else ', '.join(models))
+        if models == 'logged_out':
+            print(f'{name}: login required: orche login {name}')
+        else:
+            print(f'{name}:', f'unavailable ({models})' if isinstance(models, str) else ', '.join(models))
 
 
 def _wizard_language():
@@ -488,7 +608,9 @@ def _scan_failures(catalog, ko, interactive):
     for name, models in catalog.items():
         if not isinstance(models, str):
             continue
-        if models == 'Authentication required':
+        if models == 'logged_out':
+            reason = ('로그인이 필요합니다: ' if ko else 'Login required: ') + f'`orche login {name}`'
+        elif models == 'Authentication required':
             reason = ('로그인 정보를 확인하지 못했습니다. 로그인했다면 현재 앱의 샌드박스가 접근을 막았을 수 있습니다.' if ko else
                       "Couldn't verify sign-in. If you're signed in, this app's sandbox may be blocking access.")
         elif models in ('timed out', 'timeout'):
@@ -777,13 +899,18 @@ def cmd_hooks(args):
 
 def cmd_doctor(args):
     _print_extra_clis()
-    print('CLI / authentication hints (not verified):')
+    print('CLI / login status and local hints:')
+    tools = {name: detect_cli(name) for name in profiles.AUTH_HINTS}
+    with ThreadPoolExecutor(max_workers=len(tools)) as pool:
+        statuses = dict(zip(tools, pool.map(login_status, tools, tools.values())))
     detected = []
-    for name in profiles.AUTH_HINTS:
-        executable = detect_cli(name)
-        if executable:
+    for name, executable in tools.items():
+        status = statuses[name]
+        if executable and status != 'logged_out':
             detected.append(name)
-        print(f"  {name}: {executable or 'not found'}; auth: {profiles.auth_hint(name)}")
+        hint = f'orche login {name}' if status == 'logged_out' else profiles.auth_hint(name)
+        source = ' (app embedded)' if is_embedded_cli(name, executable) else ''
+        print(f"  {name}: {'installed' if executable else 'not found'}{source}; login: {status}; auth: {hint}")
     if 'pi' in detected:
         print('Pi wake extension:', pi_wake.status())
     print('Guard hooks:', ', '.join(f'{name}: {state}' for name, state in hooks.all_status().items()))
@@ -1819,7 +1946,11 @@ def main(argv=None):
     setter.add_argument('--lang', choices=('ko', 'en'))
     setter.add_argument('--output', type=Path, metavar='FILE')
     setter.set_defaults(func=cmd_set)
-    doctor = sub.add_parser('doctor', allow_abbrev=False, help='Check CLIs, profiles and local auth hints')
+    login = sub.add_parser('login', allow_abbrev=False, help='Sign in with the official CLI')
+    login.add_argument('tool', choices=LOGIN_COMMANDS)
+    login.add_argument('--lang', choices=('ko', 'en'))
+    login.set_defaults(func=cmd_login)
+    doctor = sub.add_parser('doctor', allow_abbrev=False, help='Check CLIs, profiles and login status')
     doctor.add_argument('--smoke', action='store_true', help='Send one model request (uses tokens)')
     doctor.add_argument('--profile', help='Configured profile required for --smoke')
     doctor.set_defaults(func=cmd_doctor)

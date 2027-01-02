@@ -275,7 +275,7 @@ class InstallSmokeTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop('PYTHONPATH', None)
         env.update(LITEORCHE_HOME=str(self.home), HOME=str(self.root), USERPROFILE=str(self.root),
-                   PI_CODING_AGENT_DIR='', PATH='')
+                   PI_CODING_AGENT_DIR='', PATH='', LITEORCHE_DISABLE_EMBEDDED_CLI='1')
         env['PYTHONDONTWRITEBYTECODE'] = '1'
         return env
 
@@ -294,7 +294,7 @@ class InstallSmokeTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn('Profiles: none', result.stdout)
-                self.assertIn('CLI / authentication hints', result.stdout)
+                self.assertIn('CLI / login status and local hints:', result.stdout)
                 self.assertIn(f'{name} init --permissions CHOICE', result.stdout)
 
         code = (

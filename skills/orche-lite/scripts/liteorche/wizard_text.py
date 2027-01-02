@@ -413,6 +413,53 @@ _SINGLE_LEAD = {
 }
 
 
+INSTALL_TOOLS = {'claude': 'Claude Code', 'codex': 'Codex CLI', 'agy': 'Antigravity CLI (`agy`)'}
+ADD_HINT = {'ko': '다른 AI도 나중에 "AI 추가해줘"라고 말해 추가할 수 있습니다.',
+            'en': 'You can add more AIs later by saying "add an AI".'}
+
+
+def preparation_screen(state, command=None):
+    ko = state['lang'] == 'ko'
+    step = state['queue'][0]
+    name = state.get('target')
+    tool = INSTALL_TOOLS.get(name, name)
+    reply = '번호(1, 2)로 답해 주세요.' if ko else 'Reply with a number (1, 2).'
+    if step == 'login':
+        body = (f'**준비: {tool} 로그인 필요**\n\n{tool}가 설치돼 있지만 아직 로그인되지 않았습니다.\n\n'
+                '1. 로그인하기 (추천)\n2. 이번에는 빼기' if ko else
+                f'**Preparation: sign in to {tool}**\n\n{tool} is installed, but you are not signed in yet.\n\n'
+                '1. Sign in (recommended)\n2. Skip for now')
+    elif step == 'one':
+        body = (f'**준비: AI 도구 확인**\n\n지금 쓸 수 있는 AI 도구는 {tool} 1개입니다.\n'
+                '1개만으로도 시작할 수 있고, 검토도 같은 AI가 새 대화에서 진행합니다. 다른 AI를 추가하면 서로 교차 검토할 수 있습니다.\n\n'
+                f'1. {tool}만으로 시작\n2. 다른 AI 추가하기 (추천)' if ko else
+                f'**Preparation: check AI tools**\n\nOnly one AI tool ({tool}) is ready right now.\n'
+                'You can start with one tool—reviews will run in a fresh conversation with the same AI. '
+                "Adding another AI lets them cross-review each other's work.\n\n"
+                f'1. Start with {tool} only\n2. Add another AI (recommended)')
+    elif step == 'confirm-install':
+        body = (f'**{tool} 설치 확인**\n\n아래 공식 명령으로 {tool}를 설치할까요?\n\n`{command}`\n\n'
+                '1. 설치 진행하기\n2. 취소하기' if ko else
+                f'**Confirm {tool} installation**\n\nRun the official command below to install {tool}?\n\n`{command}`\n\n'
+                '1. Run install\n2. Cancel')
+    else:
+        reply = '번호로 답해 주세요.' if ko else 'Reply with a number.'
+        if step == 'install':
+            body = ('**준비: AI 도구 설치**\n\n지금 바로 쓸 수 있는 AI 도구가 없습니다.' if ko else
+                    '**Preparation: install an AI tool**\n\nNo AI tools are ready to use right now.')
+            if state.get('agy_app'):
+                body += ('\n(Antigravity 앱이 설치돼 있지만, 터미널용 `agy` 도구를 따로 설치해야 사용할 수 있습니다.)' if ko else
+                         '\n(The Antigravity app is installed, but you need to install the `agy` CLI separately to use it.)')
+            body += '\n\n설치할 도구를 골라 주세요.' if ko else '\n\nChoose a tool to install.'
+            last = '나중에 직접 설치하기' if ko else 'Install later on my own'
+        else:
+            body = '**준비: AI 도구 추가**\n\n추가할 도구를 골라 주세요.' if ko else '**Preparation: add an AI tool**\n\nChoose a tool to add.'
+            last = '추가하지 않기' if ko else "Don't add"
+        options = [INSTALL_TOOLS[key] for key in state['choices']] + [last]
+        body += '\n\n' + '\n'.join(f'{i}. {item}' for i, item in enumerate(options, 1))
+    return body + '\n\n' + reply + '\n'
+
+
 def manual_prompt(lang):
     """Reuse the complete manual option, without its list number."""
     return _MODEL_CHOICES[0 if lang == 'ko' else 1].splitlines()[1].partition('. ')[2]

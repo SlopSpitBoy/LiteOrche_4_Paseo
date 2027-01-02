@@ -19,6 +19,7 @@ On internal errors, show only the [report](reference.md#short-cli-forms) through
 
 - Run `orche profiles` once at entry. On `Setup missing`, `Permissions unset` or `Setup pending`, pause work and run `orche setup`. Follow [Setup](reference.md#setup).
 - For the next answer, submit only the user's actual text once via `orche setup --answer TEXT`. Never pick a screen or answer for them. Use `--lang ko` or `--lang en` if clear.
+- On a login or install wait, run `orche login TOOL` or the displayed official installer only after the user's `1` on its confirmation screen, then resume with `orche setup`. For “add an AI” use `orche setup add-ai`.
 - Setup alone needs no plan. For requested [settings changes](reference.md#change-settings), use the matching setup mode; restart only on explicit request. Never substitute `init` or `set`.
 - On `UNRESOLVED:`, hide the block, follow [Setup](reference.md#setup) proposal rules once, then output the resulting screen verbatim and STOP. Never confirm for the user.
 - **Every wizard reply:** copy stdout verbatim in chat, including blank lines and links. No commentary, paraphrase or fences. For direct `orche hooks install`, copy the matching-language `NOTICE:` line verbatim without omission or paraphrase. Setup, help and confirm screens STOP after one screen. A `show` briefing proceeds immediately. Empty output means wait; report errors plainly.

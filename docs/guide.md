@@ -2,7 +2,7 @@
 
 Detailed setup, commands and configuration. For a short introduction, see the [README](../README.md).
 
-[Provider support](#provider-support) · [Quick setup](#quick-setup) · [Usage](#usage) · [Helper commands](#helper-commands) · [Generic providers](#generic-providers)
+[Provider support](#provider-support) · [Quick setup](#quick-setup) · [Requirements and sign-in](#requirements-and-sign-in) · [Usage](#usage) · [Helper commands](#helper-commands) · [Generic providers](#generic-providers)
 
 - **`/orche-lite`** runs planned steps end-to-end: investigate, implement, verify, cross-review, and clean up. While `/orche-lite` is active, all delegation—including read-only exploration, debates, implementation, and review—runs exclusively through `orche` CLI workers, not the host CLI's built-in subagents.
 - **`/handoff-lite`** records progress and open questions so the next session can pick up cleanly. It also starts when you ask to wrap up in plain words (e.g. "세션 정리해줘").
@@ -14,7 +14,7 @@ Pure Python 3.9+ standard library. Zero external Python dependencies.
 Use Orche-lite for multi-step or high-risk coding tasks where keeping your main session clean and verifying changes independently matters. For tiny edits, working directly is faster and cheaper.
 
 - **Protect your main AI's context & quota:** Fresh workers read only their step and listed files, returning short summaries (helper output capped at 3 KB) while keeping raw logs outside the worktree.
-- **Cross-family code review:** Implement with one provider/model and review with another under a single coordinator.
+- **Cross-family code review:** Implement with one provider/model and review with another under a single coordinator. With only one tool, the same AI reviews in a new conversation.
 - **Independent verification & scope checks:** The engine runs `verify_cmd` itself and checks changed paths against `allow`. In parallel worktrees, a failed verification keeps that step out of `merge`.
 - **Autonomous by default, safe on irreversible actions:** Runs implement → verify → cross-review → fix (`fix_cycles`, default 2) end-to-end without nagging (`--confirm` pauses per step). Your `Finish:` setting controls local Git actions. Pushes, forced conflict overwrites, irreversible resets, releases, publishing and version bumps always require explicit instructions.
 - **Zero MCP overhead:** A single Python helper launches and supervises provider CLIs directly only when invoked.
@@ -34,13 +34,31 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
 
 ## Quick Setup
 
+### Requirements and sign-in
+
+You need Python 3.9+ and at least one supported tool. One is enough to start (the same AI reviews in a new conversation); two or more can cross-review each other.
+
+| System | CLI requirement |
+| --- | --- |
+| macOS | A CLI on `PATH` comes first. Otherwise Orche-lite uses the CLI built into the Claude app (Claude Code) or the ChatGPT app in `/Applications` (Codex), if present. |
+| Windows | A CLI on `PATH` comes first. Otherwise Orche-lite finds the highest Claude app CLI version across `%LOCALAPPDATA%\Claude-Data\claude_*\claude-code\<version>\<hash>\claude.exe` or the most recently modified ChatGPT (Codex) executable in `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe`. |
+| Linux | Install the CLI separately. |
+
+Antigravity always needs the separate `agy` CLI; the desktop app does not include it.
+
+`orche login claude|codex|agy` runs the tool's official sign-in and then checks the result. If it cannot confirm the sign-in, it prints the command to run yourself in a terminal. `orche doctor` shows each tool's sign-in status and marks app-embedded CLIs. Without `pip install .`, use the helper script shown below in place of `orche`.
+
+For an app's built-in CLI, the printed sign-in command includes the full executable path. In PowerShell, prefix a quoted executable path with `&`.
+
+### Setup steps
+
 1. **Install both skills (`orche-lite` + `handoff-lite`):**
    ```bash
    npx skills add SlopSpitBoy/Orche-lite
    ```
    Or copy `skills/orche-lite/` and `skills/handoff-lite/` from the [latest ZIP](https://github.com/SlopSpitBoy/Orche-lite/releases/latest) into `~/.agents/skills/` (Claude Code: also symlink into `~/.claude/skills/`). Optional packaged CLI from a repo checkout: `pip install .` (`orche` / `liteorche`).
 
-2. **Finish setup in chat** by opening your project in your coding app and invoking `orche-lite` with this prompt: "Set up Orche-lite only. Find my coding tools and show the setup screens in my language (Korean or English) one at a time. Don't start a task or send test requests to providers." On first setup or a full restart, reply `Start` or `시작` to the welcome screen. The wizard checks each answer, remembers progress and returns one screen at a time. It scans built-in and extra terminal tools (`dsh`, `grok`, `opencode`, `copilot`, `aider`, `kimi`, `goose`, `qwen`, `amp`, `cline`, `vibe`), offers optional Pi steering after model selection if Pi is detected and the extension is missing and not declined, and prepares five project documents and a history directory. Choose permissions, parallel work, repeat settings, briefing mode (`show`, `confirm` or `off`) and six model pools: coordinator, light and heavy workers, light and heavy reviewers, and simple explorer. The wizard scans once, suggests up to two model makers per role, and offers other models under View all. Existing worker and reviewer pools seed both tiers. The coordinator assigns implementation by difficulty and review independently by risk, preferring a different model maker for review. Your AI checks the result.
+2. **Finish setup in chat** by opening your project in your coding app and invoking `orche-lite` with this prompt: "Set up Orche-lite only. Find my coding tools and show the setup screens in my language (Korean or English) one at a time. Don't start a task or send test requests to providers." On first setup or a full restart, reply `Start` or `시작` to the welcome screen, then complete the [tool check](#first-setup-tool-check). The wizard checks each answer, remembers progress and returns one screen at a time. It scans built-in and extra terminal tools (`dsh`, `grok`, `opencode`, `copilot`, `aider`, `kimi`, `goose`, `qwen`, `amp`, `cline`, `vibe`), offers optional Pi steering after model selection if Pi is detected and the extension is missing and not declined, and prepares five project documents and a history directory. Choose permissions, parallel work, repeat settings, briefing mode (`show`, `confirm` or `off`) and six model pools: coordinator, light and heavy workers, light and heavy reviewers, and simple explorer. The wizard scans once, suggests up to two model makers per role, and offers other models under View all. Existing worker and reviewer pools seed both tiers. The coordinator assigns implementation by difficulty and review independently by risk, preferring a different model maker for review. Your AI checks the result.
 
    **Full access (`bypass`) is recommended to avoid blocked work and Codex sandbox errors. Workers can delete files or change your system without confirmation.** Choose `auto` or `ask` for tighter controls where supported.
 
@@ -54,9 +72,21 @@ Use Orche-lite for multi-step or high-risk coding tasks where keeping your main 
    ```
    *(Windows PowerShell: use `$H = "$HOME/.agents/skills/orche-lite/scripts/orche_helper.py"` and `python`.)*
 
+   <a id="first-setup-tool-check"></a>**First setup tool check:** For each installed but signed-out Claude Code, Codex or `agy`, setup offers to sign in or skip it for now. Then it depends on how many tools are ready:
+
+   | Ready tools | What happens |
+   | --- | --- |
+   | 0 | Choose Claude Code, Codex CLI or `agy` to install, or install later yourself and resume setup. |
+   | 1 | Start with that tool, or add another. |
+   | 2 or more | Setup continues. |
+
+   Before installing, setup shows the exact official command and your AI runs it only after you agree.
+
+   **Adding an AI later:** Run `orche setup add-ai` (or say "AI 추가해줘" / "add an AI") to install one of the tools above that you don't have yet. Your existing roles stay as they are; use `orche setup change` to give the new tool a role. For a tool you skipped at sign-in, run `orche login TOOL` and then `orche setup change`.
+
    - **Desktop app note (Codex):** Invoke skills with `$orche-lite`. Because the default Codex workspace sandbox blocks writes to `~/.liteorche` and external CLI config directories, grant write access or use Full Access when coordinating external CLIs.
    - **Finish** (`orche setup 1-2`): `ask` waits for approval. `merge` automatically previews and applies clean, conflict-free parallel changes and cleans up finished worktrees. `commit` also commits only task changes after verification and review pass. `local` also merges a conflict-free local branch and removes the finished branch.
-   - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review enforce read-only mode where supported (`agy` is best effort; `gemini` is blocked). `doctor` checks PATH, profiles, and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
+   - **Permissions:** Chosen during first setup and reused silently unless you change permissions or explicitly start setup over. `ask`/`debate`/review enforce read-only mode where supported (`agy` is best effort; `gemini` is blocked). `doctor` checks CLI location, sign-in status, profiles and local auth hints without spending tokens; `doctor --smoke --profile NAME` sends one short read-only test request.
 
 <details>
 <summary>Customizing profiles &amp; optional external usage probes</summary>
@@ -124,7 +154,8 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
 - `init -n` — preview detected built-in and extra CLIs. `init` saves profiles and defaults (`--permissions ask|auto|bypass`, `--fix-cycles N|until-pass`, `--debate-rounds N|until-agreed` (N is any positive integer), `--parallel auto|prefer|ask|off`). Use `--add-cli NAME` to add a tool without changing the default.
 - `init --workflow` — create `PLAN.md`, `BOARD.md`, `NOTES.md`, `BACKLOG.md`, `DEAD_ENDS.md` and `history/` under `workflow/`.
 - `models` — list every detected CLI with its scanned models or `unavailable (reason)`. Scans run in parallel without sending prompts.
-- `doctor` — check PATH, profiles, and local auth hints without model calls (`--smoke --profile NAME` for a read-only test)
+- `doctor` — check CLI location, sign-in status, profiles and local auth hints without model calls (`--smoke --profile NAME` for a read-only test)
+- `login claude|codex|agy` — sign in with the tool's official CLI
 - Optional guard hooks prevent Claude Code, Codex, Antigravity and Pi from starting other agents outside Orche-lite during an active session. Check `orche hooks status`. Use `orche hooks install --harness NAME` or `orche hooks remove --harness NAME` with `claude`, `codex`, `agy` or `pi`. Send `/orche-lite --off` to turn the guard off for this session. For direct `orche hooks install`, the coordinator must display the matching-language `NOTICE:` line verbatim.
 - Setup step 4-8 offers to install or update missing or outdated guards for detected tools. Skip silences future prompts. Revisit with `orche setup 4-8`. When `orche profiles` shows `HINT: Guard hooks: ask with orche setup 4-8`, run `orche setup 4-8` before briefing, display the output verbatim and stop until the next user turn.
 - Codex hooks need one-time manual approval. The ChatGPT desktop app chat window cannot open `/hooks`. Run `codex` in a terminal (PowerShell or macOS Terminal) and enter `/hooks` once to approve.

@@ -195,8 +195,80 @@ def clean_env(overrides=None, *, base=None, case_insensitive=None):
     return env
 
 
+def _embedded_base(name):
+    # Tests inject temporary roots; the environment switch also covers child processes.
+    if 'unittest' in sys.modules or os.environ.get('LITEORCHE_DISABLE_EMBEDDED_CLI') == '1':
+        return None
+    if sys.platform == 'win32':
+        local = os.environ.get('LOCALAPPDATA')
+        return Path(local) if local else None
+    if name == 'codex':
+        return Path('/Applications')
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _embedded_candidates(name):
+    if sys.platform not in ('darwin', 'win32') or name not in ('claude', 'codex'):
+        return
+    base = _embedded_base(name)
+    if base is None or not base.is_absolute():
+        return
+    if sys.platform == 'win32' and name == 'codex':
+        root = base / 'OpenAI/Codex/bin'
+        builds = []
+        try:
+            for folder in root.iterdir():
+                candidate = folder / 'codex.exe'
+                try:
+                    builds.append((candidate.stat().st_mtime_ns, folder.name, candidate))
+                except OSError:
+                    continue
+        except OSError:
+            return
+        for _, _, candidate in sorted(builds, reverse=True):
+            yield root, candidate
+        return
+    if name == 'codex':
+        root = base / 'ChatGPT.app'
+        yield root, root / 'Contents/Resources/codex-cli/bin/codex'
+        return
+    if sys.platform == 'win32':
+        try:
+            roots = [package / 'claude-code' for package in (base / 'Claude-Data').glob('claude_*')]
+        except OSError:
+            return
+        suffix = 'claude.exe'
+    else:
+        roots = [base / 'Library/Application Support/Claude/claude-code']
+        suffix = 'claude.app/Contents/MacOS/claude'
+    versions = []
+    for root in roots:
+        try:
+            for item in root.iterdir():
+                if re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', item.name):
+                    versions.append((tuple(map(int, item.name.split('.'))), item))
+        except OSError:
+            continue
+    for _, version in sorted(versions, reverse=True):
+        try:
+            for build in sorted(version.iterdir()):
+                yield version.parent, build / suffix
+        except OSError:
+            continue
+
+
+def is_embedded_cli(name, executable):
+    if not isinstance(executable, (str, os.PathLike)) or not executable:
+        return False
+    executable = os.fspath(executable)
+    return any(str(path) == executable for _, path in _embedded_candidates(name))
+
+
 def resolve_safe_executable(executable, cwd=None, env=None):
-    """Only search absolute PATH entries, never the caller or target cwd."""
+    """Search safe absolute PATH entries before known app locations."""
     name = os.fspath(executable)
     if not Path(name).is_absolute():
         if os.path.dirname(name) or name in ('', '.', '..'):
@@ -231,6 +303,16 @@ def resolve_safe_executable(executable, cwd=None, env=None):
                     candidate = Path(folder) / (name + suffix)
                     if candidate.is_file() and os.access(candidate, os.X_OK):
                         return str(candidate)
+        for root, candidate in _embedded_candidates(name):
+            try:
+                if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                    continue
+                target = candidate.resolve(strict=True)
+                if (target.is_relative_to(root.resolve(strict=True)) and target.parent not in excluded
+                        and candidate.parent.resolve() not in excluded):
+                    return str(candidate)
+            except (OSError, RuntimeError):
+                continue
         raise FileNotFoundError('Executable not found on safe PATH: ' + name)
     resolved = shutil.which(name)
     if resolved and Path(resolved).is_absolute():
