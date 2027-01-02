@@ -29,7 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .platform_compat import clean_env, resolve_safe_executable
-from .profiles import ProfileError, _parse_spec, default_home, load_profiles, load_usage_probes, resolve_profile
+from .profiles import (ProfileError, _parse_spec, default_home, load_profiles, load_providers,
+                       load_usage_probes, resolve_profile)
 
 LEDGER_DIRNAME = "usage"
 
@@ -426,6 +427,8 @@ def _normalize_probe_specs(probes_config):
     if config is None:
         return []
     if isinstance(config, list):
+        if config and all(isinstance(arg, str) for arg in config):
+            return [config]
         return list(config)
     if isinstance(config, dict):
         if "argv" in config or "command" in config:
@@ -480,6 +483,31 @@ def _profile_name(value):
 def _short_label(value):
     text = _profile_name(value)
     return text if text and len(text) <= 40 else None
+
+
+def _numeric(value):
+    return type(value) in (int, float) and -float('inf') < value < float('inf')
+
+
+def _credit_fields(payload):
+    left = payload.get('credits_remaining', payload.get('remaining_credits'))
+    total = payload.get('credits_total', payload.get('total_credits'))
+    if _numeric(left) and _numeric(total) and total > 0:
+        left = max(0, min(total, left))
+        fields = dict(credits_remaining=left, credits_total=total,
+                      credits_unit=_short_label(payload.get('unit')) or 'credits')
+        if payload.get('remaining_percent') is None:
+            fields['remaining_percent'] = min(100, max(0, left / total * 100))
+        return fields
+    if payload.get('remaining_percent') is None and _numeric(payload.get('balance')):
+        fields = dict(remaining_percent=None, balance=float(payload['balance']))
+        for key in ('currency', 'unit'):
+            if _short_label(payload.get(key)):
+                fields[key] = payload[key]
+        if isinstance(payload.get('is_available'), bool):
+            fields['is_available'] = payload['is_available']
+        return fields
+    return {}
 
 
 def run_usage_probes(probes_config, timeout=15, *, env=None, targets=None):
@@ -594,6 +622,7 @@ def run_usage_probes(probes_config, timeout=15, *, env=None, targets=None):
                     "remaining_percent": remaining,
                     "reset_at": reset_at,
                     "label": result_label,
+                    **_credit_fields(payload),
                 }
             )
         except subprocess.TimeoutExpired:
@@ -790,12 +819,15 @@ def _valid_header(value):
     return isinstance(value, str) and re.fullmatch(r'[!-~]+', value)
 
 
-def _oauth_get(host, path, headers, timeout=5):
+def _oauth_get(host, path, headers, timeout=5, *, body=None):
     try:
         conn = http.client.HTTPSConnection(host, timeout=min(timeout, 5))
         conn.set_debuglevel(0)
         try:
-            conn.request('GET', path, headers=headers)
+            if body is None:
+                conn.request('GET', path, headers=headers)
+            else:
+                conn.request('POST', path, body=body, headers=headers)
             response = conn.getresponse()
             if response.status != 200:
                 return None, 'HTTP %d' % response.status
@@ -1047,6 +1079,8 @@ def _matches_quota_provider(entry, provider, strict):
 
 
 def _quota_data_issue(entry, reset, now):
+    if entry.get('remaining_percent') is None and _numeric(entry.get('balance')):
+        return ''
     if entry.get('reset_at') is not None and (not reset or reset <= now):
         return 'quota data is stale'
     left = entry.get('remaining_percent')
@@ -1074,7 +1108,8 @@ def check_quota(entries, provider, maximum=None, *, account=None):
             continue
         if not _matches_quota_provider(entry, provider, maximum is not None):
             continue
-        builtin = provider in ('claude', 'codex', 'agy', 'grok') and entry.get('name') == provider + '-local'
+        builtin = (provider in ('claude', 'codex', 'agy', 'grok', 'codebuddy', 'deepseek')
+                   and entry.get('name') == provider + '-local')
         if entry.get('status') != 'ok':
             detail = str(entry.get('error', ''))
             if not re.fullmatch(r'HTTP [0-9]{3}|timeout|invalid credentials|invalid response|'
@@ -1091,10 +1126,14 @@ def check_quota(entries, provider, maximum=None, *, account=None):
             if builtin:
                 builtin_error = failure
             continue
-        left = entry['remaining_percent']
         found = True
         if builtin:
             builtin_ok = True
+        left = entry.get('remaining_percent')
+        if left is None:
+            if entry.get('is_available') is False or entry['balance'] <= 0:
+                return f'{provider} balance exhausted', ''
+            continue
         label = str(entry.get('label') or '').lower()
         limit = maximum
         if limit is None:
@@ -1132,6 +1171,7 @@ class _Account:
     error: str = None
     masked_email: str = None
     credentials_checked: bool = False
+    api_base: str = None
     key: str = None
 
 
@@ -1162,6 +1202,254 @@ def _mask_email(raw):
     prefix = local[:2] if len(local) >= 4 else local[:1] if len(local) >= 2 else ''
     suffix = local[-1:] if len(local) >= 3 else ''
     return prefix + '***' + suffix + '@' + domain
+
+
+def _credit_env(home, env, profile):
+    options = profile.get('env')
+    base = os.environ if home is None else {}
+    return {**base, **(env or {}), **(options if isinstance(options, dict) else {})}
+
+
+def _is_file(path):
+    try:
+        return bool(path and path.is_file())
+    except OSError:
+        return False
+
+
+def _codebuddy_path(home, env):
+    root = Path(home) if home is not None else Path.home()
+    override = env.get('CODEBUDDY_AUTH_FILE_PATH') or env.get('CODEBUDDY_AUTH_STORE')
+    if override:
+        folder = _canonical(override, home) if isinstance(override, str) else None
+        if not folder or _is_file(folder):
+            return folder
+    else:
+        if sys.platform == 'darwin':
+            base = root / 'Library/Application Support'
+        elif sys.platform == 'win32':
+            base = env.get('LOCALAPPDATA') or root / 'AppData/Local'
+        else:
+            base = env.get('XDG_DATA_HOME') or root / '.local/share'
+        if not isinstance(base, (str, Path)):
+            return None
+        folder = Path(base) / 'CodeBuddyExtension/Data/Public/auth'
+    return _canonical(folder / 'Tencent-Cloud.coding-copilot.info', home)
+
+
+def _codebuddy_host(value, *, url=False):
+    if not isinstance(value, str):
+        return None
+    pattern = r'https://' if url else r'(?:https://)?'
+    match = re.fullmatch(pattern + r'((?:[a-z0-9-]+\.)*(?:codebuddy|workbuddy)\.(?:ai|cn))/?',
+                         value.lower(), re.ASCII)
+    return match.group(1) if match else None
+
+
+def _credit_number(value):
+    if type(value) not in (str, int, float):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if _numeric(number) else None
+
+
+def _codebuddy_credits(data):
+    for pool in (data.get('Packages'), data.get('CreditGroups'), [data]):
+        if not isinstance(pool, list):
+            continue
+        total = left = 0
+        for item in pool:
+            if not isinstance(item, dict):
+                continue
+            capacity = _credit_number(item.get('CycleTotalCapacity'))
+            remaining = _credit_number(item.get('CycleRemainCapacity'))
+            if capacity is not None and capacity > 0 and remaining is not None:
+                total += capacity
+                left += max(0, min(capacity, remaining))
+        fields = _credit_fields(dict(credits_remaining=left, credits_total=total))
+        if fields:
+            return fields
+    return _credit_fields(dict(balance=_credit_number(data.get('TotalCredits')), unit='credits'))
+
+
+def _codebuddy_rows(path, api_base):
+    def error(reason):
+        return [_probe_error('codebuddy-local', reason, provider='codebuddy')]
+
+    try:
+        info = json.loads(path.read_bytes())
+        auth = info['auth']
+        token = auth['accessToken']
+        host = _codebuddy_host(auth.get('domain', 'www.codebuddy.ai'))
+        if not host or not _valid_header(token):
+            return error('invalid credentials')
+        api_base = (api_base or '').strip() or None
+        if api_base:
+            host = _codebuddy_host(api_base, url=True)
+            if not host:
+                return error('invalid credentials')
+        headers = {'Authorization': 'Bearer ' + token, 'X-Client-Platform': 'web',
+                   'Content-Type': 'application/json', 'Accept': 'application/json'}
+        account = info.get('account')
+        if not isinstance(account, dict):
+            account = {}
+        user = account.get('userId') or account.get('userID') or account.get('user_id') or account.get('id')
+        if type(user) in (str, int) and _valid_header(str(user)):
+            headers['X-User-Id'] = str(user)
+        masked = _mask_email(account.get('email'))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+        return error('invalid credentials')
+    payload, reason = _oauth_get(host, '/billing/meter/get-user-resource-summary', headers, body=b'{}')
+    if reason:
+        return error(reason)
+    if not isinstance(payload, dict) or payload.get('code') not in (None, 0):
+        return error('invalid response')
+    data = payload.get('data')
+    if not isinstance(data, dict):
+        return error('invalid response')
+    fields = _codebuddy_credits(data)
+    if not fields:
+        return error('invalid response')
+    if masked:
+        fields['account_email'] = masked
+    return [dict(provider='codebuddy', name='codebuddy-local', status='ok',
+                 label=None, reset_at=None, **fields)]
+
+
+def _deepseek_key(home, env):
+    key = env.get('DEEPSEEK_API_KEY')
+    if key:
+        return key if _valid_header(key) else None
+    root = Path(home) if home is not None else Path.home()
+    directory = env.get('DSH_HOME') or root / '.dsh'
+    folder = _canonical(directory, home) if isinstance(directory, (str, Path)) else None
+    path = _canonical(folder / '.env', home) if folder else None
+    if _is_file(path):
+        try:
+            for line in path.read_text(encoding='utf-8-sig').splitlines():
+                match = re.fullmatch(r'''\s*(?:export\s+)?DEEPSEEK_API_KEY\s*=\s*(['"]?)([^\s'"#]+)\1\s*(?:#.*)?''', line)
+                if match and _valid_header(match[2]):
+                    return match[2]
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _deepseek_rows(key):
+    payload, reason = _oauth_get('api.deepseek.com', '/user/balance',
+                                 {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'})
+    if isinstance(payload, dict) and isinstance(payload.get('is_available'), bool):
+        available = payload['is_available']
+        infos = payload.get('balance_infos')
+        rows = []
+        for info in infos if isinstance(infos, list) else []:
+            if not isinstance(info, dict):
+                continue
+            currency = _short_label(info.get('currency'))
+            balance = _credit_number(info.get('total_balance'))
+            if currency and balance is not None:
+                rows.append(dict(provider='deepseek', name='deepseek-local', status='ok', label=None,
+                                 reset_at=None, remaining_percent=None, balance=balance,
+                                 currency=currency, is_available=available))
+        if rows:
+            # A funded currency can pay even when another currency is exhausted.
+            return [row for row in rows if row['balance'] > 0] or rows
+    return [_probe_error('deepseek-local', reason or 'invalid response', provider='deepseek')]
+
+
+def _patch_provider(path):
+    """Accept only block-style id/config/provider. Empty means no model override."""
+    if not _is_file(path):
+        return None
+    try:
+        lines = path.read_text(encoding='utf-8-sig').splitlines()
+    except (OSError, ValueError):
+        return None
+    item = config = child = None
+    provider = ''
+    seen = started = False
+    for raw in lines:
+        line = re.sub(r'(^|\s)#.*', '', raw).rstrip()
+        if not line:
+            continue
+        text = line.lstrip(' ')
+        indent = len(line) - len(text)
+        if text == '---' and not started:
+            started = True
+            continue
+        started = True
+        if ('\t' in line or not re.fullmatch(r'(?:- )?[\w-]+:(?: +.*)?', text)
+                or re.search(r': +[&*!|>{\[]', text)):
+            return None
+        if item is not None and indent <= item:
+            item = config = child = None
+        if 'agent-default-model' in text:
+            if seen or not re.fullmatch(r'''- id:\s+(['"]?)agent-default-model\1''', text):
+                return None
+            seen, item = True, indent
+        elif item is not None:
+            if indent == item + 2:
+                if text == 'config:':
+                    if config is not None or provider:
+                        return None
+                    config = indent
+                else:
+                    config = child = None
+                    if not re.fullmatch(r'[\w-]+:.*', text) or text.startswith(('config:', 'id:')):
+                        return None
+            elif config is not None and indent > config:
+                child = child or indent
+                if indent < child:
+                    return None
+                if indent == child:
+                    match = re.fullmatch(r'''provider:\s+(['"]?)([\w-]+)\1''', text)
+                    if match and not provider:
+                        provider = match[2]
+                    elif not re.fullmatch(r'[\w-]+:.*', text) or text.startswith('provider:'):
+                        return None
+            else:
+                return None
+    return provider if provider or not seen else None
+
+
+def _dsh_official(profile, home, key):
+    args = profile.get('args') or []
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        return False
+    model = profile.get('model')
+    if model:
+        if not isinstance(model, str):
+            return False
+        patch = model.lower().endswith(('.yaml', '.yml')) or '/' in model or '\\' in model
+        if not patch:
+            if home is not None and not _canonical(Path(home) / 'profiles.json', home):
+                return False
+            try:
+                template = load_providers(home).get('dsh', {}).get('model_args', [])
+            except (ProfileError, OSError, ValueError):
+                return False
+            patch = '--patch' in template or '--patch={model}' in template
+        if patch:
+            args = ['--patch', model, *args]
+    provider = ''
+    for index, arg in enumerate(args):
+        if arg.split('=', 1)[0] in ('--provider', '--'):
+            return False
+        if arg.split('=', 1)[0] != '--patch':
+            continue
+        file = arg.partition('=')[2] if '=' in arg else (args[index + 1] if index + 1 < len(args) else '')
+        if not file or file.startswith('-'):
+            return False
+        value = _patch_provider(_canonical(file, home))
+        if value is None or (value and provider):
+            return False
+        provider = provider or value
+    return provider == 'deepseek-official' or (not provider and bool(key))
 
 
 def _claude_identity(uuid, org, email):
@@ -1313,9 +1601,44 @@ def _global_probe_config(home):
     return [] if config is None else config
 
 
+def _credit_accounts(profiles, home, env):
+    defaults = _credit_env(home, env, {})
+    default_path = _codebuddy_path(home, defaults)
+    default_key = _deepseek_key(home, defaults)
+    accounts = {}
+    if _is_file(default_path):
+        accounts['codebuddy', default_path] = _Account('codebuddy', default=True, folders=[default_path],
+                                                     api_base=defaults.get('CODEBUDDY_USAGE_API_BASE'))
+    if default_key:
+        accounts['deepseek', default_key] = _Account('deepseek', default=True, token=default_key)
+    for name, profile in profiles.items():
+        provider = profile.get('provider')
+        if provider not in ('codebuddy', 'dsh'):
+            continue
+        options = _credit_env(home, env, profile)
+        if provider == 'codebuddy':
+            path = _codebuddy_path(home, options)
+            if not path:
+                continue
+            account = accounts.setdefault(('codebuddy', path), _Account(
+                'codebuddy', default=path == default_path, folders=[path]))
+            api_base = options.get('CODEBUDDY_USAGE_API_BASE')
+            if isinstance(api_base, str) and api_base.strip():
+                account.api_base = api_base.strip()
+        else:
+            key = _deepseek_key(home, options)
+            if not _dsh_official(profile, home, key):
+                continue
+            account = accounts.setdefault(('deepseek', key), _Account(
+                'deepseek', default=key == default_key, token=key))
+        account.names.add(name)
+        account.linked.add(name)
+    return accounts.values()
+
+
 def _discover_accounts(home, env, *, codex_only=False, probe_config=None):
     profiles, preferred = _quota_profiles(home)
-    if profiles and not codex_only and probe_config is None:
+    if not codex_only and probe_config is None:
         try:
             probe_config = _global_probe_config(home)
         except (OSError, ProfileError):
@@ -1414,6 +1737,8 @@ def _discover_accounts(home, env, *, codex_only=False, probe_config=None):
         account.linked.update(linked)
         account.names.update(linked or names)
 
+    if not codex_only:
+        accounts.extend(_credit_accounts(profiles, home, env))
     labels = {}
     for account in accounts:
         names = sorted(account.names, key=lambda n: (n != preferred, n))
@@ -1441,8 +1766,19 @@ def _discover_accounts(home, env, *, codex_only=False, probe_config=None):
 def resolve_quota_target(profile_name, home=None, env=None, *, fallback_provider=None, targets=None):
     if targets is None:
         _, targets, _ = _discover_accounts(home, env)
-    provider = fallback_provider or _parse_spec(profile_name or 'claude')[0]
-    return targets.get(profile_name, (provider, None))
+    if profile_name in targets:
+        return targets[profile_name]
+    spec = profile_name or 'claude'
+    if spec.startswith(('dsh/', 'dsh:')):
+        provider, model = 'dsh', spec[4:]
+    else:
+        provider, model = _parse_spec(spec)
+        provider = fallback_provider or provider
+    if provider == 'dsh' and 'dsh' not in targets:
+        key = _deepseek_key(home, _credit_env(home, env, {}))
+        if _dsh_official({'model': model}, home, key):
+            return 'deepseek', None
+    return provider, None
 
 
 def _usable_windows(rows):
@@ -1464,6 +1800,10 @@ def _local_windows(account, estimate=False):
 
 def _read_account(account, timeout, env, *, home=None):
     provider = account.provider
+    if provider == 'codebuddy':
+        return _codebuddy_rows(account.folders[0], account.api_base)
+    if provider == 'deepseek':
+        return _deepseek_rows(account.token) if account.token else []
     if provider == 'codex':
         if account.pi:
             live = read_codex_oauth_quota(account.token, account.account_id)
@@ -1545,6 +1885,37 @@ def with_codex_local_resets(probes, home=None, env=None):
     return _apply_labels(results, labels, accounts)
 
 
+def _route_dsh_probes(config, rows, accounts, targets, labels):
+    """Route by the reported provider, preserving the official account for DeepSeek rows."""
+    names = {name for name, (provider, _) in targets.items() if provider == 'dsh'}
+    for account in accounts:
+        if account.provider == 'deepseek':
+            names.update(account.linked)
+    bound = set()
+    balances = set()
+    for spec, row in zip(_normalize_probe_specs(config), rows):
+        name = _profile_name(spec.get('profile')) if isinstance(spec, dict) else None
+        if not name:
+            continue
+        # run_usage_probes keeps the configured provider hint on failure only.
+        if row.get('provider') == 'dsh' and (name in names or name not in targets):
+            row['account'] = name
+            target = ('dsh', name)
+            if targets.get(name) in labels:
+                labels.setdefault(target, labels[targets[name]])
+            targets[name] = target
+            bound.add(name)
+        elif (row.get('provider') == 'deepseek' and name in names
+              and targets[name][0] == 'deepseek'):
+            bound.add(name)
+            balances.add(targets[name][1])
+    if any(row.get('provider') == 'dsh' and not row.get('account') for row in rows):
+        targets.setdefault('dsh', ('dsh', None))
+        for name in names - bound:
+            targets[name] = ('dsh', None)
+    return balances
+
+
 def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, strict=False, env=None, targets_out=None):
     """Run global probes and fill missing quota data separately for each account."""
     results = []
@@ -1554,10 +1925,12 @@ def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, st
         config = []
         results.append(_probe_error('usage_probes', 'invalid response'))
     accounts, targets, labels = _discover_accounts(home, env, probe_config=config)
+    external = run_usage_probes(config, timeout=timeout, env=env, targets=targets)
+    balances = _route_dsh_probes(config, external, accounts, targets, labels)
+    results.extend(external)
     if isinstance(targets_out, dict):
         targets_out.clear()
         targets_out.update(targets)
-    results.extend(run_usage_probes(config, timeout=timeout, env=env, targets=targets))
     if not include_builtin:
         return _apply_labels(results, labels, accounts)
     now = _utcnow()
@@ -1569,8 +1942,10 @@ def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, st
             for entry in matching:
                 if entry.get('name') == provider + '-local':
                     entry['name'] = 'user-' + entry['name']
-        if (any(r.get('status') == 'ok' and r.get('provider') == provider
-                and r.get('remaining_percent') is not None for r in matching)
+        # An official profile's external quota does not replace its wallet balance.
+        if (not (provider == 'deepseek' and account.key in balances)
+                and any(r.get('status') == 'ok' and r.get('provider') == provider
+                        and (r.get('remaining_percent') is not None or _numeric(r.get('balance'))) for r in matching)
                 and not (strict and any(r.get('status') != 'ok' or
                          _quota_data_issue(r, _parse_ts(r.get('reset_at')), now) for r in matching))):
             continue

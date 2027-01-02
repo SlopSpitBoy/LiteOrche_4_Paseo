@@ -105,7 +105,7 @@ Profiles live in `~/.liteorche/profiles.json` (overridable via `LITEORCHE_HOME`)
   ]
 }
 ```
-Replace model placeholders with names from `orche models`. For other providers, `usage_probes` runs an argument list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. A working probe for Codex or Claude replaces its built-in reading for that account. Add `"profile": "<profile-name>"` to a probe to bind it to that profile's account (this also works for generic providers), and `"account_label"` to name it.
+Replace model placeholders with names from `orche models`. For other providers, `usage_probes` runs an argument list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. Instead of a percentage alone, a probe may return credits (`credits_remaining`, `credits_total`, `unit`) or a pure balance (`balance`, `currency`, `unit`, `is_available`). A working probe for Codex or Claude replaces its built-in reading for that account. Add `"profile": "<profile-name>"` to a probe to bind it to that profile's account (this also works for generic providers), and `"account_label"` to name it.
 
 A profile may also set `"account_label"` (one line, up to 40 characters) to choose the name `orche usage` shows for its account. With multiple accounts for a provider, terminal titles use `account_label`, then masked email, then `Account N`. Piped output uses labels or account keys, never login emails.
 
@@ -154,7 +154,12 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
 
 ### Usage limits
 
-`orche usage` reads quota for Codex (local session data), Claude (local login, sent only to Anthropic), Antigravity (`agy usage --json`) and Grok (local login or environment credentials).
+`orche usage` reads quota for Codex (local session data), Claude (local login, sent only to Anthropic), Antigravity (`agy usage --json`), Grok (local login or environment credentials), CodeBuddy credits and the official DeepSeek balance for `dsh`.
+
+- **CodeBuddy:** read-only from its auth file in the OS application-data folder (override with `CODEBUDDY_AUTH_STORE` or `CODEBUDDY_AUTH_FILE_PATH`). The token goes only to official CodeBuddy/WorkBuddy hosts. No Paseo required.
+- **DeepSeek:** `DEEPSEEK_API_KEY` from the environment, global profile `env` or `$DSH_HOME/.env`, sent to `GET https://api.deepseek.com/user/balance`. Work stops only when the balance is `<= 0` or unavailable. `dsh` profiles using other providers (such as `fireworks`) are not blocked by it.
+
+`orche usage` shows what is `left` by default; `--used` shows what is spent and `--remaining` switches back for one call. Save the choice with `orche set --usage-display remaining|used` (`settings.usage_display`). Terminal and piped output label percentages `left` or `used`.
 
 Extra accounts are found automatically and read-only from the `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `GROK_HOME` folders of your global profiles and, when you have a Pi profile, from Pi's `openai-codex` and `anthropic` OAuth logins (tokens are sent only to their provider and never refreshed). Limit checks apply per account: one account at 90% does not stop work on another that has quota left, and a Pi profile using one of those logins is held to that account's limits.
 
@@ -174,7 +179,7 @@ Other providers can use `usage_probes` or an optional local spending cap. [How l
 - Setup step 4-8 offers to install or update missing or outdated guards for detected tools. Skip silences future prompts. Revisit with `orche setup 4-8`. When `orche profiles` shows `HINT: Guard hooks: ask with orche setup 4-8`, run `orche setup 4-8` before briefing, display the output verbatim and stop until the next user turn.
 - Codex hooks need one-time manual approval. The ChatGPT desktop app chat window cannot open `/hooks`. Run `codex` in a terminal (PowerShell or macOS Terminal) and enter `/hooks` once to approve.
 - `profiles` — list merged profiles. For coordinators in Pi or with a saved Pi profile and Pi detected, hints flag missing or outdated Pi steering. Your AI asks once per session about installation after work or immediately after saving a Pi profile. Declining stops future prompts. Your AI updates outdated copies without asking and never overwrites local edits. Workers receive no hints.
-- `usage [--since-hours N] [--lang ko|en]` — summarize the local token/cost ledger, built-in Codex, Claude, Antigravity and Grok quota, and user-global `usage_probes` (a terminal shows bars of the amount left; piped output stays plain text)
+- `usage [--since-hours N] [--lang ko|en] [--remaining|--used]` — summarize the local token/cost ledger, built-in quota, credits and balances, and user-global `usage_probes` (a terminal shows bars; piped output stays plain text)
 - `run` / `run-parallel` (`--dry-run`, `--detach`) and `run-batch` (`--detach`) — execute sequential plans, isolated Git worktree parallel plans, or 1–3 worker batches
 - `status` / `watch` — check detached run progress (`--state`, `--wait`, `--json`) or watch live workers and their short model names in another terminal (`--once`)
 - `bug-report ID` — [preview an internal error report](../skills/orche-lite/reference.md#short-cli-forms) and the GitHub account that would post it. Nothing is sent without your approval of that preview.

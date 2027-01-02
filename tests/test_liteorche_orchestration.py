@@ -2015,6 +2015,68 @@ class RunAndBatchTests(OrchestrationTestBase):
             dict(provider=upstream, account='worker', status='ok', remaining_percent=10)]
         return orch.launch_guard(home=self.home)
 
+    def test_dsh_guard_uses_only_explicit_official_patch(self):
+        config = self.home / '.liteorche'
+        config.mkdir(parents=True, exist_ok=True)
+        profiles = {}
+        for name, provider in [('first', 'deepseek-official'), ('second', 'fireworks'), ('third', '')]:
+            path = config / (name + '.yaml')
+            path.write_text('- id: agent-default-model\n  config:\n    provider: ' + provider)
+            profiles[name] = dict(provider='dsh', args=['--patch', str(path)])
+        (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles)))
+        orch.usage.load_and_run_usage_probes.return_value = [
+            dict(provider='deepseek', status='ok', remaining_percent=None, balance=0)]
+        guard = orch.launch_guard(home=self.home, max_usage=80)
+        with self.assertRaisesRegex(ValueError, 'deepseek balance exhausted'):
+            guard('first', self.root)
+        guard('second', self.root)
+        guard('third', self.root)
+
+    def test_dsh_guard_model_and_inline_patches(self):
+        config = self.home / '.liteorche'
+        config.mkdir(parents=True, exist_ok=True)
+        profiles = {}
+        for name, provider in [('first', 'fireworks'), ('second', 'deepseek-official')]:
+            path = config / (name + '.yaml')
+            path.write_text('- id: agent-default-model\n  config:\n    provider: ' + provider)
+            profiles[name] = dict(provider='dsh', model=str(path))
+        spec = dict(command=['dsh'], format='text', write_args=[], model_args=['--patch', '{model}'])
+        (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles, providers={'dsh': spec})))
+        orch.usage.load_and_run_usage_probes.return_value = [
+            dict(provider='deepseek', status='ok', remaining_percent=None, balance=0)]
+        guard = orch.launch_guard(home=self.home, env={'DEEPSEEK_API_KEY': os.urandom(12).hex()}, max_usage=80)
+        for prefix in ('', 'dsh/', 'dsh:'):
+            guard(prefix + profiles['first']['model'] if prefix else 'first', self.root)
+            with self.assertRaisesRegex(ValueError, 'deepseek balance exhausted'):
+                guard(prefix + profiles['second']['model'] if prefix else 'second', self.root)
+
+    def test_dsh_guard_follows_reported_probe_provider(self):
+        config = self.home / '.liteorche'
+        config.mkdir(parents=True, exist_ok=True)
+        env = {'DEEPSEEK_API_KEY': os.urandom(12).hex()}
+        profiles = {'worker': dict(provider='dsh')}
+        wallet = dict(is_available=True, balance_infos=[dict(currency='USD', total_balance='0')])
+        with patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
+                patch.object(orch.usage, '_oauth_get', return_value=(wallet, None)), \
+                patch.object(orch.usage.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            for provider, left, reason in [('dsh', 20, 'dsh quota reached'),
+                                           ('deepseek', 80, 'deepseek balance exhausted')]:
+                probe = dict(argv=[sys.executable])
+                if provider == 'deepseek':
+                    probe['profile'] = 'worker'
+                (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles, usage_probes=[probe])))
+                run.return_value.stdout = json.dumps(dict(provider=provider, remaining_percent=left))
+                guard = orch.launch_guard(home=self.home, env=env, max_usage=75)
+                with self.assertRaisesRegex(ValueError, reason):
+                    guard('worker', self.root)
+
+    def test_dsh_strict_guard_blocks_failed_unidentified_probe(self):
+        orch.usage.load_and_run_usage_probes.return_value = [
+            dict(name='custom', provider=None, status='error', error='timeout')]
+        with self.assertRaisesRegex(ValueError, 'dsh quota lookup failed'):
+            orch.launch_guard(home=self.home, max_usage=80)('dsh', self.root)
+
     def test_pi_oauth_blocks_at_default_quota(self):
         for prefix, upstream in [('openai-codex', 'codex'), ('anthropic', 'claude')]:
             with self.subTest(prefix=prefix):

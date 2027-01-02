@@ -1962,23 +1962,23 @@ if name == 'codex': sys.exit(1)
                        status='ok', label=label, remaining_percent=100)
                   for provider, label in [('claude', '5h'), ('codex', '5h'),
                                           ('agy', 'gemini-5h'), ('agy', '3p-5h')]]
-        bar = '└ ' + '█' * 20 + '  100%  5시간'
+        bar = '└ ' + '█' * 20 + '  100% 남음  5시간'
         self.assertEqual(cli.usage_screen({}, probes, 100, 'ko'), [
             'Claude', bar, '', 'Codex', bar, '', 'Antigravity · Gemini', bar, '',
             'Antigravity · Claude·GPT', bar, '', '누적 기록: 없음'])
         self.assertEqual(cli.format_usage({}, probes),
-                         'claude-local claude 5h remaining=100%\n'
-                         'codex-local codex 5h remaining=100%\n'
-                         'agy-local agy gemini-5h remaining=100%\n'
-                         'agy-local agy 3p-5h remaining=100%\nledger: empty')
+                         'claude-local claude 5h 100% left\n'
+                         'codex-local codex 5h 100% left\n'
+                         'agy-local agy gemini-5h 100% left\n'
+                         'agy-local agy 3p-5h 100% left\nledger: empty')
 
     def test_usage_account_groups_and_width(self):
         base = dict(name='q', provider='claude', label='5h', status='ok', remaining_percent=75)
         probes = [base, dict(base, account='work', remaining_percent=25), dict(base, label='weekly')]
         self.assertEqual(cli.format_usage({}, probes),
-                         'q claude 5h remaining=75% account=default\n'
-                         'q claude 5h remaining=25% account=work\n'
-                         'q claude weekly remaining=75% account=default\nledger: empty')
+                         'q claude 5h 75% left account=default\n'
+                         'q claude 5h 25% left account=work\n'
+                         'q claude weekly 75% left account=default\nledger: empty')
         for lang, default in [('ko', '계정 '), ('en', 'Account ')]:
             for columns in (24, 40, 100):
                 for color in (False, True):
@@ -2003,7 +2003,7 @@ if name == 'codex': sys.exit(1)
             expected = ['Codex · 팀'] if len(probes) == 1 else ['Codex · 팀 (1)', 'Codex · 팀 (2)']
             self.assertEqual([line for line in lines if line.startswith('Codex')], expected)
             self.assertEqual(cli.format_usage({}, probes),
-                             'q codex remaining=42% account=팀\n' * len(probes) + 'ledger: empty')
+                             'q codex 42% left account=팀\n' * len(probes) + 'ledger: empty')
 
     def test_screen_account_names_are_private_to_the_terminal(self):
         row = dict(provider='claude', name='q', status='ok', remaining_percent=42)
@@ -2040,7 +2040,64 @@ if name == 'codex': sys.exit(1)
         self.assertEqual(rows[1]['remaining_percent'], 100)
         self.assertEqual(local['remaining_percent'], 10)
 
-    def test_usage_screen_and_unchanged_pipe(self):
+    def test_usage_display_setting_and_overrides(self):
+        probes = [dict(provider='codebuddy', status='ok', remaining_percent=80,
+                       credits_remaining=800, credits_total=1000),
+                  dict(provider='deepseek', status='ok', remaining_percent=None, balance=12.4, currency='USD')]
+        self.mock(cli.usage, 'load_and_run_usage_probes', return_value=probes)
+        remaining = 'codebuddy 80% left credits=800/1000\ndeepseek balance=$12.40\nledger: runs=0\n'
+        used = remaining.replace('80% left credits=800', '20% used credits=200')
+        self.assertEqual(self.invoke('usage'), remaining)
+        self.assertEqual(self.invoke('usage', '--used'), used)
+        self.invoke('set', '--usage-display', 'used')
+        self.assertEqual(self.invoke('usage'), used)
+        self.assertEqual(self.invoke('usage', '--remaining'), remaining)
+        self.assertEqual(self.invoke('usage'), used)
+        self.invoke('set', '--usage-display', 'remaining')
+        self.assertEqual(self.invoke('usage'), remaining)
+        self.invoke('usage', '--remaining', '--used', code=2)
+        with self.assertRaises(cli.profiles.ProfileError):
+            cli.profiles.validate_setting('usage_display', 'invalid')
+
+    def test_usage_credits_and_balance_screen(self):
+        pool = dict(provider='codebuddy', status='ok', remaining_percent=80, credits_remaining=800,
+                    credits_total=1000, credits_unit='credits')
+        balance = dict(provider='deepseek', status='ok', remaining_percent=None, balance=12.4, currency='USD')
+        for lang, remaining, used, unit, label in [('ko', '남음', '사용', '크레딧', '잔액'),
+                                                   ('en', 'left', 'used', 'credits', 'Balance')]:
+            for columns in (24, 40, 100):
+                for mode, percent, word, amount in [('remaining', 80, remaining, 800), ('used', 20, used, 200)]:
+                    lines = cli.usage_screen({}, [pool, balance], columns, lang, usage_display=mode)
+                    self.assertIn('CodeBuddy', lines)
+                    self.assertIn(f'{percent}% {word}', lines[1])
+                    self.assertEqual(lines[1].count('█'), percent // (5 if columns == 100 else 10))
+                    self.assertIn(f'{amount} / 1,000 {unit}', '\n'.join(lines))
+                    self.assertEqual(lines[lines.index('DeepSeek') + 1], f'└ {label} $12.40')
+                    self.assertTrue(all(cli._width(line) < columns for line in lines))
+        for currency, text in [('CNY', '¥12.40'), ('KRW', '₩12.40'), ('EUR', '12.4 EUR')]:
+            self.assertIn('balance=' + text, cli.format_usage({}, [dict(balance, currency=currency)]))
+        credits = dict(balance, currency=None, unit='credits', balance=420)
+        self.assertIn('balance=420 credits', cli.format_usage({}, [credits]))
+        for left, tone in [(79, '32'), (50, '33'), (10, '31')]:
+            row = dict(pool, remaining_percent=left)
+            line = cli.usage_screen({}, [row], 100, 'en', color=True, usage_display='used')[1]
+            self.assertIn('\x1b[' + tone + 'm', line)
+            self.assertIn(f'{100 - left}% used', line)
+
+    def test_usage_credit_bounds_and_complementary_percentages(self):
+        for left, remaining, used in [(-50, 0, 100), (120, 100, 0)]:
+            pool = dict(provider='codebuddy', status='ok', credits_remaining=left, credits_total=100,
+                        remaining_percent=79.6)
+            for mode, label, amount, filled in [('remaining', '80% left', remaining, 16),
+                                                ('used', '20% used', used, 4)]:
+                line = cli.usage_screen({}, [pool], 100, 'en', usage_display=mode)[1]
+                self.assertIn(label, line)
+                self.assertEqual(line.count('█'), filled)
+                self.assertIn(f'  {amount} / 100 credits', line)
+                pipe = cli.format_usage({}, [pool], usage_display=mode)
+                self.assertIn(f'credits={amount}/100', pipe)
+
+    def test_usage_screen_and_pipe(self):
         import datetime
 
         soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=9)
@@ -2064,13 +2121,13 @@ if name == 'codex': sys.exit(1)
         wide = cli.usage_screen(summary, probes, 100, 'ko')
         day = '%d/%d %s' % (soon.astimezone().month, soon.astimezone().day,
                             soon.astimezone().strftime('%H:%M'))
-        self.assertEqual(wide[:3], ['Claude', '├ ' + '█' * 19 + '░   97%  5시간 · ' + day + ' 초기화',
-                                    '└ ' + '█' * 2 + '░' * 18 + '    9%  주간'])
+        self.assertEqual(wide[:3], ['Claude', '├ ' + '█' * 19 + '░   97% 남음  5시간 · ' + day + ' 초기화',
+                                    '└ ' + '█' * 2 + '░' * 18 + '    9% 남음  주간'])
         self.assertIn('Antigravity · Claude·GPT', wide)
-        self.assertIn('└ ' + '█' * 20 + '  100%  주간', wide)
+        self.assertIn('└ ' + '█' * 20 + '  100% 남음  주간', wide)
         self.assertIn('└ 확인 못 함 · exit code 1', wide)
         narrow = cli.usage_screen(summary, probes, 40, 'en')
-        self.assertEqual(narrow[1], '├ ' + '█' * 10 + '   97%  5h · ' + day)
+        self.assertEqual(narrow[1], '├ ' + '█' * (19 - len(day)) + '   97% left  5h · ' + day)
         self.assertIn('Antigravity · Claude & GPT', narrow)
         colored = '\n'.join(cli.usage_screen(summary, probes, 100, 'en', color=True))
         self.assertIn('\x1b[32m', colored)

@@ -1387,6 +1387,12 @@ def _usage_checker(run):
                     **({'targets': probes_targets} if probes_targets else {}))
             target = targets_cache[key]
             quota_provider, account = target
+            # An unrecognized dsh upstream has no implicit quota requirement.
+            strict = run.max_usage is not None
+            if quota_provider == 'dsh' and not any(
+                    usage._matches_account(row, account, strict) and
+                    usage._matches_quota_provider(row, 'dsh', strict) for row in probes):
+                return '', warnings
             reason, warning = usage.check_quota(probes, quota_provider, run.max_usage, account=account)
             if not reason and run.max_usage is not None and run.max_usage > 90:
                 reason, warning = usage.check_quota(probes, quota_provider, account=account)

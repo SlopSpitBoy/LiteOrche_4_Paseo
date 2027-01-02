@@ -451,6 +451,7 @@ PARALLEL_CHOICES = ('auto', 'prefer', 'ask', 'off')
 BRIEFING_CHOICES = ('show', 'confirm', 'off')
 FINISH_CHOICES = ('local', 'commit', 'merge', 'ask')
 LANGUAGE_CHOICES = ('ko', 'en')
+USAGE_DISPLAY_CHOICES = ('remaining', 'used')
 
 
 def validate_setting(name, value):
@@ -465,6 +466,10 @@ def validate_setting(name, value):
     if name == 'briefing':
         if value not in BRIEFING_CHOICES:
             raise ProfileError('settings.briefing must be one of: ' + ', '.join(BRIEFING_CHOICES))
+        return value
+    if name == 'usage_display':
+        if value not in USAGE_DISPLAY_CHOICES:
+            raise ProfileError('settings.usage_display must be one of: ' + ', '.join(USAGE_DISPLAY_CHOICES))
         return value
     if name == 'language':
         if value not in LANGUAGE_CHOICES:
@@ -526,7 +531,8 @@ def saved_briefing(home=None):
 
 def load_setting(name, home=None):
     settings = _settings(_read_json(_resolve_home(home) / GLOBAL_FILENAME))
-    default = {'parallel': 'auto', 'briefing': 'show', 'finish': 'ask'}.get(name, 2)
+    default = {'parallel': 'auto', 'briefing': 'show', 'finish': 'ask',
+               'usage_display': 'remaining'}.get(name, 2)
     return validate_setting(name, settings.get(name, default))
 
 

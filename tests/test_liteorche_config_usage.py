@@ -830,6 +830,7 @@ class UsageProbeTests(unittest.TestCase):
         failed = dict(provider='claude', status='error', error='timeout')
         good = dict(name='claude-local', provider='claude', status='ok', label='5h', remaining_percent=50)
         with patch.dict(os.environ, LITEORCHE_HOME=str(self.home)), \
+                patch.object(usage_mod, '_credit_accounts', return_value=[]), \
                 patch.object(usage_mod, 'run_usage_probes', return_value=[failed]), \
                 patch.object(usage_mod, 'read_codex_local_quota', return_value=[]) as codex, \
                 patch.object(usage_mod, 'read_agy_local_quota', return_value=[]) as agy, \
@@ -1099,6 +1100,229 @@ class AccountQuotaTests(unittest.TestCase):
         self.response.status = 200
         self.window = dict(used_percent=10, reset_at=4102444800, limit_window_seconds=18000)
         self.wham()
+
+    def test_codebuddy_discovery_credit_balance_and_privacy(self):
+        path = self.home / 'CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info'
+        email = self.workspace + '@example.invalid'
+        _write_json(path, dict(auth=dict(accessToken=self.token),
+                               account=dict(userId=self.workspace, email=email)))
+        env = {'XDG_DATA_HOME': str(self.home)}
+        self.response.read.return_value = json.dumps(dict(data=dict(
+            CycleRemainCapacity=3, CycleTotalCapacity=12, TotalCredits=50))).encode()
+        with patch.object(sys, 'platform', 'linux'):
+            row, = usage_mod.load_and_run_usage_probes(self.home, env=env)
+        self.HTTPSConnection.assert_called_once_with('www.codebuddy.ai', timeout=5)
+        args, kwargs = self.conn.request.call_args
+        self.assertEqual(args, ('POST', '/billing/meter/get-user-resource-summary'))
+        self.assertEqual(kwargs['body'], b'{}')
+        self.assertEqual(kwargs['headers']['X-User-Id'], self.workspace)
+        self.assertEqual(row['remaining_percent'], 25)
+        self.assertEqual(row['credits_unit'], 'credits')
+        self.assertIn('***', row['account_email'])
+        for private in (email, self.token, self.workspace):
+            self.assertNotIn(private, json.dumps(row))
+        self.response.read.return_value = b'{"data":{"TotalCredits":0}}'
+        row, = usage_mod.load_and_run_usage_probes(self.home, env={'CODEBUDDY_AUTH_STORE': str(path)})
+        self.assertEqual(usage_mod.check_quota([row], 'codebuddy')[0], 'codebuddy balance exhausted')
+
+    def test_codebuddy_inaccessible_auth_does_not_interrupt_discovery(self):
+        folder = self.home / 'Library/Application Support/CodeBuddyExtension/Data/Public/auth'
+        original = Path.is_file
+        denied = set()
+
+        def sandbox(path):
+            if 'CodeBuddyExtension' in path.parts:
+                denied.add(path)
+                raise PermissionError
+            return original(path)
+
+        with patch.object(sys, 'platform', 'darwin'), patch.object(Path, 'is_file', sandbox):
+            accounts, _, _ = usage_mod._discover_accounts(self.home, {})
+            self.assertNotIn('codebuddy', [account.provider for account in accounts])
+            self.assertIn(folder.resolve() / 'Tencent-Cloud.coding-copilot.info', denied)
+            env = {'CODEBUDDY_AUTH_STORE': str(folder)}
+            self.assertEqual(usage_mod.load_and_run_usage_probes(self.home, env=env), [])
+            self.assertIn(folder.resolve(), denied)
+        self.HTTPSConnection.assert_not_called()
+
+    def test_codebuddy_empty_api_base_uses_auth_domain(self):
+        path = self.home / 'auth.info'
+        _write_json(path, dict(auth=dict(accessToken=self.token, domain='www.codebuddy.cn')))
+        self.response.read.return_value = b'{"data":{"TotalCredits":"42"}}'
+        env = {'CODEBUDDY_AUTH_FILE_PATH': str(path), 'CODEBUDDY_USAGE_API_BASE': ''}
+        row, = usage_mod.load_and_run_usage_probes(self.home, env=env)
+        self.HTTPSConnection.assert_called_once_with('www.codebuddy.cn', timeout=5)
+        self.assertEqual((row['status'], row['balance']), ('ok', 42))
+
+    def test_codebuddy_pool_priority_and_string_balances(self):
+        path = self.home / 'auth.info'
+        _write_json(path, dict(auth=dict(accessToken=self.token)))
+        data = dict(Packages=[dict(CycleTotalCapacity='400', CycleRemainCapacity='300'),
+                              dict(CycleTotalCapacity='600', CycleRemainCapacity='500')],
+                    CreditGroups=[dict(CycleTotalCapacity='20', CycleRemainCapacity='10')],
+                    TotalCredits='12.40')
+
+        def fetch(code=0):
+            self.response.read.return_value = json.dumps(dict(code=code, data=data)).encode()
+            row, = usage_mod.load_and_run_usage_probes(self.home, env={'CODEBUDDY_AUTH_FILE_PATH': str(path)})
+            return row
+
+        row = fetch()
+        self.assertEqual((row['credits_remaining'], row['credits_total'], row['remaining_percent']),
+                         (800, 1000, 80))
+        data['Packages'] = [dict(CycleTotalCapacity='0', CycleRemainCapacity='0')]
+        self.assertEqual(fetch()['remaining_percent'], 50)
+        data['CreditGroups'] = []
+        row = fetch()
+        self.assertEqual((row['balance'], row['unit'], row['remaining_percent']), (12.4, 'credits', None))
+        self.assertEqual(fetch(1)['error'], 'invalid response')
+
+    def test_credit_paths_and_hosts_are_restricted(self):
+        file = self.home / 'auth.info'
+        env = {'CODEBUDDY_AUTH_FILE_PATH': str(file)}
+        for domain, base in [('codebuddy.ai.invalid', 'https://workbuddy.cn'),
+                             ('codebuddy.cn', 'http://codebuddy.ai'),
+                             ('workbuddy.ai', 'https://codebuddy.ai@invalid.test')]:
+            _write_json(file, dict(auth=dict(accessToken=self.token, domain=domain)))
+            usage_mod.load_and_run_usage_probes(self.home, env=dict(env, CODEBUDDY_USAGE_API_BASE=base))
+        outside = self.home.parent / 'other'
+        outside.mkdir()
+        (outside / '.env').write_text('DEEPSEEK_API_KEY=' + self.token)
+        file.rename(outside / file.name)
+        env.update(DSH_HOME=str(outside), CODEBUDDY_AUTH_FILE_PATH=str(outside / file.name))
+        self.assertEqual(usage_mod.load_and_run_usage_probes(self.home, env=env), [])
+        self.HTTPSConnection.assert_not_called()
+
+    def test_deepseek_balance_and_patch_mapping(self):
+        folder = self.home / '.dsh'
+        folder.mkdir()
+        (folder / '.env').write_text('export DEEPSEEK_API_KEY="' + self.token + '"\n')
+        self.response.read.return_value = b'{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"1.25"}]}'
+        profiles = {'plain': dict(provider='dsh')}
+        for name, value in [('official', 'deepseek-official'), ('other', 'fireworks'),
+                            ('mixed', 'deepseek-official\n    provider: fireworks')]:
+            file = self.home / (name + '.yaml')
+            file.write_text('- id: agent-default-model\n  config:\n    provider: ' + value)
+            profiles[name] = dict(provider='dsh', args=['--patch', str(file)])
+        self.configure(profiles)
+        targets = {}
+        row, = usage_mod.load_and_run_usage_probes(self.home, targets_out=targets)
+        self.HTTPSConnection.assert_called_once_with('api.deepseek.com', timeout=5)
+        self.assertEqual(self.conn.request.call_args.args, ('GET', '/user/balance'))
+        self.assertEqual((row['balance'], row['currency'], row['remaining_percent']), (1.25, 'USD', None))
+        self.assertEqual(usage_mod.check_quota([row], 'deepseek', 10), ('', ''))
+        for name in profiles:
+            self.assertEqual(targets[name], ('deepseek' if name in ('official', 'plain') else 'dsh', None))
+
+    def test_dsh_model_and_inline_patch_targets(self):
+        profiles = {}
+        folder = self.home / '.dsh'
+        folder.mkdir()
+        (folder / '.env').write_text('DEEPSEEK_API_KEY=' + self.token)
+        for name, provider in [('first', 'fireworks'), ('second', 'deepseek-official'), ('missing', None)]:
+            path = self.home / (name + '.yaml')
+            if provider:
+                path.write_text('- id: agent-default-model\n  config:\n    provider: ' + provider)
+            profiles[name] = dict(provider='dsh', model=str(path))
+        self.configure(profiles, providers={'dsh': dict(command=['dsh'], format='text', write_args=[],
+                                                       model_args=['--patch', '{model}'])})
+        for name, profile in profiles.items():
+            expected = 'deepseek' if name == 'second' else 'dsh'
+            for spec in (name, 'dsh/' + profile['model'], 'dsh:' + profile['model']):
+                self.assertEqual(usage_mod.resolve_quota_target(spec, self.home), (expected, None))
+
+    def test_deepseek_prefers_funded_currency(self):
+        self.response.read.return_value = json.dumps(dict(is_available=True, balance_infos=[
+            dict(currency='CNY', total_balance='0'), None, dict(currency='USD', total_balance='5')])).encode()
+        rows = usage_mod.load_and_run_usage_probes(self.home, env={'DEEPSEEK_API_KEY': self.token})
+        self.assertEqual([(r['currency'], r['balance']) for r in rows], [('USD', 5)])
+        self.assertEqual(usage_mod.check_quota(rows, 'deepseek', 80), ('', ''))
+
+    def test_dsh_probe_keeps_quota_limits_with_or_without_provider_hint(self):
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='dsh', remaining_percent=10))
+        for account, hint in ((None, 'dsh'), ('worker', 'dsh'), ('worker', None)):
+            spec = dict(argv=[sys.executable])
+            if hint:
+                spec['provider'] = hint
+            if account:
+                spec['profile'] = account
+            self.configure({'worker': dict(provider='dsh')}, usage_probes=[spec])
+            targets = {}
+            rows = usage_mod.load_and_run_usage_probes(self.home, include_builtin=False,
+                        env={'DEEPSEEK_API_KEY': self.token}, targets_out=targets)
+            self.assertEqual(targets['worker'], ('dsh', account))
+            if not account:
+                self.assertEqual(usage_mod.resolve_quota_target('dsh', targets=targets,
+                                  env={'DEEPSEEK_API_KEY': self.token}), ('dsh', None))
+            self.assertIn('limit 90%', usage_mod.check_quota(rows, 'dsh', account=account)[0])
+            rows[0].update(label='weekly', reset_at=(usage_mod._utcnow() + timedelta(hours=1)).isoformat())
+            self.assertEqual(usage_mod.check_quota(rows, 'dsh', account=account), ('', ''))
+            self.assertIn('limit 75%', usage_mod.check_quota(rows, 'dsh', 75, account=account)[0])
+            rows[0]['remaining_percent'] = 5
+            self.assertIn('limit 95%', usage_mod.check_quota(rows, 'dsh', account=account)[0])
+
+    def test_provider_wide_dsh_output_routes_plain_and_official_workers(self):
+        path = self.home / 'official.yaml'
+        path.write_text('- id: agent-default-model\n  config:\n    provider: deepseek-official')
+        profiles = {'plain': dict(provider='dsh'), 'official': dict(provider='dsh', model=str(path))}
+        env = {'DEEPSEEK_API_KEY': self.token}
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='dsh', remaining_percent=10))
+        argv = [sys.executable]
+        for config in ([dict(argv=argv)], argv, [argv], {'custom': argv}):
+            self.configure(profiles, usage_probes=config)
+            targets = {}
+            rows = usage_mod.load_and_run_usage_probes(self.home, include_builtin=False,
+                                                       env=env, targets_out=targets)
+            for name in ('plain', 'official', 'dsh', 'dsh/' + str(path)):
+                target = usage_mod.resolve_quota_target(name, self.home, env, targets=targets)
+                self.assertEqual(target, ('dsh', None))
+            self.assertIn('limit 90%', usage_mod.check_quota(rows, 'dsh')[0])
+            rows[0].update(label='weekly', reset_at=(usage_mod._utcnow() + timedelta(hours=1)).isoformat())
+            self.assertEqual(usage_mod.check_quota(rows, 'dsh'), ('', ''))
+            self.assertIn('limit 75%', usage_mod.check_quota(rows, 'dsh', 75)[0])
+            rows[0]['remaining_percent'] = 5
+            self.assertIn('limit 95%', usage_mod.check_quota(rows, 'dsh')[0])
+
+    def test_bound_deepseek_output_keeps_official_balance(self):
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='deepseek', remaining_percent=80))
+        self.response.read.return_value = json.dumps(dict(is_available=True, balance_infos=[
+            dict(currency='USD', total_balance='0')])).encode()
+        for default in (True, False):
+            key = {'DEEPSEEK_API_KEY': self.token}
+            profile = dict(provider='dsh', env={} if default else key)
+            self.configure({'worker': profile}, usage_probes=[dict(profile='worker', argv=[sys.executable])])
+            targets = {}
+            rows = usage_mod.load_and_run_usage_probes(self.home, env=key if default else {}, targets_out=targets)
+            provider, account = usage_mod.resolve_quota_target('worker', targets=targets)
+            self.assertEqual((provider, account), ('deepseek', None if default else 'worker'))
+            self.assertEqual([row.get('account') for row in rows], [account, account])
+            self.assertEqual(usage_mod.check_quota(rows, provider, account=account)[0], 'deepseek balance exhausted')
+
+    def test_credit_clamping_and_shared_api_base(self):
+        data = {'Packages': [dict(CycleTotalCapacity=total, CycleRemainCapacity=left)
+                             for total, left in ((0, 100), (-10, 2), (100, -50), (100, 120))]}
+        fields = usage_mod._codebuddy_credits(data)
+        self.assertEqual((fields['credits_remaining'], fields['credits_total']), (100, 200))
+        for left, expected in [(-50, 0), (120, 100)]:
+            fields = usage_mod._credit_fields(dict(credits_remaining=left, credits_total=100))
+            self.assertEqual(fields['credits_remaining'], expected)
+        self.configure({'first': dict(provider='codebuddy', env={'CODEBUDDY_USAGE_API_BASE': 'https://workbuddy.ai'}),
+                        'second': dict(provider='codebuddy')})
+        account, = usage_mod._credit_accounts(usage_mod.load_profiles(self.home), self.home, {})
+        self.assertEqual(account.api_base, 'https://workbuddy.ai')
+
+    def test_external_credit_and_balance(self):
+        self.run.return_value.returncode = 0
+        for payload in (dict(remaining_credits=2, total_credits=8), dict(credits_remaining=2, credits_total=8)):
+            self.run.return_value.stdout = json.dumps(dict(payload, provider='custom', unit='points'))
+            row, = usage_mod.run_usage_probes([[sys.executable]])
+            self.assertEqual((row['remaining_percent'], row['credits_unit']), (25, 'points'))
+        self.run.return_value.stdout = json.dumps(dict(provider='custom', balance=1, is_available=False))
+        row, = usage_mod.run_usage_probes([[sys.executable]])
+        self.assertEqual(usage_mod.check_quota([row], 'custom', 80)[0], 'custom balance exhausted')
 
     def wham(self):
         self.response.read.return_value = json.dumps({'rate_limit': {
@@ -1577,7 +1801,8 @@ class CodexLocalQuotaTests(unittest.TestCase):
             with patch.object(usage_mod, 'load_usage_probes', return_value={}), \
                     patch.object(usage_mod, 'read_claude_local_quota', return_value=[]), \
                     patch.object(usage_mod, 'read_agy_local_quota', return_value=[]), \
-                    patch.object(usage_mod, 'read_grok_local_quota', return_value=[]):
+                    patch.object(usage_mod, 'read_grok_local_quota', return_value=[]), \
+                    patch.object(usage_mod, '_credit_accounts', return_value=[]):
                 self.assertEqual(usage_mod.load_and_run_usage_probes(timeout=5, strict=True), [])
 
     def test_load_and_run_appends_codex_local_only_when_no_ok_codex_probe(self):
