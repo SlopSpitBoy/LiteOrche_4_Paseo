@@ -1357,26 +1357,42 @@ def _usage_checker(run):
     config_home = profile_home_for(run.home, run.env)
     budget = checked = None
     interval, probes = 0, []
+    targets_cache = {}
+    probes_targets = {}
     warned = set()
 
     def check(step):
-        nonlocal budget, interval, checked, probes
+        nonlocal budget, interval, checked, probes, probes_targets
         if budget is None:
             interval, budget = load_budget(config_home)
         provider = resolve_profile(step['provider'], home=config_home, project_dir=step.get('usage_cwd', run.cwd))['provider']
         reason, warnings = usage.check_budget(root, provider, budget.get(provider, {}))
         if not reason:
             if checked is None or time.monotonic() - checked >= interval * 60:
-                probes = usage.load_and_run_usage_probes(
-                    home=config_home, strict=run.max_usage is not None, env=run.env)
+                probes_targets = {}
+                options = dict(home=config_home, strict=run.max_usage is not None, env=run.env)
+                try:
+                    probes = usage.load_and_run_usage_probes(**options, targets_out=probes_targets)
+                except TypeError as exc:
+                    if 'targets_out' not in str(exc):
+                        raise
+                    probes = usage.load_and_run_usage_probes(**options)
                 checked = time.monotonic()
                 warned.clear()
-            reason, warning = usage.check_quota(probes, provider, run.max_usage)
+                targets_cache.clear()
+            key = step['provider'], provider
+            if key not in targets_cache:
+                targets_cache[key] = usage.resolve_quota_target(
+                    step['provider'], home=config_home, env=run.env, fallback_provider=provider,
+                    **({'targets': probes_targets} if probes_targets else {}))
+            target = targets_cache[key]
+            quota_provider, account = target
+            reason, warning = usage.check_quota(probes, quota_provider, run.max_usage, account=account)
             if not reason and run.max_usage is not None and run.max_usage > 90:
-                reason, warning = usage.check_quota(probes, provider)
-            if warning and provider not in warned:
+                reason, warning = usage.check_quota(probes, quota_provider, account=account)
+            if warning and target not in warned:
                 warnings.append(warning)
-                warned.add(provider)
+                warned.add(target)
         return reason, warnings
 
     return check

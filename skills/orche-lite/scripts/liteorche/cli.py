@@ -1022,20 +1022,37 @@ def cmd_usage(args):
 
 def _with_codex_resets(probes):
     """For the screen only: show a Codex limit whose reset time has passed as full."""
-    if any(p.get('provider') == 'codex' and p.get('name') != 'codex-local' and p.get('status') == 'ok'
-           and p.get('remaining_percent') is not None for p in probes):
-        return probes  # a user probe replaces the built-in reading
-    try:
-        estimated = usage.read_codex_local_quota(estimate_reset=True)
-    except Exception:
-        return probes
-    if not estimated:
-        return probes
-    names = [p.get('name') for p in probes]
-    at = next((names.index(name) for name in ('codex-local', 'claude-local', 'agy-local', 'grok-local')
-               if name in names), len(names))
-    rest = [p for p in probes if p.get('name') != 'codex-local']
-    return rest[:at] + estimated + rest[at:]
+    return usage.with_codex_local_resets(probes)
+
+
+def _usage_accounts(probes, lang=None):
+    accounts = {}
+    for probe in probes:
+        provider = probe.get('provider') or probe.get('name')
+        key = probe.get('account') or None
+        accounts.setdefault(provider, {}).setdefault(key, []).append(probe)
+    titles = {}
+    if lang is not None:
+        for provider, groups in accounts.items():
+            by_title = {}
+            for index, (key, rows) in enumerate(groups.items(), 1):
+                title = next((r['account_label'] for r in rows if r.get('account_label')), None)
+                if not title and len(groups) > 1:
+                    fallback = ('계정 ' if lang == 'ko' else 'Account ') + str(index)
+                    title = next((r['account_email'] for r in rows if r.get('account_email')), fallback)
+                if title:
+                    by_title.setdefault(_clean(title), []).append(key)
+            for title, keys in by_title.items():
+                for index, key in enumerate(keys, 1):
+                    titles[provider, key] = title if len(keys) == 1 else f'{title} ({index})'
+    for probe in probes:
+        provider = probe.get('provider') or probe.get('name')
+        key = probe.get('account') or None
+        if lang is None:
+            display = probe.get('account_label') or ((key or 'default') if len(accounts[provider]) > 1 else None)
+        else:
+            display = titles.get((provider, key))
+        yield probe, display
 
 
 _USAGE_WORDS = {
@@ -1086,7 +1103,7 @@ def usage_screen(summary, probes, columns, lang, *, since_hours=None, color=Fals
     width, narrow = columns - 1, columns < NARROW_COLUMNS
     cells = 10 if narrow else 20
     groups = {}
-    for probe in probes:
+    for probe, display in _usage_accounts(probes, lang):
         provider = _clean(probe.get('provider') or probe.get('name') or '?')
         window = _clean(probe.get('label') or '')
         title = {'codex': 'Codex', 'claude': 'Claude'}.get(provider, provider)
@@ -1097,6 +1114,8 @@ def usage_screen(summary, probes, columns, lang, *, since_hours=None, color=Fals
                 if window.lower().startswith(prefix + '-'):
                     title, window = 'Antigravity · ' + name, window[len(prefix) + 1:]
                     break
+        if display:
+            title += ' · ' + _clean(display)
         weekly = window == 'weekly'
         if window in ('5h', 'weekly', 'monthly', 'current'):
             window = words[window]
@@ -1115,11 +1134,11 @@ def usage_screen(summary, probes, columns, lang, *, since_hours=None, color=Fals
             reset = probe.get('reset_at')
             parts = [window, _reset_text(reset, words, narrow) if reset and left < 100 else '']
         detail = ' · '.join(part for part in parts if part)
-        groups.setdefault(title, []).append(
+        groups.setdefault((title, probe.get('account') or None), []).append(
             (weekly, meter + '  ' + detail if meter else detail, meter, tone))
 
     lines = []
-    for title, rows in groups.items():
+    for (title, _account), rows in groups.items():
         lines.extend(([''] if lines else []) + [_fit(title, width)])
         rows.sort(key=lambda row: row[0])  # stable: only weekly moves down
         for index, (_, body, meter, tone) in enumerate(rows):
@@ -1157,7 +1176,7 @@ def format_usage(summary, probes):
         return engine._one_line(str(value))[:limit]
 
     lines = []
-    for probe in probes:
+    for probe, display in _usage_accounts(probes):
         line = ' '.join(short(value) for value in
                         (probe.get('name'), probe.get('provider'), probe.get('label')) if value)
         if probe.get('status') == 'ok':
@@ -1168,6 +1187,8 @@ def format_usage(summary, probes):
         else:
             # A probe's stderr may hold anything, so only its exit code is shown.
             line += ' ERROR: ' + short(str(probe.get('error')).split(':')[0], 80)
+        if display:
+            line += ' account=' + short(display)
         lines.append(line)
     if not probes:
         lines.append('probes: none (no quota data)')

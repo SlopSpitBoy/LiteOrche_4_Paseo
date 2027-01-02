@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1955,6 +1956,89 @@ if name == 'codex': sys.exit(1)
                     self.assertLessEqual(watch._width(line), columns, line)
         text = ''.join(line.strip() for line in watch.render([approval], 8, None, 'en'))
         self.assertIn(approval['request_id'], text)  # wrapped, never cut
+
+    def test_usage_single_account_exact_output(self):
+        probes = [dict(name=provider + '-local', provider=provider, account=provider + '-only', account_email='a***@example.org',
+                       status='ok', label=label, remaining_percent=100)
+                  for provider, label in [('claude', '5h'), ('codex', '5h'),
+                                          ('agy', 'gemini-5h'), ('agy', '3p-5h')]]
+        bar = '└ ' + '█' * 20 + '  100%  5시간'
+        self.assertEqual(cli.usage_screen({}, probes, 100, 'ko'), [
+            'Claude', bar, '', 'Codex', bar, '', 'Antigravity · Gemini', bar, '',
+            'Antigravity · Claude·GPT', bar, '', '누적 기록: 없음'])
+        self.assertEqual(cli.format_usage({}, probes),
+                         'claude-local claude 5h remaining=100%\n'
+                         'codex-local codex 5h remaining=100%\n'
+                         'agy-local agy gemini-5h remaining=100%\n'
+                         'agy-local agy 3p-5h remaining=100%\nledger: empty')
+
+    def test_usage_account_groups_and_width(self):
+        base = dict(name='q', provider='claude', label='5h', status='ok', remaining_percent=75)
+        probes = [base, dict(base, account='work', remaining_percent=25), dict(base, label='weekly')]
+        self.assertEqual(cli.format_usage({}, probes),
+                         'q claude 5h remaining=75% account=default\n'
+                         'q claude 5h remaining=25% account=work\n'
+                         'q claude weekly remaining=75% account=default\nledger: empty')
+        for lang, default in [('ko', '계정 '), ('en', 'Account ')]:
+            for columns in (24, 40, 100):
+                for color in (False, True):
+                    with self.subTest(lang=lang, columns=columns, color=color):
+                        lines = cli.usage_screen({}, probes, columns, lang, color=color)
+                        self.assertEqual(lines[0], 'Claude · ' + default + '1')
+                        self.assertIn('75%', lines[1])
+                        self.assertIn('75%', lines[2])
+                        self.assertEqual(lines[4], 'Claude · ' + default + '2')
+                        self.assertIn('25%', lines[5])
+                        if columns == 40 and color:
+                            self.assertIn('\x1b[', lines[1])
+                        for line in lines:
+                            visible = re.sub(r'\x1b\[[0-9;]*m', '', line)
+                            self.assertLess(cli._width(visible), columns, line)
+
+    def test_usage_custom_account_label(self):
+        row = dict(name='q', provider='codex', account='work', account_label='팀',
+                   status='ok', remaining_percent=42)
+        for probes in ([row], [row, dict(row, account='other', account_label='팀')]):
+            lines = cli.usage_screen({}, probes, 40, 'en')
+            expected = ['Codex · 팀'] if len(probes) == 1 else ['Codex · 팀 (1)', 'Codex · 팀 (2)']
+            self.assertEqual([line for line in lines if line.startswith('Codex')], expected)
+            self.assertEqual(cli.format_usage({}, probes),
+                             'q codex remaining=42% account=팀\n' * len(probes) + 'ledger: empty')
+
+    def test_screen_account_names_are_private_to_the_terminal(self):
+        row = dict(provider='claude', name='q', status='ok', remaining_percent=42)
+        email = 'al***e@example.org'
+        probes = [dict(row, account_email=email, account_label='Team'),
+                  dict(row, account='internal-a', account_email=email),
+                  dict(row, account='internal-b', account_email=email),
+                  dict(row, account='internal-c')]
+        lines = cli.usage_screen({}, probes, 100, 'en')
+        self.assertEqual([s for s in lines if s.startswith('Claude')], [
+            'Claude · Team', 'Claude · ' + email + ' (1)', 'Claude · ' + email + ' (2)',
+            'Claude · Account 4'])
+        self.assertNotIn('internal-', '\n'.join(lines))
+        pipe = cli.format_usage({}, probes)
+        self.assertNotIn(email, pipe)
+        self.assertIn('account=internal-a', pipe)
+        self.assertIn('account=Team', pipe)
+
+    def test_usage_codex_resets_only_local_account(self):
+        sessions = self.root / 'sessions'
+        sessions.mkdir()
+        limits = {'primary': {'used_percent': 90, 'resets_at': 1}}
+        (sessions / 'log.jsonl').write_text(json.dumps({'rate_limits': limits}), encoding='utf-8')
+        accounts = [cli.usage._Account('codex', folders=[self.root], key=key)
+                    for key in (None, 'local')]
+        live = dict(name='codex-local', provider='codex', status='ok', label='5h',
+                    remaining_percent=37, _oauth=True)
+        local = dict(live, account='local', _oauth=False, remaining_percent=10)
+        with patch.object(cli.usage, '_discover_accounts', return_value=(accounts, {}, {})):
+            rows = cli._with_codex_resets([live, local])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], live)
+        self.assertEqual(rows[1]['account'], 'local')
+        self.assertEqual(rows[1]['remaining_percent'], 100)
+        self.assertEqual(local['remaining_percent'], 10)
 
     def test_usage_screen_and_unchanged_pipe(self):
         import datetime

@@ -1890,6 +1890,27 @@ class RunAndBatchTests(OrchestrationTestBase):
                 self.assertEqual(probes.call_args.kwargs['home'], expected)
                 self.assertTrue(probes.call_args.kwargs['strict'])
 
+    def test_usage_checker_shares_claude_profile_with_target_mapping(self):
+        for name, data in {
+            'profiles.json': {'profiles': {'linked': dict(provider='pi', model='anthropic/model')}},
+            '.claude/.credentials.json': {'claudeAiOauth': {'accessToken': 'local'}},
+            '.claude/.claude.json': {'oauthAccount': dict(accountUuid='u', organizationUuid='o')},
+            '.pi/agent/auth.json': {'anthropic': dict(type='oauth', access='second')},
+        }.items():
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data), encoding='utf-8')
+        profile = {'account': {'uuid': 'u'}, 'organization': {'uuid': 'o'}}
+        quota = {'five_hour': {'utilization': 25, 'resets_at': '2099-01-01T00:00:00Z'}}
+        run = Namespace(home=self.home, env={}, cwd=self.root, max_usage=90)
+        with patch.object(orch, 'profile_home_for', return_value=self.home), \
+                patch.object(orch.usage, 'load_and_run_usage_probes', self.load_probes), \
+                patch.object(orch.usage, '_oauth_get', side_effect=[(profile, None), (quota, None),
+                                                                   (None, 'HTTP 401')]) as get:
+            reason, _ = orch._usage_checker(run)({'provider': 'linked'})
+        self.assertFalse(reason, reason)
+        self.assertEqual([call.args[1] for call in get.call_args_list], ['/api/oauth/profile', '/api/oauth/usage'])
+
     def test_api_and_cli_probe_path_and_home(self):
         marker = self.root / 'seen.txt'
         python = Path(sys.executable)
@@ -1959,6 +1980,83 @@ class RunAndBatchTests(OrchestrationTestBase):
                     launch.assert_called_once()
                     self.assertTrue(result['finished'])
                     self.assertEqual('WARNING: codex quota lookup failed' in result['output'], provider == 'codex')
+
+    def test_codex_quota_isolated_by_account(self):
+        config = self.home / '.liteorche'
+        config.mkdir(exist_ok=True)
+        profiles = {name: dict(provider='codex', env={'CODEX_HOME': str(config / name)})
+                    for name in ('a', 'b')}
+        (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles)))
+        rows = [dict(provider='codex', account=name, status='ok', remaining_percent=left)
+                for name, left in [('a', 5), ('b', 90)]]
+        for name in profiles:
+            plan = dict(cwd=str(self.root), steps=[self._step('first', provider=name)], max_usage=98)
+            with self.subTest(account=name), \
+                    patch.object(orch.usage, 'load_and_run_usage_probes', return_value=rows), \
+                    patch.object(orch.Run, 'run_step', side_effect=lambda step, row: row.update(status='DONE')) as launch:
+                result = cli.api.run(plan, self.root / f'{name}.json', run_id=f'account-{name}', home=self.home)
+                if name == 'a':
+                    self.assertEqual(result['status'], 'limit')
+                    self.assertIn('95% used', result['output'])
+                    launch.assert_not_called()
+                else:
+                    self.assertTrue(result['finished'])
+                    launch.assert_called_once()
+
+    def _pi_quota_guard(self, model, prefix, upstream, auth_type='oauth'):
+        config = self.home / '.liteorche'
+        agent = config / '.pi' / 'agent'
+        agent.mkdir(parents=True, exist_ok=True)
+        auth = {prefix: dict(type=auth_type, access='test-token')}
+        (agent / 'auth.json').write_text(json.dumps(auth))
+        profiles = {'worker': dict(provider='pi', model=model)}
+        (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles)))
+        orch.usage.load_and_run_usage_probes.return_value = [
+            dict(provider=upstream, account='worker', status='ok', remaining_percent=10)]
+        return orch.launch_guard(home=self.home)
+
+    def test_pi_oauth_blocks_at_default_quota(self):
+        for prefix, upstream in [('openai-codex', 'codex'), ('anthropic', 'claude')]:
+            with self.subTest(prefix=prefix):
+                guard = self._pi_quota_guard(prefix + '/model', prefix, upstream)
+                with self.assertRaisesRegex(ValueError, upstream + ' quota reached'):
+                    guard('worker', self.root)
+
+    def test_pi_does_not_guess_quota_for_short_model_or_api_key(self):
+        for model, kind in [('model', 'oauth'), ('openai-codex/model', 'api_key')]:
+            with self.subTest(model=model):
+                guard = self._pi_quota_guard(model, 'openai-codex', 'codex', kind)
+                orch.usage.load_and_run_usage_probes.return_value.append(
+                    dict(provider='codex', status='ok', remaining_percent=10))
+                guard('worker', self.root)
+
+    def test_project_only_profile_uses_default_provider_quota(self):
+        local = dict(profiles={'reviewer': dict(provider='codex')})
+        (self.root / '.liteorche.json').write_text(json.dumps(local))
+        orch.usage.load_and_run_usage_probes.return_value = [
+            dict(provider='codex', status='ok', remaining_percent=5)]
+        with self.assertRaisesRegex(ValueError, 'codex quota reached.*95% used'):
+            orch.launch_guard(home=self.home)('reviewer', self.root)
+
+    def test_quota_targets_expire_with_probes(self):
+        guard = orch.launch_guard(home=self.home)
+        with patch.object(orch, 'load_budget', return_value=(1, {})), \
+                patch.object(orch.time, 'monotonic', return_value=0) as clock, \
+                patch.object(orch.usage, 'resolve_quota_target', return_value=('codex', None)) as target:
+            guard('codex', self.root)
+            guard('codex', self.root)
+            target.assert_called_once()
+            clock.return_value = 60
+            guard('codex', self.root)
+            self.assertEqual(target.call_count, 2)
+            self.assertEqual(orch.usage.load_and_run_usage_probes.call_count, 2)
+
+    def test_project_pi_override_does_not_change_global_quota_target(self):
+        guard = self._pi_quota_guard('openai-codex/model', 'openai-codex', 'codex')
+        local = dict(profiles={'worker': dict(provider='pi', model='anthropic/other')})
+        (self.root / '.liteorche.json').write_text(json.dumps(local))
+        with self.assertRaisesRegex(ValueError, 'codex quota reached'):
+            guard('worker', self.root)
 
     def test_explicit_quota_rechecks_on_resume(self):
         plan = dict(cwd=str(self.root), steps=[self._step('first')], max_usage=75)

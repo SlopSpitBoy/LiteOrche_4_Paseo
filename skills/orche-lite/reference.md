@@ -81,11 +81,17 @@ Plan format and templates: [repository](https://github.com/SlopSpitBoy/Orche-lit
   - Weekly window: from 75% used, prefer a peer (skip if it resets within 24 h and use that account first).
   - Unknown reset time: apply normal limits; stop if no approved route remains.
 - **Quota sources:**
-  - Codex: local session telemetry. Claude: read-only from local Claude login (sent only to Anthropic, never stored).
+  - Codex: local session telemetry; Pi OAuth accounts, and additional accounts without usable local data, are read live from OpenAI. Claude: read-only from local Claude login (sent only to Anthropic, never stored).
   - Antigravity (`agy`): built-in via `agy usage --json`. Grok (`grok`): built-in via local login or environment credentials.
-  - Other providers: user-global `usage_probes` (a working Codex or Claude probe replaces the built-in reading).
+  - Other providers (including generic ones): user-global `usage_probes` apply to the provider-wide default quota when `profile` is omitted, or only to the named profile when set. A working Codex or Claude probe replaces the built-in reading for its account only.
+- **Multiple accounts (automatic, read-only):**
+  - Sources: `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `GROK_HOME` folders set in global profile `env`, plus OAuth logins (`openai-codex`, `anthropic`) in Pi's `auth.json` (default `~/.pi/agent` and `PI_CODING_AGENT_DIR`) when a Pi profile exists. They are listed under the upstream provider (Codex, Claude). Tokens are never refreshed or written; project-local `.liteorche.json` is ignored.
+  - Codex merges matching user and account IDs. Claude merges matching tokens or account and organization IDs before checking usage. Only with multiple Claude logins, missing local IDs are looked up via Anthropic's `/api/oauth/profile`; a single login never triggers this request. Unconfirmed matches stay separate. On macOS, setting `CLAUDE_CONFIG_DIR` in the shell or a global profile reads only that folder's `.credentials.json`, never the default keychain.
+  - A `usage_probes` entry may set `profile` to bind it to that profile's account, and `account_label` to name it. Without `profile` it applies to the default account.
+  - For multiple accounts per provider, terminal titles use `account_label` (optional, one line, up to 40 characters on a global profile or probe), then masked email, then `Account N`. Pipes use the label or account key, never the login email. One unlabeled account shows only the provider.
 - **`orche usage` screen:** in a terminal, bars show the amount left (`NO_COLOR` turns color off); piped output is plain text. A Codex limit whose reset time has passed shows as 100% on screen only; quota checks never use that guess.
 - **Checks, `limit` stops & resume:**
+  - Quota checks cover only the account the worker's profile uses, so one account at its limit does not stop work on another with quota left. A Pi profile whose global `model` starts with `openai-codex/` or `anthropic/` and has that OAuth login is held to the upstream account's 90%/95% limits and `max_usage` (not if its `args` set the model, provider or API key). Spend budgets stay per provider.
   - `ask`, `debate` and `run-batch` check each provider before launch (`--max-usage PERCENT` or batch `max_usage` requires fresh data; without it, missing data alone does not block).
   - `run` and `run-parallel` check before each step, review, re-review, fix, child turn and child worker, stopping at block limits or `max_usage` (which also stops on missing fresh data).
   - A limit stop ends with status `limit`, preserves completed work, lets already-started parallel steps finish and leaves the rest resumable with the same command and state (finished parallel steps can be merged first). A started child step checks each next launch against its own provider. Parallel work shares quota, so limits are not exact caps.

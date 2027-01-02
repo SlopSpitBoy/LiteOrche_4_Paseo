@@ -13,6 +13,8 @@ the deltas for cumulative records and the raw fields otherwise.
 Standard library only, Python 3.9+.
 """
 
+import base64
+import hashlib
 import json
 import http.client
 import os
@@ -22,11 +24,12 @@ import re
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .platform_compat import clean_env, resolve_safe_executable
-from .profiles import default_home, load_usage_probes
+from .profiles import ProfileError, _parse_spec, default_home, load_profiles, load_usage_probes, resolve_profile
 
 LEDGER_DIRNAME = "usage"
 
@@ -469,7 +472,17 @@ def _parse_probe_output(stdout):
     return payload
 
 
-def run_usage_probes(probes_config, timeout=15, *, env=None):
+def _profile_name(value):
+    text = value.strip() if isinstance(value, str) else ''
+    return text if text and text.isprintable() else None
+
+
+def _short_label(value):
+    text = _profile_name(value)
+    return text if text and len(text) <= 40 else None
+
+
+def run_usage_probes(probes_config, timeout=15, *, env=None, targets=None):
     """Run user-global external usage probes and parse their JSON responses.
 
     Each probe supplies an argv list (never a shell string). Response contract:
@@ -530,10 +543,7 @@ def run_usage_probes(probes_config, timeout=15, *, env=None):
                 shell=False,
             )
             if completed.returncode != 0:
-                stderr = (completed.stderr or "").strip()
                 detail = "exit code %d" % completed.returncode
-                if stderr:
-                    detail += ": %s" % stderr[:200]
                 results.append(
                     _probe_error(
                         name,
@@ -595,15 +605,32 @@ def run_usage_probes(probes_config, timeout=15, *, env=None):
                     label=label,
                 )
             )
-        except Exception as exc:
+        except Exception:
             results.append(
                 _probe_error(
                     name,
-                    exc,
+                    'probe failed',
                     provider=provider_hint,
                     label=label,
                 )
             )
+    for spec, entry in zip(specs, results):
+        if not isinstance(spec, dict):
+            continue
+        profile = _profile_name(spec.get('profile'))
+        if profile:
+            if targets and profile in targets:
+                provider, account = targets[profile]
+                if account:
+                    entry['account'] = account
+            else:
+                provider = None
+                entry['account'] = profile
+            if not entry.get('provider') and provider:
+                entry['provider'] = provider
+        label = _short_label(spec.get('account_label'))
+        if label:
+            entry['account_label'] = label
     return results
 
 
@@ -660,6 +687,8 @@ def read_codex_local_quota(codex_home=None, now=None, *, estimate_reset=False):
     try:
         for path in sessions_dir.rglob("*.jsonl"):
             try:
+                if path.is_symlink():
+                    continue
                 mtime = path.stat().st_mtime
             except OSError:
                 continue
@@ -730,11 +759,7 @@ def read_codex_local_quota(codex_home=None, now=None, *, estimate_reset=False):
     return []
 
 
-def read_claude_local_quota(claude_home=None):
-    """Use the local OAuth token in memory for a single, non-redirecting GET."""
-    def error(reason):
-        return [_probe_error('claude-local', reason, provider='claude')]
-
+def _claude_credentials(claude_home):
     try:
         raw = None
         if claude_home is None and sys.platform == 'darwin':
@@ -744,41 +769,104 @@ def read_claude_local_quota(claude_home=None):
             if item.returncode == 0:
                 raw = item.stdout
             elif item.returncode != 44:
-                return error('keychain unavailable')
+                return None, 'keychain unavailable'
         if raw is None:
             directory = Path(claude_home) if claude_home is not None else Path.home() / '.claude'
             try:
                 raw = (directory / '.credentials.json').read_bytes()
             except FileNotFoundError:
-                return []
+                return None, None
         token = json.loads(raw)['claudeAiOauth']['accessToken']
-        if not isinstance(token, str) or not re.fullmatch(r'[!-~]+', token):
-            return error('invalid credentials')
+        if _valid_header(token):
+            return token, None
     except subprocess.TimeoutExpired:
-        return error('timeout')
+        return None, 'timeout'
     except Exception:
-        return error('invalid credentials')
+        pass
+    return None, 'invalid credentials'
 
+
+def _valid_header(value):
+    return isinstance(value, str) and re.fullmatch(r'[!-~]+', value)
+
+
+def _oauth_get(host, path, headers, timeout=5):
     try:
-        conn = http.client.HTTPSConnection('api.anthropic.com', timeout=5)
+        conn = http.client.HTTPSConnection(host, timeout=min(timeout, 5))
         conn.set_debuglevel(0)
         try:
-            conn.request('GET', '/api/oauth/usage', headers={
-                'Authorization': 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20'})
+            conn.request('GET', path, headers=headers)
             response = conn.getresponse()
             if response.status != 200:
-                return error('HTTP %d' % response.status)
+                return None, 'HTTP %d' % response.status
             body = response.read(65537)
         finally:
             conn.close()
     except (TimeoutError, socket.timeout):
-        return error('timeout')
+        return None, 'timeout'
     except Exception:
-        return error('request failed')
+        return None, 'request failed'
+    if len(body) > 65536:
+        return None, 'response too large'
     try:
-        if len(body) > 65536:
-            return error('response too large')
-        payload = json.loads(body)
+        return json.loads(body), None
+    except (ValueError, RecursionError):
+        return None, 'invalid response'
+
+
+def read_codex_oauth_quota(access_token, account_id=None):
+    def error(reason):
+        return [_probe_error('codex-local', reason, provider='codex')]
+
+    if not _valid_header(access_token) or (account_id and not _valid_header(account_id)):
+        return error('invalid credentials')
+    headers = {'Authorization': 'Bearer ' + access_token}
+    if account_id:
+        headers['ChatGPT-Account-Id'] = account_id
+    payload, reason = _oauth_get('chatgpt.com', '/backend-api/wham/usage', headers)
+    if reason:
+        return error(reason)
+    try:
+        limits = payload['rate_limit']
+        entries = []
+        for slot in ('primary', 'secondary'):
+            window = limits.get(slot + '_window')
+            if window is None:
+                continue
+            used = window.get('used_percent')
+            if type(used) not in (int, float) or not 0 <= used <= 100:
+                return error('invalid response')
+            reset = window.get('reset_at')
+            if reset is not None:
+                if type(reset) not in (int, float) or _parse_ts(reset) is None:
+                    return error('invalid response')
+                reset = _format_ts(reset)
+            seconds = window.get('limit_window_seconds')
+            label = slot
+            if type(seconds) in (int, float) and seconds > 0:
+                label = {18000: '5h', 604800: 'weekly'}.get(seconds) or '%dm' % (seconds // 60)
+            entries.append(dict(name='codex-local', status='ok', provider='codex',
+                                label=label, remaining_percent=100 - used, reset_at=reset))
+        return entries or error('invalid response')
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return error('invalid response')
+
+
+def read_claude_local_quota(claude_home=None, *, access_token=None):
+    def error(reason):
+        return [_probe_error('claude-local', reason, provider='claude')]
+
+    if access_token is None:
+        access_token, reason = _claude_credentials(claude_home)
+        if not access_token:
+            return error(reason) if reason else []
+    if not _valid_header(access_token):
+        return error('invalid credentials')
+    payload, reason = _oauth_get('api.anthropic.com', '/api/oauth/usage', {
+        'Authorization': 'Bearer ' + access_token, 'anthropic-beta': 'oauth-2025-04-20'})
+    if reason:
+        return error(reason)
+    try:
         entries = []
         for key, label in (('five_hour', '5h'), ('seven_day', 'weekly')):
             window = payload.get(key)
@@ -967,7 +1055,13 @@ def _quota_data_issue(entry, reset, now):
     return ''
 
 
-def check_quota(entries, provider, maximum=None):
+def _matches_account(entry, account, strict):
+    return ((entry.get('account') or None) == (account or None) or
+            (strict and not entry.get('provider') and not entry.get('account')
+             and entry.get('status') != 'ok'))
+
+
+def check_quota(entries, provider, maximum=None, *, account=None):
     """Return a stop reason and a non-blocking lookup warning."""
     now = _utcnow()
     failure = ''
@@ -976,6 +1070,8 @@ def check_quota(entries, provider, maximum=None):
     builtin_ok = False
     builtin_error = ''
     for entry in entries:
+        if not _matches_account(entry, account, maximum is not None):
+            continue
         if not _matches_quota_provider(entry, provider, maximum is not None):
             continue
         builtin = provider in ('claude', 'codex', 'agy', 'grok') and entry.get('name') == provider + '-local'
@@ -1017,40 +1113,470 @@ def check_quota(entries, provider, maximum=None):
     return '', warning
 
 
-def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, strict=False, env=None):
-    """Load user-global probes only (ignoring project-local) and run them.
+_HOME_KEYS = {'codex': 'CODEX_HOME', 'claude': 'CLAUDE_CONFIG_DIR', 'agy': None,
+              'grok': 'GROK_HOME', 'pi': 'PI_CODING_AGENT_DIR'}
+_PI_OAUTH = {'openai-codex': 'codex', 'anthropic': 'claude'}
 
-    Built-ins fill missing providers without crossing an isolated home boundary.
-    """
+
+@dataclass(repr=False)
+class _Account:
+    provider: str
+    default: bool = False
+    folders: list = field(default_factory=list)
+    names: set = field(default_factory=set)
+    linked: set = field(default_factory=set)
+    token: str = None
+    tokens: list = field(default_factory=list, repr=False)
+    account_id: str = None
+    pi: bool = False
+    error: str = None
+    masked_email: str = None
+    credentials_checked: bool = False
+    key: str = None
+
+
+def _canonical(path, home):
     try:
-        probes_config = load_usage_probes(home=home)
-    except Exception as exc:
-        results = [_probe_error("usage_probes", exc)]
+        path = Path(path).expanduser().resolve()
+        if home is None or path.is_relative_to(Path(home).resolve()):
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _auth(folder):
+    try:
+        data = json.loads((folder / 'auth.json').read_bytes())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _mask_email(raw):
+    if not isinstance(raw, str) or not raw.isprintable() or re.search(r'\s', raw):
+        return None
+    local, _, domain = raw.partition('@')
+    if not local or not domain or '@' in domain:
+        return None
+    prefix = local[:2] if len(local) >= 4 else local[:1] if len(local) >= 2 else ''
+    suffix = local[-1:] if len(local) >= 3 else ''
+    return prefix + '***' + suffix + '@' + domain
+
+
+def _claude_identity(uuid, org, email):
+    masked = _mask_email(email)
+    if not all(isinstance(value, str) and value.strip() for value in (uuid, org)):
+        return None, masked
+    return hashlib.sha256(f'{uuid}:{org}'.encode()).digest(), masked
+
+
+def _local_claude_profile(folder, home):
+    if folder is None and home is not None:
+        return None, None
+    path = _canonical((folder if folder is not None else Path.home()) / '.claude.json', home)
+    if path:
+        try:
+            info = json.loads(path.read_bytes())['oauthAccount']
+            return _claude_identity(info.get('accountUuid'), info.get('organizationUuid'), info.get('emailAddress'))
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+            pass
+    return None, None
+
+
+def _read_claude_profile(access_token, timeout=5):
+    if not _valid_header(access_token):
+        return None, None
+    payload, reason = _oauth_get('api.anthropic.com', '/api/oauth/profile', {
+        'Authorization': 'Bearer ' + access_token, 'anthropic-beta': 'oauth-2025-04-20'}, timeout)
+    if not reason:
+        try:
+            info = payload['account']
+            digest, masked = _claude_identity(info.get('uuid'), (payload.get('organization') or {}).get('uuid'),
+                                              info.get('email'))
+            if digest:
+                return digest, masked
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    return None, None
+
+
+def _codex_identity(token):
+    # Unverified claims are used only for grouping, never for authentication.
+    try:
+        _, encoded, _ = token.split('.')
+        claims = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+        profile = claims.get('https://api.openai.com/profile')
+        masked = _mask_email(profile.get('email') if isinstance(profile, dict) else None) or _mask_email(claims.get('email'))
+        auth = claims.get('https://api.openai.com/auth', {})
+        def claim(*keys):
+            for key in keys:
+                for source in (auth, claims):
+                    value = source.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value
+        user = claim('chatgpt_user_id', 'user_id', 'sub')
+        workspace = claim('chatgpt_account_id', 'accountId', 'account_id')
+        if user and workspace:
+            return hashlib.sha256(json.dumps([user, workspace]).encode()).digest(), masked
+        return None, masked
+    except (AttributeError, ValueError, RecursionError):
+        return None, None
+
+
+def _pi_provider(profile):
+    args = profile.get('args') or []
+    if not isinstance(args, list) or any(not isinstance(arg, str) or arg.split('=', 1)[0]
+            in ('--model', '--provider', '--api-key') for arg in args):
+        return None
+    model = profile.get('model')
+    if isinstance(model, str):
+        for prefix, provider in _PI_OAUTH.items():
+            if model.startswith(prefix + '/'):
+                return provider
+    return None
+
+
+def _quota_profiles(home):
+    profiles = {}
+    preferred = None
+    if home is not None and not _canonical(Path(home) / 'profiles.json', home):
+        return profiles, preferred
+    try:
+        profiles = {n: p for n, p in load_profiles(home).items() if isinstance(p, dict)}
+        # load_profiles omits the global default. No project_dir is supplied.
+        if profiles:
+            preferred = resolve_profile(home=home, profiles=profiles)['name']
+    except (ProfileError, OSError, ValueError, TypeError):
+        pass
+    return profiles, preferred
+
+
+def _quota_folders(profiles, home, env):
+    root = Path(home) if home is not None else Path.home()
+    environment = env if env is not None else (os.environ if home is None else {})
+    folders = {}
+    defaults = {}
+    implicit = set()
+    for provider, variable in _HOME_KEYS.items():
+        if provider == 'pi' and not any(p.get('provider') == 'pi' for p in profiles.values()):
+            continue
+        base = root / ('.pi/agent' if provider == 'pi' else '.' + provider)
+        supplied = environment.get(variable) if variable else None
+        if home is None and not supplied:
+            implicit.add(provider)
+        if home is None and supplied and provider != 'pi':
+            base = supplied
+        defaults[provider] = _canonical(base, home)
+        folders[provider] = {defaults[provider]: set()} if defaults[provider] else {}
+        if provider == 'pi' and supplied:
+            defaults[provider] = _canonical(supplied, home)
+    for name, profile in profiles.items():
+        provider = profile.get('provider', 'claude')
+        if not isinstance(provider, str) or provider not in folders:
+            continue
+        options = profile.get('env')
+        override = options.get(_HOME_KEYS[provider]) if isinstance(options, dict) else None
+        path = _canonical(override, home) if isinstance(override, str) and override else defaults[provider]
+        if path:
+            if provider == 'claude' and isinstance(override, str) and override and path == defaults[provider]:
+                implicit.discard(provider)
+            folders[provider].setdefault(path, set()).add(name)
+
+    if home is not None:
+        files = {'codex': ('auth.json', 'sessions'), 'claude': ('.credentials.json',),
+                 'pi': ('auth.json',), 'grok': ('auth.json',)}
+        for provider, paths in folders.items():
+            for path in list(paths):
+                if any(not _canonical(path / f, home) for f in files.get(provider, ())):
+                    del paths[path]
+                # agy ignores ANTIGRAVITY_HOME. Never launch it from an isolated home.
+                elif provider == 'agy' and path.is_dir():
+                    del paths[path]
+    return folders, defaults, implicit
+
+
+def _pi_credentials(paths):
+    for path, names in paths.items():
+        auth = _auth(path)
+        for prefix, upstream in _PI_OAUTH.items():
+            item = auth.get(prefix)
+            if (isinstance(item, dict) and item.get('type') == 'oauth'
+                    and _valid_header(item.get('access'))):
+                yield upstream, names, item
+
+
+def _global_probe_config(home):
+    if home is not None and not _canonical(Path(home) / 'profiles.json', home):
+        return []
+    config = load_usage_probes(home=home)
+    return [] if config is None else config
+
+
+def _discover_accounts(home, env, *, codex_only=False, probe_config=None):
+    profiles, preferred = _quota_profiles(home)
+    if profiles and not codex_only and probe_config is None:
+        try:
+            probe_config = _global_probe_config(home)
+        except (OSError, ProfileError):
+            probe_config = []
+    scoped = {_profile_name(spec.get('profile')) for spec in _normalize_probe_specs(probe_config)
+              if isinstance(spec, dict)}
+    targets = {name: (p.get('provider', 'claude'), name if name in scoped else None) for name, p in profiles.items()
+               if isinstance(p.get('provider', 'claude'), str)}
+    folders, defaults, implicit = _quota_folders(profiles, home, env)
+    pi_tokens = list(_pi_credentials(folders.pop('pi', {})))
+    accounts = []
+    identities = {}
+
+    # Collect local identities first, so duplicate tokens never need a profile request.
+    claude_credentials = {}
+    claude_profiles = {item['access']: (None, None) for p, _, item in pi_tokens if p == 'claude'}
+    paths = folders.get('claude', {})
+    if not codex_only and (len(paths) > 1 or claude_profiles or defaults.get('claude') not in paths):
+        for path in paths:
+            folder = None if 'claude' in implicit and path == defaults['claude'] else path
+            token, error = _claude_credentials(folder)
+            claude_credentials[path] = token, error
+            if token:
+                digest, masked = _local_claude_profile(folder, home)
+                previous, email = claude_profiles.get(token, (None, None))
+                claude_profiles[token] = previous or digest, email or masked
+        if len(claude_profiles) > 1:
+            for token, (digest, masked) in claude_profiles.items():
+                if not digest:
+                    digest, email = _read_claude_profile(token)
+                    claude_profiles[token] = digest, masked or email
+
+    def group(provider, token, id_token=None):
+        identity = masked = None
+        if provider == 'codex':
+            identity, masked = _codex_identity(token)
+            if not masked and id_token:
+                _, masked = _codex_identity(id_token)
+        elif provider == 'claude' and token:
+            identity, masked = claude_profiles[token]
+            if not identity:
+                identity = ('token', hashlib.sha256(token.encode()).digest())
+        account = identities.get((provider, identity))
+        if account is None:
+            account = _Account(provider)
+            accounts.append(account)
+            if identity:
+                identities[provider, identity] = account
+        if provider == 'claude' and token and token not in account.tokens:
+            account.tokens.append(token)
+        account.masked_email = account.masked_email or masked
+        return account
+
+    for provider, paths in folders.items():
+        if codex_only and provider != 'codex':
+            continue
+        compare = len(paths) > 1 or any(upstream == provider for upstream, _, _ in pi_tokens)
+        for path, names in paths.items():
+            default = path == defaults[provider]
+            folder = path
+            if default:
+                if home is not None:
+                    folder = Path(home) / ('.' + provider)
+                elif provider in implicit:
+                    folder = None
+            token = id_token = account_id = error = None
+            if provider == 'codex':
+                item = _auth(path).get('tokens')
+                if isinstance(item, dict):
+                    id_token = item.get('id_token')
+                    if _valid_header(item.get('access_token')):
+                        token = item['access_token']
+                        account_id = item.get('account_id') or item.get('accountId')
+            elif provider == 'claude':
+                token, error = claude_credentials.get(path, (None, None))
+            account = group(provider, token, id_token)
+            if provider == 'claude' and not compare:
+                _, account.masked_email = _local_claude_profile(folder, home)
+            account.default |= default
+            account.names.update(names)
+            account.linked.update(names)
+            account.folders.append(folder)
+            account.credentials_checked = compare or not default
+            if not account.token:
+                account.token, account.account_id, account.error = token, account_id, error
+
+    for upstream, names, item in pi_tokens:
+        if codex_only and upstream != 'codex':
+            continue
+        account = group(upstream, item['access'])
+        if not account.pi and (upstream != 'claude' or not account.token):
+            account.token = item['access']
+            account.account_id = item.get('accountId') or item.get('account_id') or account.account_id
+        account.pi = True
+        linked = {n for n in names if _pi_provider(profiles[n]) == upstream}
+        account.linked.update(linked)
+        account.names.update(linked or names)
+
+    labels = {}
+    for account in accounts:
+        names = sorted(account.names, key=lambda n: (n != preferred, n))
+        if not account.default:
+            account.key = names[0] if names else 'pi'
+            while not names and account.key in profiles:
+                account.key += '-default'
+        target = account.provider, account.key
+        for name in account.linked:
+            targets[name] = target
+        for name in names:
+            label = _short_label(profiles[name].get('account_label'))
+            if label:
+                labels[target] = label
+                break
+    for name, target in targets.items():
+        label = _short_label(profiles[name].get('account_label'))
+        if label:
+            labels.setdefault(target, label)
+    order = {provider: i for i, provider in enumerate(dict.fromkeys(a.provider for a in accounts))}
+    accounts.sort(key=lambda a: (order[a.provider], not a.default))
+    return accounts, targets, labels
+
+
+def resolve_quota_target(profile_name, home=None, env=None, *, fallback_provider=None, targets=None):
+    if targets is None:
+        _, targets, _ = _discover_accounts(home, env)
+    provider = fallback_provider or _parse_spec(profile_name or 'claude')[0]
+    return targets.get(profile_name, (provider, None))
+
+
+def _usable_windows(rows):
+    now = _utcnow()
+    return bool(rows) and all(r.get('status') == 'ok' and not _quota_data_issue(
+        r, _parse_ts(r.get('reset_at')), now) for r in rows)
+
+
+def _local_windows(account, estimate=False):
+    first = []
+    for folder in account.folders:
+        options = {'estimate_reset': True} if estimate else {}
+        rows = read_codex_local_quota(*(() if folder is None else (folder,)), **options)
+        if _usable_windows(rows):
+            return rows
+        first = first or rows
+    return first
+
+
+def _read_account(account, timeout, env, *, home=None):
+    provider = account.provider
+    if provider == 'codex':
+        if account.pi:
+            live = read_codex_oauth_quota(account.token, account.account_id)
+            if _usable_windows(live):
+                return [dict(r, _oauth=True) for r in live]
+        local = _local_windows(account)
+        if _usable_windows(local):
+            return local
+        if account.pi:
+            return [dict(r, _oauth=True) for r in live]
+        if not account.default and account.token:
+            return [dict(r, _oauth=True) for r in read_codex_oauth_quota(account.token, account.account_id)]
+        return local
+    if provider == 'claude':
+        if account.tokens:
+            first = None
+            for token in account.tokens:
+                rows = read_claude_local_quota(access_token=token)
+                if rows and all(row.get('status') == 'ok' for row in rows):
+                    return rows
+                if first is None:
+                    first = rows
+            return first
+        if account.error:
+            return [_probe_error('claude-local', account.error, provider='claude')]
+        folder = account.folders[0]
+        if (home is None and sys.platform == 'darwin' and folder is not None
+                and not (folder / '.credentials.json').exists()):
+            return [_probe_error('claude-local', 'keychain unavailable', provider='claude')]
+        if account.credentials_checked:
+            return []
+        reader, options = read_claude_local_quota, {}
     else:
-        results = run_usage_probes(probes_config, timeout=timeout, env=env)
-    if include_builtin:
-        for provider, reader in (('codex', read_codex_local_quota),
-                                 ('claude', read_claude_local_quota),
-                                 ('agy', read_agy_local_quota),
-                                 ('grok', read_grok_local_quota)):
-            matching = [r for r in results if _matches_quota_provider(r, provider, strict)]
-            if strict:
-                now = _utcnow()
-                # A user-defined name cannot stand in for the built-in reader.
-                for entry in matching:
-                    if entry.get('name') == provider + '-local':
-                        entry['name'] = 'user-' + entry['name']
-            if (not any(r.get('status') == 'ok' and r.get('provider') == provider
-                        and r.get('remaining_percent') is not None for r in matching)
-                    or (strict and any(r.get('status') != 'ok' or
-                                       _quota_data_issue(r, _parse_ts(r.get('reset_at')), now)
-                                       for r in matching))):
-                try:
-                    options = {'env': env, 'timeout': timeout} if provider in ('agy', 'grok') else {}
-                    if home is not None:
-                        results.extend(reader(Path(home) / ('.' + provider), **options))
-                    else:
-                        results.extend(reader(**options))
-                except Exception:
-                    results.append(_probe_error(provider + '-local', 'invalid response', provider=provider))
+        reader = read_agy_local_quota if provider == 'agy' else read_grok_local_quota
+        options = {'timeout': timeout, 'env': env}
+    folder = account.folders[0]
+    return reader(*(() if folder is None else (folder,)), **options)
+
+
+def _apply_labels(results, labels, accounts):
+    emails = {(a.provider, a.key): a.masked_email for a in accounts if a.masked_email}
+    groups = {}
+    for row in results:
+        provider = row.get('provider')
+        if isinstance(provider, str):
+            groups.setdefault((provider, row.get('account')), []).append(row)
+    for target, rows in groups.items():
+        label = next((r['account_label'] for r in rows if r.get('account_label')), labels.get(target))
+        for row in rows:
+            if label:
+                row['account_label'] = label
+            if target in emails:
+                row['account_email'] = emails[target]
     return results
+
+
+def with_codex_local_resets(probes, home=None, env=None):
+    """Estimate expired local windows for display without replacing live results."""
+    accounts, _, labels = _discover_accounts(home, env, codex_only=True)
+    results = [dict(p) for p in probes]
+    for account in accounts:
+        if account.provider != 'codex' or not account.folders:
+            continue
+        rows = [r for r in results if r.get('provider') == 'codex' and r.get('account') == account.key]
+        if any(r.get('_oauth') or (r.get('name') != 'codex-local' and r.get('status') == 'ok'
+                                   and r.get('remaining_percent') is not None) for r in rows):
+            continue
+        try:
+            estimated = _local_windows(account, estimate=True)
+        except Exception:
+            continue
+        if not estimated:
+            continue
+        old = [r for r in rows if r.get('name') == 'codex-local']
+        index = results.index(old[0]) if old else next((i for i, r in enumerate(results)
+                if r.get('name') in ('claude-local', 'agy-local', 'grok-local')), len(results))
+        results = [r for r in results if r not in old]
+        results[index:index] = [dict(r, account=account.key) if account.key else r for r in estimated]
+    return _apply_labels(results, labels, accounts)
+
+
+def load_and_run_usage_probes(home=None, timeout=15, include_builtin=True, *, strict=False, env=None, targets_out=None):
+    """Run global probes and fill missing quota data separately for each account."""
+    results = []
+    try:
+        config = _global_probe_config(home)
+    except Exception:
+        config = []
+        results.append(_probe_error('usage_probes', 'invalid response'))
+    accounts, targets, labels = _discover_accounts(home, env, probe_config=config)
+    if isinstance(targets_out, dict):
+        targets_out.clear()
+        targets_out.update(targets)
+    results.extend(run_usage_probes(config, timeout=timeout, env=env, targets=targets))
+    if not include_builtin:
+        return _apply_labels(results, labels, accounts)
+    now = _utcnow()
+    for account in accounts:
+        provider = account.provider
+        matching = [r for r in results if _matches_account(r, account.key, strict)
+                    and _matches_quota_provider(r, provider, strict)]
+        if strict:
+            for entry in matching:
+                if entry.get('name') == provider + '-local':
+                    entry['name'] = 'user-' + entry['name']
+        if (any(r.get('status') == 'ok' and r.get('provider') == provider
+                and r.get('remaining_percent') is not None for r in matching)
+                and not (strict and any(r.get('status') != 'ok' or
+                         _quota_data_issue(r, _parse_ts(r.get('reset_at')), now) for r in matching))):
+            continue
+        try:
+            rows = _read_account(account, timeout, env, home=home)
+        except Exception:
+            rows = [_probe_error(provider + '-local', 'invalid response', provider=provider)]
+        results.extend(dict(r, account=account.key) if account.key else r for r in rows)
+    return _apply_labels(results, labels, accounts)

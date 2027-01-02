@@ -105,7 +105,17 @@ Profiles live in `~/.liteorche/profiles.json` (overridable via `LITEORCHE_HOME`)
   ]
 }
 ```
-Replace model placeholders with names from `orche models`. For other providers, `usage_probes` runs an argument list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. A working probe for Codex or Claude replaces its built-in reading.
+Replace model placeholders with names from `orche models`. For other providers, `usage_probes` runs an argument list (never a shell string) returning `{"provider": "...", "remaining_percent": <number|null>, "reset_at": <string|null>, "label": <string|null>}`. A working probe for Codex or Claude replaces its built-in reading for that account. Add `"profile": "<profile-name>"` to a probe to bind it to that profile's account (this also works for generic providers), and `"account_label"` to name it.
+
+A profile may also set `"account_label"` (one line, up to 40 characters) to choose the name `orche usage` shows for its account. With multiple accounts for a provider, terminal titles use `account_label`, then masked email, then `Account N`. Piped output uses labels or account keys, never login emails.
+
+Claude combines matching logins before checking usage. With multiple Claude sources, it checks Anthropic's `/api/oauth/profile` for missing local account IDs. A single login skips this request.
+
+For a second account, point a profile at its own login folder:
+
+```json
+{"profiles": {"work": {"provider": "codex", "env": {"CODEX_HOME": "/path/to/second/codex-home"}, "account_label": "Work"}}}
+```
 
 To cap spend, set `settings.budget` in the same file (user-global only):
 
@@ -144,7 +154,11 @@ Request a snapshot anytime, even mid-task or after solo work. Say "세션 정리
 
 ### Usage limits
 
-`orche usage` reads quota for Codex (local session data), Claude (local login, sent only to Anthropic), Antigravity (`agy usage --json`) and Grok (local login or environment credentials). Other providers can use `usage_probes` or an optional local spending cap. [How limits work](../skills/orche-lite/reference.md#usage-limits).
+`orche usage` reads quota for Codex (local session data), Claude (local login, sent only to Anthropic), Antigravity (`agy usage --json`) and Grok (local login or environment credentials).
+
+Extra accounts are found automatically and read-only from the `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `GROK_HOME` folders of your global profiles and, when you have a Pi profile, from Pi's `openai-codex` and `anthropic` OAuth logins (tokens are sent only to their provider and never refreshed). Limit checks apply per account: one account at 90% does not stop work on another that has quota left, and a Pi profile using one of those logins is held to that account's limits.
+
+Other providers can use `usage_probes` or an optional local spending cap. [How limits work](../skills/orche-lite/reference.md#usage-limits).
 
 ## Helper Commands
 

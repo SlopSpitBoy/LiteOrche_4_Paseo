@@ -1,9 +1,10 @@
+import base64
 import json
 import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -602,6 +603,9 @@ class UsageProbeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
+        state = patch.dict(os.environ, LITEORCHE_HOME=str(self.home))
+        state.start()
+        self.addCleanup(state.stop)
 
     def test_agy_isolation_and_missing_cli(self):
         with patch.object(usage_mod, 'resolve_safe_executable', side_effect=FileNotFoundError) as resolve, \
@@ -1077,6 +1081,402 @@ class UsageProbeTests(unittest.TestCase):
         self.assertIsNone(results[0]["reset_at"])
 
 
+class AccountQuotaTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / 'home'
+        self.home.mkdir()
+        self.token = os.urandom(12).hex()
+        self.workspace = os.urandom(12).hex()
+        for obj, name in ((usage_mod.http.client, 'HTTPSConnection'),
+                          (usage_mod.subprocess, 'run'), (Path, 'home')):
+            mock = patch.object(obj, name)
+            setattr(self, 'mock_home' if name == 'home' else name, mock.start())
+            self.addCleanup(mock.stop)
+        self.conn = self.HTTPSConnection.return_value
+        self.response = self.conn.getresponse.return_value
+        self.response.status = 200
+        self.window = dict(used_percent=10, reset_at=4102444800, limit_window_seconds=18000)
+        self.wham()
+
+    def wham(self):
+        self.response.read.return_value = json.dumps({'rate_limit': {
+            'primary_window': self.window, 'secondary_window': dict(self.window, limit_window_seconds=604800)
+        }}).encode()
+
+    def configure(self, profiles, **options):
+        _write_json(self.home / 'profiles.json', dict(profiles=profiles, **options))
+
+    def jwt(self, user, workspace):
+        claims = {'chatgpt_user_id': user, 'chatgpt_account_id': workspace}
+        payload = json.dumps({'https://api.openai.com/auth': claims}).encode()
+        return '.' + base64.urlsafe_b64encode(payload).decode().rstrip('=') + '.' + os.urandom(4).hex()
+
+    def test_wham_contract_and_private_errors(self):
+        read = usage_mod.read_codex_oauth_quota
+        rows = read(self.token, self.workspace)
+        self.HTTPSConnection.assert_called_once_with('chatgpt.com', timeout=5)
+        self.conn.request.assert_called_once_with('GET', '/backend-api/wham/usage', headers={
+            'Authorization': 'Bearer ' + self.token, 'ChatGPT-Account-Id': self.workspace})
+        self.response.read.assert_called_once_with(65537)
+        self.assertEqual([(r['label'], r['remaining_percent']) for r in rows], [('5h', 90), ('weekly', 90)])
+        self.assertEqual(rows[0]['reset_at'], '2100-01-01T00:00:00Z')
+        self.window['limit_window_seconds'] = 900
+        self.wham()
+        self.assertEqual(read(self.token)[0]['label'], '15m')
+        self.assertNotIn('ChatGPT-Account-Id', self.conn.request.call_args.kwargs['headers'])
+        for invalid in (True, -1, 101, float('nan'), float('inf')):
+            self.window['used_percent'] = invalid
+            self.wham()
+            self.assertEqual(read(self.token)[0]['error'], 'invalid response')
+        self.response.read.return_value = b' ' * 65537
+        self.assertEqual(read(self.token)[0]['error'], 'response too large')
+        for code in (401, 302):
+            self.response.status = code
+            self.conn.request.reset_mock()
+            self.assertEqual(read(self.token)[0]['error'], 'HTTP %d' % code)
+            self.conn.request.assert_called_once()
+
+    def test_workspace_alone_never_merges_users_or_missing_claims(self):
+        user = os.urandom(12).hex()
+        _write_json(self.home / '.codex/auth.json', {'tokens': {'access_token': self.jwt(user, self.workspace)}})
+        profiles = {}
+        for name, owner, team in [('alias', user, self.workspace), ('other', user, os.urandom(12).hex()),
+                                  ('team', os.urandom(12).hex(), self.workspace), ('unknown', '', self.workspace)]:
+            path = self.home / name
+            _write_json(path / 'auth.json', {'openai-codex': dict(type='oauth', access=self.jwt(owner, team))})
+            profiles[name] = dict(provider='pi', model='openai-codex/model', env={'PI_CODING_AGENT_DIR': str(path)})
+        profiles['duplicate'] = profiles['other']
+        self.configure(profiles, default='other')
+        rows = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertEqual(self.HTTPSConnection.call_count, 4)
+        self.assertCountEqual([r.get('account') for r in rows if r['label'] == '5h'],
+                              [None, 'other', 'team', 'unknown'])
+        self.assertEqual(usage_mod.resolve_quota_target('duplicate', self.home), ('codex', 'other'))
+        self.assertEqual(usage_mod.resolve_quota_target('alias', self.home), ('codex', None))
+
+    def test_merged_live_precedence_and_clean_local_fallback(self):
+        user = os.urandom(8).hex()
+        _write_json(self.home / '.codex/auth.json', {'tokens': {'access_token': self.jwt(user, self.workspace)}})
+        _write_json(self.home / '.pi/agent/auth.json', {'openai-codex': dict(
+            type='oauth', access=self.jwt(user, self.workspace), accountId=self.workspace)})
+        _write_json(self.home / '.codex/sessions/log.jsonl', {'rate_limits': {'primary': dict(used_percent=42)}})
+        self.configure({'linked': dict(provider='pi', model='openai-codex/model')})
+        for status, expected in ((200, [90, 90]), (401, [58])):
+            self.response.status = status
+            self.HTTPSConnection.reset_mock()
+            rows = usage_mod.load_and_run_usage_probes(self.home, strict=True)
+            self.assertEqual([r['remaining_percent'] for r in rows], expected)
+            self.assertEqual(usage_mod.check_quota(rows, 'codex', 90), ('', ''))
+            self.assertEqual(usage_mod.with_codex_local_resets(rows, self.home), rows)
+            self.HTTPSConnection.assert_called_once()
+
+    def test_mask_email_boundaries(self):
+        for local, masked in [('a', '***'), ('ab', 'a***'), ('abc', 'a***c'),
+                              ('abcd', 'ab***d'), ('alice', 'al***e')]:
+            self.assertEqual(usage_mod._mask_email(local + '@example.org'), masked + '@example.org')
+        for raw in (None, 42, '', 'abc', '@x', 'x@', 'a@@b', 'a b@x', 'a@x\n', 'a\x00b@x', 'a@\x7f'):
+            self.assertIsNone(usage_mod._mask_email(raw))
+
+    def test_codex_masked_email_sources(self):
+        raw = 'alice@example.org'
+        for source in ('access_token', 'id_token', 'access'):
+            claims = {'email': raw}
+            if source != 'id_token':
+                claims = {'https://api.openai.com/profile': claims}
+            token = '.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode() + '.sig'
+            if source == 'access':
+                self.configure({'linked': dict(provider='pi', model='openai-codex/model')})
+                _write_json(self.home / '.pi/agent/auth.json', {'openai-codex': dict(type='oauth', access=token)})
+                (self.home / '.codex/sessions/log.jsonl').unlink()
+            else:
+                _write_json(self.home / '.codex/auth.json', {'tokens': {source: token}})
+                _write_json(self.home / '.codex/sessions/log.jsonl', {'rate_limits': {'primary': dict(used_percent=10)}})
+            rows = usage_mod.load_and_run_usage_probes(self.home)
+            self.assertEqual({r['account_email'] for r in rows}, {'al***e@example.org'})
+            self.assertNotIn(raw, str(rows))
+
+    def test_claude_profile_merges_before_usage_and_fails_separately(self):
+        self.configure({'linked': dict(provider='pi', model='anthropic/model')})
+        _write_json(self.home / '.claude/.credentials.json', {'claudeAiOauth': {'accessToken': self.token}})
+        _write_json(self.home / '.claude/.claude.json', {'oauthAccount': dict(
+            accountUuid='user', organizationUuid='org', emailAddress='alice@example.org')})
+        quota = b'{"five_hour":{"utilization":25}}'
+        self.response.read.return_value = quota
+        row, = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertEqual(row['account_email'], 'al***e@example.org')
+        self.assertEqual([c.args[1] for c in self.conn.request.call_args_list], ['/api/oauth/usage'])
+        _write_json(self.home / '.pi/agent/auth.json', {'anthropic': dict(type='oauth', access='second')})
+        profile = b'{"account":{"uuid":"user","email":"alice@example.org"},"organization":{"uuid":"org"}}'
+        self.conn.request.reset_mock()
+        self.response.read.side_effect = [profile, quota, profile]
+        row, = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertIsNone(row.get('account'))
+        self.assertEqual(row['remaining_percent'], 75)
+        self.assertNotIn('alice@example.org', str(row))
+        self.assertEqual([c.args[1] for c in self.conn.request.call_args_list],
+                         ['/api/oauth/profile', '/api/oauth/usage'])
+        self.assertEqual(usage_mod.resolve_quota_target('linked', self.home), ('claude', None))
+        self.response.read.side_effect = [TimeoutError(), quota, quota]
+        rows = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertEqual([r.get('account') for r in rows], [None, 'linked'])
+        self.assertNotIn('account_email', rows[1])
+
+    def test_merged_claude_retries_pi_token_and_keeps_first_failure(self):
+        self.configure({'linked': dict(provider='pi', model='anthropic/model')})
+        _write_json(self.home / '.claude/.credentials.json', {'claudeAiOauth': {'accessToken': self.token}})
+        _write_json(self.home / '.claude/.claude.json', {'oauthAccount': dict(accountUuid='u', organizationUuid='o')})
+        _write_json(self.home / '.pi/agent/auth.json', {'anthropic': dict(type='oauth', access='second')})
+        profile = b'{"account":{"uuid":"u"},"organization":{"uuid":"o"}}'
+        self.response.read.side_effect = [profile, b'{"five_hour":{"utilization":25}}', profile]
+        self.conn.getresponse.side_effect = [self.response, Mock(status=401), self.response,
+                                             self.response, Mock(status=401), Mock(status=403)]
+        row, = usage_mod.load_and_run_usage_probes(self.home, strict=True)
+        self.assertEqual((row['status'], row['remaining_percent'], row.get('account')), ('ok', 75, None))
+        self.assertEqual([c.kwargs['headers']['Authorization'] for c in self.conn.request.call_args_list
+                          if c.args[1] == '/api/oauth/usage'], ['Bearer ' + self.token, 'Bearer second'])
+        error, = usage_mod.load_and_run_usage_probes(self.home, strict=True)
+        self.assertEqual(error['error'], 'HTTP 401')
+
+    def test_claude_missing_organization_does_not_merge(self):
+        self.configure({'linked': dict(provider='pi', model='anthropic/model')})
+        _write_json(self.home / '.claude/.credentials.json', {'claudeAiOauth': {'accessToken': self.token}})
+        _write_json(self.home / '.pi/agent/auth.json', {'anthropic': dict(type='oauth', access='second')})
+        profile = b'{"account":{"uuid":"u"}}'
+        quota = b'{"five_hour":{"utilization":25}}'
+        self.response.read.side_effect = [profile, profile, quota, quota]
+        rows = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertEqual([r.get('account') for r in rows], [None, 'linked'])
+
+    def test_target_snapshot_replaces_stale_mapping_without_rediscovery(self):
+        self.configure({'linked': dict(provider='pi', model='anthropic/model')})
+        _write_json(self.home / '.pi/agent/auth.json', {'anthropic': dict(type='oauth', access=self.token)})
+        self.response.read.return_value = b'{"five_hour":{"utilization":25}}'
+        targets = {'stale': ('claude', None)}
+        row, = usage_mod.load_and_run_usage_probes(self.home, targets_out=targets)
+        self.assertNotIn('stale', targets)
+        with patch.object(usage_mod, '_discover_accounts', side_effect=AssertionError):
+            self.assertEqual(usage_mod.resolve_quota_target('linked', targets=targets),
+                             ('claude', row['account']))
+
+    def test_claude_profile_request_limits_and_privacy(self):
+        read = usage_mod._read_claude_profile
+        self.response.read.return_value = b'{"account":{"uuid":"user","email":"alice@example.org"},"organization":{"uuid":"org"}}'
+        digest, masked = read(self.token, timeout=9)
+        self.assertEqual(len(digest), 32)
+        self.assertEqual(masked, 'al***e@example.org')
+        self.HTTPSConnection.assert_called_once_with('api.anthropic.com', timeout=5)
+        self.conn.request.assert_called_once_with('GET', '/api/oauth/profile', headers={
+            'Authorization': 'Bearer ' + self.token, 'anthropic-beta': 'oauth-2025-04-20'})
+        self.response.read.assert_called_once_with(65537)
+        self.response.read.return_value += b' ' * 65537
+        self.assertEqual(read(self.token), (None, None))
+        self.response.status = 302
+        self.conn.request.reset_mock()
+        self.assertEqual(read(self.token, timeout=2), (None, None))
+        self.conn.request.assert_called_once()
+        self.HTTPSConnection.assert_called_with('api.anthropic.com', timeout=2)
+
+    def test_claude_profile_rejects_external_link(self):
+        outside = self.home.parent / 'outside.json'
+        _write_json(outside, {'oauthAccount': {'emailAddress': 'alice@example.org'}})
+        folder = self.home / '.claude'
+        folder.mkdir()
+        try:
+            (folder / '.claude.json').symlink_to(outside)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        with patch.object(Path, 'read_bytes') as read:
+            self.assertEqual(usage_mod._local_claude_profile(folder, self.home), (None, None))
+            read.assert_not_called()
+
+    def test_claude_explicit_directory_and_pi_token(self):
+        directory = self.home / 'extra'
+        self.configure({'extra': dict(provider='claude', env={'CLAUDE_CONFIG_DIR': str(directory)}),
+                        'linked': dict(provider='pi', model='anthropic/model')})
+        _write_json(self.home / '.pi/agent/auth.json', {'anthropic': dict(type='oauth', access=self.token)})
+        self.response.read.return_value = b'{"five_hour":{"utilization":25}}'
+        with patch.object(usage_mod.sys, 'platform', 'darwin'):
+            self.assertEqual(usage_mod.read_claude_local_quota(directory), [])
+            row, = usage_mod.load_and_run_usage_probes(self.home)
+            self.assertEqual((row['account'], row['remaining_percent']), ('linked', 75))
+            self.assertEqual(usage_mod.resolve_quota_target('linked', self.home), ('claude', 'linked'))
+            self.HTTPSConnection.reset_mock()
+            _write_json(directory / '.credentials.json', {'claudeAiOauth': {'accessToken': self.token}})
+            row, = usage_mod.load_and_run_usage_probes(self.home)
+            self.assertEqual(row['account'], 'extra')
+            self.HTTPSConnection.assert_called_once()
+            self.run.assert_not_called()
+
+    def test_isolation_rejects_external_directories_and_file_links(self):
+        outside = self.home.parent / 'outside'
+        _write_json(outside / 'auth.json', {'anthropic': dict(type='oauth', access=self.token)})
+        profiles = {p: dict(provider=p, env={key: str(outside)}) for p, key in
+                    [('pi', 'PI_CODING_AGENT_DIR'), ('codex', 'CODEX_HOME'),
+                     ('claude', 'CLAUDE_CONFIG_DIR'), ('grok', 'GROK_HOME')]}
+        self.configure(profiles)
+        (self.home / '.claude').mkdir()
+        (self.home / '.agy').mkdir()
+        try:
+            (self.home / '.claude/.credentials.json').symlink_to(outside / 'auth.json')
+        except OSError:
+            pass
+        original = Path.read_bytes
+        reads = []
+        def record(path):
+            reads.append(path.resolve())
+            return original(path)
+        with patch.object(Path, 'read_bytes', record), patch.object(usage_mod.sys, 'platform', 'darwin'):
+            self.assertEqual(usage_mod.load_and_run_usage_probes(self.home), [])
+        self.assertTrue(all(p.is_relative_to(self.home.resolve()) for p in reads))
+        self.run.assert_not_called()
+        self.HTTPSConnection.assert_not_called()
+
+    def test_account_scoped_strict_and_unknown_failure_rescue(self):
+        a = dict(provider='codex', account='a', status='ok', remaining_percent=5)
+        b = dict(a, account='b', remaining_percent=90)
+        entries = [a, b, dict(a, status='error', error='timeout')]
+        check = usage_mod.check_quota
+        self.assertIn('reached', check(entries, 'codex', account='a')[0])
+        self.assertEqual(check(entries, 'codex', 90, account='b'), ('', ''))
+        entries.append(dict(status='error', error='timeout'))
+        self.assertIn('timeout', check(entries, 'codex', 90, account='b')[0])
+        self.configure({'b': dict(provider='codex', env={'CODEX_HOME': str(self.home / 'b')})})
+        _write_json(self.home / 'b/auth.json', {'tokens': {'access_token': self.token}})
+        with patch.object(usage_mod, 'run_usage_probes', return_value=entries):
+            rows = usage_mod.load_and_run_usage_probes(self.home, strict=True)
+        self.assertFalse(check(rows, 'codex', 90, account='b')[0])
+        self.assertTrue(any(r.get('name') == 'codex-local' and r.get('account') == 'b' for r in rows))
+
+    def test_default_probe_does_not_hide_additional_logs_or_oauth(self):
+        profiles = {}
+        for name in ('local', 'remote'):
+            path = self.home / name
+            profiles[name] = dict(provider='codex', env={'CODEX_HOME': str(path)}, account_label='same')
+            _write_json(path / 'auth.json', {'tokens': {'access_token': self.token}})
+        _write_json(self.home / 'local/sessions/log.jsonl', {'rate_limits': {
+            'primary': dict(used_percent=35), 'secondary': dict(used_percent=40, resets_at=1)}})
+        self.configure(profiles, usage_probes=[dict(argv=[sys.executable])])
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='codex', remaining_percent=5))
+        rows = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertEqual([r.get('account') for r in rows], [None, 'local', 'remote', 'remote'])
+        self.assertEqual(rows[1]['account_label'], 'same')
+        self.assertEqual(rows[1]['account_label'], rows[2]['account_label'])
+        screen = usage_mod.with_codex_local_resets(rows, self.home)
+        self.assertEqual([r['remaining_percent'] for r in screen], [5, 65, 100, 90, 90])
+        self.HTTPSConnection.assert_called_once()
+
+    def test_probe_labels_alias_and_stderr(self):
+        extra = dict(provider='codex', env={'CODEX_HOME': str(self.home / 'extra')}, account_label='shared')
+        spec = dict(argv=[sys.executable], account_label=' shared ')
+        self.configure({'first': extra, 'second': extra}, default='second',
+                       usage_probes=[spec, dict(spec, profile=' first ')])
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='codex', remaining_percent=50))
+        default, other = usage_mod.load_and_run_usage_probes(self.home)
+        self.assertNotIn('account', default)
+        self.assertEqual(other['account'], 'second')
+        self.assertEqual(default['account_label'], 'shared')
+        self.assertEqual(other['account_label'], default['account_label'])
+        self.run.return_value.returncode = 9
+        self.run.return_value.stderr = self.token
+        row, = usage_mod.run_usage_probes([dict(spec, profile='a\nb', account_label='x' * 41)])
+        self.assertEqual(row['error'], 'exit code 9')
+        self.assertNotIn('account', row)
+        self.assertNotIn('account_label', row)
+        self.assertNotIn(self.token, str(row))
+
+    def test_unlinked_profiles_use_provider_quota_unless_scoped(self):
+        for provider in ('generic', 'gemini', 'pi'):
+            with self.subTest(provider=provider):
+                names = ['shared', 'private', 'long-' + 'x' * 45]
+                profiles = {name: dict(provider=provider) for name in names}
+                spec = dict(argv=[sys.executable])
+                self.configure(profiles, usage_probes=[spec] + [dict(spec, profile=n) for n in names[1:]])
+                self.run.side_effect = [Mock(returncode=0, stdout=json.dumps(
+                    dict(provider=provider, remaining_percent=left))) for left in (5, 80, 5)]
+                rows = usage_mod.load_and_run_usage_probes(self.home, include_builtin=False)
+                self.assertEqual([r.get('account') for r in rows], [None] + names[1:])
+                for name, account in zip(names, [None] + names[1:]):
+                    self.assertEqual(usage_mod.resolve_quota_target(name, self.home), (provider, account))
+                    for maximum in (None, 90):
+                        reason, _ = usage_mod.check_quota(rows, provider, maximum, account=account)
+                        if name == 'private':
+                            self.assertFalse(reason)
+                        else:
+                            self.assertIn('95% used', reason)
+
+    def test_named_probe_replaces_default_account_quota(self):
+        spec = dict(argv=[sys.executable], profile='worker')
+        for provider in ('codex', 'claude', 'grok'):
+            with self.subTest(provider=provider):
+                self.configure({'worker': dict(provider=provider)}, usage_probes=[spec])
+                self.run.return_value.returncode = 0
+                self.run.return_value.stdout = json.dumps(dict(provider=provider, remaining_percent=5))
+                with patch.object(usage_mod, '_read_account', return_value=[]) as builtin:
+                    rows = usage_mod.load_and_run_usage_probes(self.home)
+                row, = rows
+                self.assertNotIn('account', row)
+                self.assertNotIn(provider, [call.args[0].provider for call in builtin.call_args_list])
+                reason, _ = usage_mod.check_quota(rows, provider, 90, account=None)
+                self.assertIn('95% used', reason)
+
+    def test_named_probe_keeps_long_unregistered_profile(self):
+        name = 'worker-' + 'x' * 45
+        spec = dict(argv=[sys.executable], profile=name)
+        self.run.return_value.returncode = 0
+        self.run.return_value.stdout = json.dumps(dict(provider='generic', remaining_percent=5))
+        row, = usage_mod.run_usage_probes([spec], targets={'other': ('generic', None)})
+        self.assertEqual(row['account'], name)
+
+    def test_explicit_claude_folder_without_credentials_on_macos(self):
+        self.mock_home.return_value = self.home
+        options = {'CLAUDE_CONFIG_DIR': str(self.home / 'custom')}
+        with patch.object(sys, 'platform', 'darwin'), patch.object(usage_mod, 'load_usage_probes', return_value=[]):
+            self.assertEqual(usage_mod.read_claude_local_quota(claude_home=self.home / 'custom'), [])
+            for shell in (True, False):
+                profiles = {} if shell else {'work': dict(provider='claude', env=options)}
+                with patch.object(usage_mod, '_quota_profiles', return_value=(profiles, None)):
+                    accounts, _, _ = usage_mod._discover_accounts(None, options if shell else {})
+                account, = [a for a in accounts if a.provider == 'claude' and a.default == shell]
+                self.run.reset_mock()
+                row, = usage_mod._read_account(account, 1, {})
+                self.assertEqual(row, usage_mod._probe_error('claude-local', 'keychain unavailable', provider='claude'))
+                self.run.assert_not_called()
+
+    def test_pi_accounts_follow_their_provider_defaults(self):
+        self.configure({'worker': dict(provider='pi')})
+        _write_json(self.home / '.pi/agent/auth.json', {
+            key: dict(type='oauth', access=self.token) for key in ('openai-codex', 'anthropic')})
+        accounts, _, _ = usage_mod._discover_accounts(self.home, {})
+        self.assertEqual([(a.provider, a.default) for a in accounts[:4]],
+                         [('codex', True), ('codex', False), ('claude', True), ('claude', False)])
+
+    def test_usage_reference_describes_probe_scope_and_keychain(self):
+        reference = Path(usage_mod.__file__).resolve().parents[2] / 'reference.md'
+        limits = reference.read_text(encoding='utf-8').split('## Usage limits', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('provider-wide default quota', limits)
+        self.assertIn('only to the named profile', limits)
+        self.assertIn('never the default keychain', limits)
+
+    def test_pi_requires_unambiguous_global_oauth(self):
+        _write_json(self.home / '.pi/agent/auth.json', {'openai-codex': dict(type='oauth', access=self.token),
+                                                       'anthropic': dict(type='api_key', access=self.token)})
+        base = dict(provider='pi', model='openai-codex/model')
+        profiles = {'explicit': base, 'short': dict(base, model='model'),
+                    'key': dict(base, model='anthropic/model'), 'custom': dict(provider='custom')}
+        for flag in ('--model', '--api-key', '--provider'):
+            profiles[flag] = dict(base, args=[flag + '=override'])
+        self.configure(profiles)
+        resolve = usage_mod.resolve_quota_target
+        self.assertEqual(resolve('explicit', self.home), ('codex', 'explicit'))
+        self.assertEqual(resolve('custom', self.home), ('custom', None))
+        for name in ('short', 'key', '--model', '--api-key', '--provider'):
+            self.assertEqual(resolve(name, self.home), ('pi', None))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1170,7 +1570,7 @@ class CodexLocalQuotaTests(unittest.TestCase):
         home = Path(self.tmp.name) / 'home'
         home.mkdir()
         _write_json(home / 'profiles.json', {'profiles': {}})
-        with patch.dict(os.environ, CODEX_HOME=str(self.codex_home)):
+        with patch.dict(os.environ, CODEX_HOME=str(self.codex_home), LITEORCHE_HOME=str(home)):
             from liteorche import cli
             self.assertEqual(cli._with_codex_resets([]), [entry])
             self.assertEqual(usage_mod.read_codex_local_quota(), [])
