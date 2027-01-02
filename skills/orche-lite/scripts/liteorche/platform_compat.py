@@ -195,7 +195,7 @@ def clean_env(overrides=None, *, base=None, case_insensitive=None):
     return env
 
 
-def _embedded_base(name):
+def _embedded_base(name=None):
     # Tests inject temporary roots; the environment switch also covers child processes.
     if 'unittest' in sys.modules or os.environ.get('LITEORCHE_DISABLE_EMBEDDED_CLI') == '1':
         return None
@@ -232,8 +232,13 @@ def _embedded_candidates(name):
             yield root, candidate
         return
     if name == 'codex':
+        suffix = 'Contents/Resources/codex-cli/bin/codex'
         root = base / 'ChatGPT.app'
-        yield root, root / 'Contents/Resources/codex-cli/bin/codex'
+        yield root, root / suffix
+        home = _embedded_base()
+        if home is not None and home.is_absolute():
+            root = home / 'Applications/ChatGPT.app'
+            yield root, root / suffix
         return
     if sys.platform == 'win32':
         try:

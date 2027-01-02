@@ -201,7 +201,7 @@ def _screen(state):
         lines.extend('- `' + p.replace(':', ': ', 1) + '`' for p in proposal['picks'])
         lines.extend(('1. 이대로 선택', '2. 다시 선택') if lang == 'ko' else ('1. Use these', '2. Choose again'))
         return '\n'.join(lines) + '\n'
-    if step in ('login', 'one', 'install', 'add-ai', 'confirm-install'):
+    if step in ('agy-guide', 'login', 'one', 'install', 'add-ai', 'confirm-install'):
         command = cli.install_command(state['target']) if step == 'confirm-install' else None
         return preparation_screen(state, command)
     if step == '4-8':
@@ -325,7 +325,12 @@ def _agy_app_installed():
     if os.environ.get('LITEORCHE_DISABLE_EMBEDDED_CLI'):
         return False
     if sys.platform == 'darwin':
-        return Path('/Applications/Antigravity.app').is_dir()
+        if Path('/Applications/Antigravity.app').is_dir():
+            return True
+        try:
+            return (Path.home() / 'Applications/Antigravity.app').is_dir()
+        except RuntimeError:
+            return False
     if sys.platform == 'win32':
         local = Path(os.environ.get('LOCALAPPDATA', ''))
         return ((local.is_absolute() and (local / 'Programs/Antigravity').is_dir())
@@ -340,6 +345,10 @@ def _prepare(state, scan=True):
         state['installed'] = _tools()
         state['catalog'] = {k: v for k, v in cli.scan_cli_models().items()
                             if k in state['installed'] and k not in skipped}
+    if (state['full'] and queue[0] == '0' and 'agy' not in state['installed']
+            and 'agy' not in skipped and _agy_app_installed()):
+        queue[0] = 'agy-guide'
+        return
     ready = [key for key in state['installed'] if key not in skipped]
     if not state['full']:
         ready = [key for key in ready if key == state['target']]
@@ -365,7 +374,6 @@ def _prepare(state, scan=True):
     else:
         queue[0] = 'install'
         state['choices'] = list(INSTALL_TOOLS)
-        state['agy_app'] = 'agy' not in state['installed'] and _agy_app_installed()
 
 
 def _advance(state, answer):
@@ -377,6 +385,15 @@ def _advance(state, answer):
         state['full'] = True
         queue[:] = ['0', '1', '1-2', '2', '3', *ROLES, 'pi', 'hooks', '5/6']
         _prepare(state)
+        return
+    if step == 'agy-guide' or (step == 'confirm-install' and state['menu'] == 'agy-guide' and answer == '2'):
+        if answer == '1':
+            state['target'] = 'agy'
+            state['menu'] = step
+            queue[0] = 'confirm-install'
+        elif answer == '2':
+            state['skipped'].append('agy')
+            _prepare(state, scan=False)
         return
     if step == 'login':
         if answer == '1':

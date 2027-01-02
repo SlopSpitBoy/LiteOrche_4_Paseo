@@ -50,6 +50,15 @@ class EmbeddedTests(unittest.TestCase):
             self.assertFalse(compat.is_embedded_cli(name, expected))
             compat._embedded_base.reset_mock()
 
+    def test_macos_codex_user_app_and_system_priority(self):
+        user = self.install(self.base / 'Applications' / self.codex.relative_to(self.base))
+        self.assertEqual(cli.detect_cli('codex'), user)
+        self.assertTrue(compat.is_embedded_cli('codex', user))
+        system = self.install(self.codex)
+        self.assertEqual(cli.detect_cli('codex'), system)
+        self.assertTrue(compat.is_embedded_cli('codex', system))
+        self.assertTrue(compat.is_embedded_cli('codex', user))
+
     def test_exact_layout_and_numeric_order(self):
         self.assertIsNone(cli.detect_cli('codex'))
         self.install(self.codex)

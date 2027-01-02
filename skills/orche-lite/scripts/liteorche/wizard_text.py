@@ -424,7 +424,15 @@ def preparation_screen(state, command=None):
     name = state.get('target')
     tool = INSTALL_TOOLS.get(name, name)
     reply = '번호(1, 2)로 답해 주세요.' if ko else 'Reply with a number (1, 2).'
-    if step == 'login':
+    if step == 'agy-guide':
+        body = ('**준비: Antigravity CLI (`agy`) 설치 안내**\n\n'
+                'Antigravity 앱이 설치돼 있지만, 다른 앱과 달리 내장 CLI가 없어 `agy` CLI를 따로 설치해야 함께 쓸 수 있습니다.\n\n'
+                '1. `agy` CLI 설치하기 (추천)\n2. 이번에는 빼고 진행하기' if ko else
+                '**Preparation: install Antigravity CLI (`agy`)**\n\n'
+                'The Antigravity app is installed, but unlike other apps it has no built-in CLI—'
+                'you need to install the `agy` CLI separately to use it here.\n\n'
+                '1. Install `agy` CLI (recommended)\n2. Skip for now')
+    elif step == 'login':
         body = (f'**준비: {tool} 로그인 필요**\n\n{tool}가 설치돼 있지만 아직 로그인되지 않았습니다.\n\n'
                 '1. 로그인하기 (추천)\n2. 이번에는 빼기' if ko else
                 f'**Preparation: sign in to {tool}**\n\n{tool} is installed, but you are not signed in yet.\n\n'
@@ -447,9 +455,6 @@ def preparation_screen(state, command=None):
         if step == 'install':
             body = ('**준비: AI 도구 설치**\n\n지금 바로 쓸 수 있는 AI 도구가 없습니다.' if ko else
                     '**Preparation: install an AI tool**\n\nNo AI tools are ready to use right now.')
-            if state.get('agy_app'):
-                body += ('\n(Antigravity 앱이 설치돼 있지만, 터미널용 `agy` 도구를 따로 설치해야 사용할 수 있습니다.)' if ko else
-                         '\n(The Antigravity app is installed, but you need to install the `agy` CLI separately to use it.)')
             body += '\n\n설치할 도구를 골라 주세요.' if ko else '\n\nChoose a tool to install.'
             last = '나중에 직접 설치하기' if ko else 'Install later on my own'
         else:

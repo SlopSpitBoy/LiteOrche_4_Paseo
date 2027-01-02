@@ -320,13 +320,55 @@ class ChatSetupTests(unittest.TestCase):
                 self.tools.add('codex')
                 self.assertEqual(self.start(), self.screen('1'))
 
+    @patch.object(wizard, '_agy_app_installed', return_value=True)
+    def test_agy_guide_skip_and_cancel_before_permissions(self, app):
+        for lang, title in [('ko', '**준비: Antigravity CLI (`agy`) 설치 안내**'),
+                            ('en', '**Preparation: install Antigravity CLI (`agy`)**')]:
+            for confirm in (False, True):
+                self.start('restart', lang)
+                self.assertIn(title, self.answer('Start'))
+                if confirm:
+                    self.assertIn(cli.install_command('agy'), self.answer('1'))
+                self.assertEqual(self.answer('2'), self.screen('1', lang))
+                self.assertIn('agy', self.state()['skipped'])
+                self.assertEqual(self.start(lang=lang), self.screen('1', lang))
+
+    @patch.object(wizard, '_agy_app_installed', return_value=True)
+    def test_agy_guide_install_and_login(self, app):
+        self.start()
+        self.answer('시작')
+        self.assertIn(cli.install_command('agy'), self.answer('1'))
+        self.answer('1', code=2)
+        self.tools.add('agy')
+        self.catalog['agy'] = 'logged_out'
+        self.assertIn('Antigravity CLI (`agy`) 로그인 필요', self.start())
+        self.answer('1', code=2)
+        self.catalog['agy'] = ['model']
+        self.assertEqual(self.start(), self.screen('1'))
+        self.assertEqual(self.state()['catalog'], self.catalog)
+
+    @patch.object(wizard, '_agy_app_installed', return_value=True)
+    def test_agy_guide_before_single_tool_login(self, app):
+        self.tools = {'claude'}
+        self.catalog['claude'] = 'logged_out'
+        self.start()
+        self.assertIn('`agy` CLI 설치하기', self.answer('시작'))
+        self.assertIn('Claude Code 로그인 필요', self.answer('2'))
+        self.answer('1', code=2)
+        self.catalog['claude'] = ['opus']
+        self.assertIn('Claude Code만으로 시작', self.start())
+
     def test_no_tools_app_hint_and_legacy_first_install(self):
         self.tools.clear()
         self.start()
         with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, LITEORCHE_DISABLE_EMBEDDED_CLI=''), \
-                patch.object(Path, 'is_dir', return_value=True):
-            menu = self.answer('시작')
-        self.assertIn('Antigravity 앱이 설치돼 있지만', menu)
+                patch.object(Path, 'home', return_value=self.home), \
+                patch.object(Path, 'is_dir', lambda path: path == self.home / 'Applications/Antigravity.app'):
+            self.assertTrue(wizard._agy_app_installed())
+        with patch.object(wizard, '_agy_app_installed', return_value=True):
+            self.assertIn('Antigravity 앱이 설치돼 있지만', self.answer('시작'))
+            menu = self.answer('2')
+        self.assertNotIn('Antigravity 앱이 설치돼 있지만', menu)
         self.assertIn('4. 나중에 직접 설치하기', menu)
         state = self.state()
         state['queue'][0] = 'rescan'
